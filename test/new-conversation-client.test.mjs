@@ -19,7 +19,7 @@ import {
 } from '../src/client/new-conversation/target.ts'
 import { createDraftStore } from '../src/client/new-conversation/draft-store.ts'
 import { draftCompletionSessions, draftSessionReferenceAvailability } from '../src/client/new-conversation/completion-sessions.ts'
-import { detectDraftCompletion, formatDraftFileMention, formatDraftSessionMention, bareSessionOnlyCommand, isDraftSkillReserved, replaceDraftCompletion, replaceDraftSkill } from '../src/client/new-conversation/completion.ts'
+import { detectDraftCompletion, formatDraftFileMention, formatDraftSessionMention, matchDraftCompletionSessions, bareSessionOnlyCommand, isDraftSkillReserved, replaceDraftCompletion, replaceDraftSkill } from '../src/client/new-conversation/completion.ts'
 import { createDraftImageStore } from '../src/client/new-conversation/draft-images.ts'
 import { MAX_DRAFT_IMAGE_BYTES } from '../src/upload-limits.ts'
 import { registerNewConversation } from '../src/client/new-conversation/register.ts'
@@ -391,8 +391,18 @@ test('remote draft Session candidates keep the selected Host even when native ID
   assert.deepEqual(candidates(hostB, 'same-workspace').map(row => row.id), [remoteB])
   assert.deepEqual(candidates(hostA, undefined).map(row => row.id), [other, remoteA])
   assert.deepEqual(candidates(hostB, 'other-workspace'), [])
-  assert.ok(formatDraftSessionMention(candidates(hostA, 'same-workspace')[0])
-    .endsWith(`(dsh-session:${Buffer.from(JSON.stringify(remoteA)).toString('base64url')})`))
+  byId[remoteA].displayTitle = 'Deploy result'
+  byId[other].displayTitle = 'Design notes'
+  const text = 'See @DEPLOY'
+  const token = detectDraftCompletion(text, text.length)
+  assert.equal(token.trigger, '@')
+  const roster = candidates(hostA, undefined)
+  assert.equal(matchDraftCompletionSessions(roster, '').length, 2)
+  const matches = matchDraftCompletionSessions(roster, token.query)
+  assert.deepEqual(matches.map(row => row.id), [remoteA])
+  const mention = formatDraftSessionMention(matches[0])
+  assert.equal(replaceDraftCompletion(text, token, mention, true).text,
+    `See @[Deploy result](dsh-session:${Buffer.from(JSON.stringify(remoteA)).toString('base64url')}) `)
 })
 
 test('remote Session references require a paired online Host that advertises draft support', () => {
