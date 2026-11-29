@@ -361,6 +361,8 @@ export interface RelayHandlerOptions {
      * Absent/empty — the pluggable default — and `v1/plugin` serves
      * cooperative declarations only, exactly as before. */
     adapters?: readonly NormalizedAdapter[]
+    /** The live installed version for a connection-fetch adapter. */
+    getConnectionAdapterVersion?: (plugin: string) => string | undefined
   }
 }
 
@@ -2442,7 +2444,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         if (adapterOwnsRegistryEntry(adapter, bridge.registry.get(adapter.plugin))) {
           // Coordinates first: the forwarded version/digest must be the
           // adapter's registered pair.
-          if (pluginVersion !== adapter.declaration.version || pluginDigest !== adapter.digest) {
+          if (pluginName !== adapter.plugin || pluginVersion !== adapter.declaration.version || pluginDigest !== adapter.digest) {
             relayPluginError(res, 409, 'plugin-mismatch')
             return
           }
@@ -2455,17 +2457,19 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             relayPluginError(res, 400, 'bad-request')
             return
           }
-          // Whole-machine data by definition: the live consent wall, the
-          // same knob the cooperative server-scope routes read.
-          let adapterConsent: Record<string, boolean> = {}
-          try {
-            adapterConsent = bridge.getConsent(headerValue(req, 'x-zen-remote-device') ?? '')
-          } catch {
-            adapterConsent = {}
-          }
-          if (adapterConsent[adapter.plugin] !== true) {
-            relayPluginError(res, 403, 'consent-off')
-            return
+          // Raw HTTP adapters retain the server-scope consent wall. The
+          // session-scoped connection-fetch routes still check each ID below.
+          if (adapterRoute.transport !== 'connection-fetch') {
+            let adapterConsent: Record<string, boolean> = {}
+            try {
+              adapterConsent = bridge.getConsent(headerValue(req, 'x-zen-remote-device') ?? '')
+            } catch {
+              adapterConsent = {}
+            }
+            if (adapterConsent[adapter.plugin] !== true) {
+              relayPluginError(res, 403, 'consent-off')
+              return
+            }
           }
           if (!adapterRoute.methods.includes(pluginMethod)) {
             relayPluginError(res, 405, 'method-undeclared')
@@ -2482,6 +2486,8 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           let adapterGone = false
           let multiValueRefusal = false
           let adapterQueryOverride: string | undefined
+          let dispatchRefusal: 'not-shared' | 'plugin-mismatch' | undefined
+          const dispatchDenied = new Error('Plugin dispatch refused')
           const adapterHangUp = new AbortController()
           const onAdapterGone = (): void => {
             adapterGone = true
@@ -2631,6 +2637,15 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
               },
               adapterBodyStream,
               adapterHangUp.signal,
+              adapterRoute.transport === 'connection-fetch' ? () => {
+                if (!adapterOwnsRegistryEntry(adapter, bridge.registry.get(adapter.plugin)) ||
+                    bridge.getConnectionAdapterVersion?.(adapter.plugin) !== adapter.declaration.version) {
+                  dispatchRefusal = 'plugin-mismatch'
+                } else if (hits.some((hit) => !isAccessible(hit.value))) {
+                  dispatchRefusal = 'not-shared'
+                }
+                if (dispatchRefusal !== undefined) throw dispatchDenied
+              } : undefined,
             )
             if (adapterBodyGateError !== undefined && !res.headersSent) {
               relayPluginError(res, 413, 'body-too-large')
@@ -2654,6 +2669,8 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
               } catch {
                 // Already gone.
               }
+            } else if (error === dispatchDenied && dispatchRefusal !== undefined) {
+              relayPluginError(res, dispatchRefusal === 'not-shared' ? 403 : 409, dispatchRefusal)
             } else if (isLoopbackAuthError(error)) {
               relayPluginError(res, 502, 'loopback-auth')
             } else if (!res.headersSent) {
@@ -2686,6 +2703,10 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       // route's body is consumed BY validating (the share wall reads the
       // located id), bounded by the route's maxBody — the loopback then
       // sends exactly that share-checked buffer, never a re-read.
+      if (bridge.registry.get(pluginName)?.routes.some((route) => route.transport === 'connection-fetch' && route.path === routePath)) {
+        relayPluginError(res, 404, 'route-undeclared')
+        return
+      }
       const validation = await validatePluginCall(
         bridge,
         { pluginName, pluginVersion, pluginDigest, routePath, rawQuery },

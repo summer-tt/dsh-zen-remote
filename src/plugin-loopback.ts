@@ -125,7 +125,8 @@ export interface PluginLoopback {
    * this module's. Throws {@link LoopbackAuthError} when the cookie cannot
    * be obtained; every other failure (target unreachable, the signal
    * aborted, the body dying mid-flight) rejects with the underlying error
-   * and is the caller's `internal`/hang-up case. */
+   * and is the caller's `internal`/hang-up case. `beforeDispatch` can recheck
+   * authorization after cookie exchange, immediately before sending. */
   request(
     method: string,
     path: string,
@@ -133,6 +134,7 @@ export interface PluginLoopback {
     headers: PluginLoopbackHeaders,
     body: import('node:http').IncomingMessage | import('node:stream').Readable | null,
     signal: AbortSignal,
+    beforeDispatch?: () => void,
   ): Promise<PluginLoopbackResponse>
 }
 
@@ -245,7 +247,7 @@ export function createPluginLoopback(options: CreatePluginLoopbackOptions): Plug
       if (cookie === undefined) await exchangeCookie(new AbortController().signal)
       return cookie ?? ''
     },
-    async request(method, path, query, headers, body, signal) {
+    async request(method, path, query, headers, body, signal, beforeDispatch) {
       const target = options.getTarget()
       const pathWithQuery = query === '' ? path : `${path}?${query}`
       // A body cannot be replayed: the first attempt pumps it into the
@@ -270,6 +272,7 @@ export function createPluginLoopback(options: CreatePluginLoopbackOptions): Plug
         if (options.loopbackSecret !== undefined && options.loopbackSecret !== '') {
           requestHeaders['x-zen-remote-loopback'] = options.loopbackSecret
         }
+        beforeDispatch?.()
         return rawRequest(
           { protocol: target.protocol, hostname: '127.0.0.1', port: target.port },
           method,

@@ -9,6 +9,7 @@ const { createBridgeRegistry, normalizeDeclaration, compareBridges } = require('
 const { createPluginLoopback } = require('../lib/plugin-loopback.js')
 const { installPluginRouteIntercept } = require('../lib/plugin-route-intercept.js')
 const { normalizeAdapter } = require('../lib/plugin-adapter-core.js')
+const { ADAPTERS } = require('../lib/adapters/index.js')
 const { toVirtual } = require('../lib/virtual-id.js')
 const { request } = require('./util.cjs')
 const { makeFakeHost, createE2eHarness, waitFor } = require('./helpers/relay-e2e-harness.cjs')
@@ -1779,5 +1780,206 @@ test('e2e PB-24: a declarative v2 plugin — json-body, prefix, deny, rewriteIds
     await subStop()
     await dshStop()
   }
+})
+
+test('rewind 0.24.1: authenticated Fetch routes use the session owner and enforce the live share', async (t) => {
+  const adapter = normalizeAdapter(ADAPTERS.find(({ plugin }) => plugin === 'dsh-rewind-plugin'), '0.24.1')
+  const candidates = '/api/dsh-rewind/candidates'
+  const preview = '/api/dsh-rewind/v1/preview'
+  const commit = '/api/dsh-rewind/v1/commit'
+  const health = '/api/dsh-rewind/v1/health'
+  const sessionId = 'session-shared-on-both'
+  const hostHits = []
+  const localHits = []
+  const results = {
+    [candidates]: { candidates: [{ seq: 17, time: 42, preview: sessionId }] },
+    [preview]: { headSeq: 22, withdraw: { text: sessionId, attachments: [] }, files: { available: false, reason: 'no-checkpoint' } },
+    [commit]: { conversation: { rewound: true } },
+  }
+  const registry = () => {
+    const r = createBridgeRegistry()
+    r.registerNormalized(adapter.declaration)
+    return r
+  }
+
+  // DSH's shared /api handler authenticates before the exact Fetch dispatch.
+  // Each fake endpoint honors that ordering, including the host's cookie exchange.
+  async function startEndpoint(side, hits, beforeCookie = () => {}) {
+    const raw = makeFakeHost()
+    const fetchRoutes = new Map()
+    raw.prefixes.set('/api', {
+      path: '/api',
+      handler: async (req, res) => {
+        if (req.headers.cookie !== `dsh-auth=${side}`) {
+          res.writeHead(401).end()
+          return
+        }
+        const url = new URL(req.url, 'http://dsh.test')
+        const entry = fetchRoutes.get(url.pathname)
+        if (!entry?.methods.has(req.method)) {
+          res.writeHead(404).end()
+          return
+        }
+        const chunks = []
+        for await (const chunk of req) chunks.push(chunk)
+        const body = chunks.length ? Buffer.concat(chunks) : undefined
+        const response = await entry.fetch(new Request(url, { method: req.method, headers: req.headers, body }))
+        res.writeHead(response.status, Object.fromEntries(response.headers))
+        res.end(Buffer.from(await response.arrayBuffer()))
+      },
+    })
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url, 'http://dsh.test')
+      if (url.pathname === '/' && url.searchParams.get('token') === side) {
+        beforeCookie()
+        res.writeHead(303, { 'set-cookie': `dsh-auth=${side}; Path=/`, location: '/' }).end()
+        return
+      }
+      const route = raw.match(url.pathname)
+      if (route === undefined) res.writeHead(404).end()
+      else Promise.resolve(route.handler(req, res)).catch(() => res.destroy())
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve) }))
+    return {
+      raw,
+      port: server.address().port,
+      fetchRoutes,
+      registerRoutes() {
+        for (const pathname of [candidates, preview, commit]) {
+          fetchRoutes.set(pathname, {
+            methods: new Set(['POST']), requestBody: 'buffered',
+            async fetch(req) {
+              const body = await req.json().catch(() => undefined)
+              hits.push({ side, pathname, body })
+              if (side === 'client') return Response.json({ local: true }, { status: body === undefined ? 400 : 200 })
+              if (body.seq === 99) return Response.json({ ok: false, error: { code: 'target-missing', message: 'No such sequence' } }, { status: 404 })
+              return Response.json({ ok: true, value: results[pathname] })
+            },
+          })
+        }
+        fetchRoutes.set(health, {
+          methods: new Set(['GET']), requestBody: 'buffered',
+          fetch: () => Response.json({ ok: true, value: { contract: 1 } }),
+        })
+      },
+    }
+  }
+
+  async function startOwner(side, bootHost, beforeCookie) {
+    const endpoint = await startEndpoint(side, hostHits, beforeCookie)
+    const installed = { version: '0.24.1' }
+    endpoint.registerRoutes()
+    const env = await bootHost({
+      shared: [sessionId],
+      plugins: () => ({ [adapter.plugin]: { version: '0.24.1', digest: adapter.digest, serverScopeConsent: false } }),
+      pluginBridge: {
+        registry: registry(), getConsent: () => ({}), adapters: [adapter],
+        getConnectionAdapterVersion: () => installed.version,
+        loopback: createPluginLoopback({
+          getTarget: () => ({ protocol: 'http:', port: endpoint.port }),
+          getTokenUrl: () => `http://127.0.0.1:${endpoint.port}/?token=${side}`,
+        }),
+      },
+    })
+    t.after(() => env.stop())
+    return { ...env, installed }
+  }
+
+  const ownerA = await startOwner('host-a', boot)
+  let revokeDuringCookie = true
+  const ownerB = await startOwner('host-b', bootIsolated, () => {
+    if (revokeDuringCookie) {
+      revokeDuringCookie = false
+      ownerB.store.unshare(sessionId, 'manual')
+    }
+  })
+  const infoA = await ownerA.client.connect()
+  const infoB = await ownerB.client.connect()
+  const da = toVirtual(infoA.serverId, sessionId)
+  const db = toVirtual(infoB.serverId, sessionId)
+  const owners = new Map([[infoA.serverId, ownerA.client], [infoB.serverId, ownerB.client]])
+  assert.notEqual(da, db)
+
+  const local = await startEndpoint('client', localHits)
+  const localRegistry = registry()
+  let localVersion = '0.24.1'
+  const handle = installPluginRouteIntercept({
+    webServer: local.raw, registry: localRegistry, adapters: [adapter],
+    getConnectionAdapterVersion: () => localVersion,
+    getRelayForServer: (id) => owners.get(id),
+    getStatusForServer: (id) => bridgeStatusOf(localRegistry, owners.get(id)),
+  })
+  t.after(() => handle.uninstall())
+  const detach = handle.attachConnection(local)
+  assert.equal(typeof detach, 'function')
+  local.registerRoutes() // DSH plugins can register and replace routes after Zen Remote loads.
+  const post = (pathname, body, { cookie = 'dsh-auth=client', method = 'POST' } = {}) => fetch(`http://127.0.0.1:${local.port}${pathname}`, {
+    method, headers: { cookie, 'content-type': 'application/json' },
+    ...(method === 'POST' ? { body: typeof body === 'string' ? body : JSON.stringify(body) } : {}),
+  })
+
+  assert.equal((await post(commit, { sessionId: db }, { cookie: '' })).status, 401)
+  assert.equal((await post(`${commit}/extra`, { sessionId: db })).status, 404)
+  assert.equal((await post(commit, undefined, { method: 'GET' })).status, 404)
+  assert.deepEqual(await (await post(health, undefined, { method: 'GET' })).json(), { ok: true, value: { contract: 1 } })
+  assert.deepEqual(hostHits, [])
+  assert.deepEqual(localHits, [])
+
+  const write = { sessionId: db, seq: 17, headSeq: 22, mode: 'both' }
+  const assertUnshared = async (response) => {
+    assert.equal(response.status, 503)
+    assert.deepEqual(await response.json(), { ok: false, error: {
+      code: 'zr-plugin-unbridged', reason: 'not-shared', plugin: adapter.plugin,
+      message: 'Remote plugin request refused (not-shared)',
+    } })
+  }
+  // The second owner revokes as it serves the first token-to-cookie exchange.
+  // Relay validation initially passed, but the commit may never be dispatched.
+  await assertUnshared(await post(commit, write))
+  assert.equal(revokeDuringCookie, false)
+  assert.deepEqual(hostHits, [])
+  ownerB.store.share(sessionId)
+
+  for (const [pathname, body] of [
+    [candidates, { sessionId: da }],
+    [preview, { sessionId: db, seq: 17 }],
+    [commit, write],
+  ]) {
+    const response = await post(pathname, body)
+    assert.equal(response.status, 200, await response.clone().text())
+    assert.deepEqual(await response.json(), { ok: true, value: results[pathname] })
+  }
+  const conflict = await post(preview, { sessionId: da, seq: 99 })
+  assert.equal(conflict.status, 404)
+  assert.deepEqual(await conflict.json(), { ok: false, error: { code: 'target-missing', message: 'No such sequence' } })
+
+  ownerB.installed.version = '0.24.2'
+  const hostChanged = await post(commit, write)
+  assert.equal(hostChanged.status, 503)
+  assert.equal((await hostChanged.json()).error.reason, 'plugin-mismatch')
+  ownerB.installed.version = '0.24.1'
+  localVersion = '0.24.2'
+  local.registerRoutes()
+  const clientChanged = await post(commit, write)
+  assert.equal(clientChanged.status, 503)
+  assert.equal((await clientChanged.json()).error.reason, 'version-mismatch')
+  localVersion = '0.24.1'
+
+  assert.equal(ownerB.store.unshare(sessionId, 'manual'), true)
+  await assertUnshared(await post(commit, write))
+  assert.deepEqual(hostHits, [
+    { side: 'host-a', pathname: candidates, body: { sessionId } },
+    { side: 'host-b', pathname: preview, body: { sessionId, seq: 17 } },
+    { side: 'host-b', pathname: commit, body: { sessionId, seq: 17, headSeq: 22, mode: 'both' } },
+    { side: 'host-a', pathname: preview, body: { sessionId, seq: 99 } },
+  ])
+  assert.deepEqual(localHits, [])
+
+  assert.equal((await post(commit, '{')).status, 400, 'native malformed-body response')
+  assert.deepEqual(await (await post(commit, { sessionId, seq: 17 })).json(), { local: true })
+  assert.deepEqual(localHits.map(({ body }) => body), [undefined, { sessionId, seq: 17 }])
+  detach()
+  assert.deepEqual(await (await post(preview, { sessionId: da, seq: 17 })).json(), { local: true })
 })
 

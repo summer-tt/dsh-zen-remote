@@ -59,6 +59,8 @@ export interface AdapterRoute {
     maxBody?: number;
     stream?: boolean;
     upgrade?: boolean;
+    /** An exact, buffered POST registered with the authenticated DSH connection service. */
+    transport?: 'connection-fetch';
     locator: AdapterLocator;
     local?: boolean;
     deny?: (info: {
@@ -82,6 +84,7 @@ export interface NormalizedAdapterRoute {
     upgrade: boolean;
     locator: AdapterLocator;
     local: boolean;
+    transport?: AdapterRoute['transport'];
     deny?: AdapterRoute['deny'];
 }
 /** The two hook faces an adapter may implement (both optional — an adapter
@@ -144,8 +147,7 @@ export interface AdapterHooks {
     };
 }
 /** One adapter after validation: the route table, the digest the registry
- * entry carries, the registry-shaped declaration (server-scope routes —
- * an adapter is whole-machine data by definition), and the hooks. */
+ * entry carries, the registry-shaped declaration, and the hooks. */
 export interface NormalizedAdapter {
     plugin: string;
     /** The exact versions this adapter was written against; the INSTALLED
@@ -171,10 +173,9 @@ export declare const MAX_ADAPTER_BODY_BYTES: number;
 /** Validate one adapter's route table and fold it, together with the
  * INSTALLED plugin version, into the registry-ready form.
  *
- * Route paths follow the cooperative declaration's rules verbatim (plain
- * absolute paths, off the host-owned `/_dsh/` and `/api` prefixes) — an
- * adapter must not be able to reach anything a declaration cannot. The
- * installed version must be listed EXACTLY (`versions` are what the
+ * Raw HTTP routes exclude host-owned prefixes. Internal connection-fetch
+ * adapters may target exact routes under their own plugin API namespace.
+ * The installed version must be listed EXACTLY (`versions` are what the
  * adapter was written against) — with ONE out (PB-19): a version outside
  * the list is admitted anyway when `options.surfaceDigest` — the wiring's
  * extraction of the INSTALLED build's wire surface — is a key of the

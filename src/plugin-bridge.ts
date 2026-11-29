@@ -170,6 +170,8 @@ export interface NormalizedBridgeRoute {
   methods: string[] | undefined
   maxBody: number | undefined
   upgrade: boolean | undefined
+  /** Internal adapter route dispatched by the authenticated connection service. */
+  transport?: 'connection-fetch'
   /** Present only when declared — an ABSENT key (not a `locator: undefined`
    * key) keeps the digest-compatible shape and deep-equality of 2.1 routes. */
   locator?: BridgeLocator

@@ -772,17 +772,32 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   // entries drive the handshake table, the bridge verdicts and the settings
   // listing on either side, while the returned array feeds the two request
   // halves.
+  const findAdapterPackage = (plugin: string): { version?: unknown; dir?: unknown } | undefined => {
+    const holder = ctx as unknown as { get?: (name: string) => unknown; baseUrl?: string }
+    const packages = holder.get?.('pluginPackages') as { packageOf?: (specifier: string, parentURL: string) => unknown } | undefined
+    return packages?.packageOf?.(plugin, holder.baseUrl ?? '') as { version?: unknown; dir?: unknown } | undefined
+  }
+  const getConnectionAdapterVersion = (plugin: string): string | undefined => {
+    try {
+      const dir = findAdapterPackage(plugin)?.dir
+      if (typeof dir !== 'string' || dir === '') return undefined
+      // packageOf caches manifest metadata by directory. Read the manifest
+      // afresh to catch an independent upgrade before a remote write.
+      const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
+      return manifest?.name === plugin && typeof manifest.version === 'string' ? manifest.version : undefined
+    } catch {
+      return undefined
+    }
+  }
   const adapters: NormalizedAdapter[] = []
   {
     const adapterWarn = (text: string): void => { logWarn('dsh-zen-remote adapter: %s', text) }
     for (const adapter of ADAPTERS) {
       try {
-        const holder = ctx as unknown as { get?: (name: string) => unknown; baseUrl?: string }
-        const packages = holder.get?.('pluginPackages') as { packageOf?: (specifier: string, parentURL: string) => unknown } | undefined
-        const found = packages?.packageOf?.(adapter.plugin, holder.baseUrl ?? '') as { version?: unknown; dir?: unknown } | undefined
-        const installedVersion = found !== null && typeof found === 'object' && typeof (found as { version?: unknown }).version === 'string'
-          ? (found as { version: string }).version
-          : undefined
+        const found = findAdapterPackage(adapter.plugin)
+        const installedVersion = adapter.routes.some((route) => route.transport === 'connection-fetch')
+          ? getConnectionAdapterVersion(adapter.plugin)
+          : typeof found?.version === 'string' ? found.version : undefined
         if (installedVersion === undefined || installedVersion === '') {
           adapterWarn(`${adapter.plugin}: target package (or its version) not found; not registered`)
           continue
@@ -796,7 +811,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         // table), distinct from a digest that simply missed.
         const unlisted = !adapter.versions.includes(installedVersion)
         let surfaceDigest: string | undefined
-        if (unlisted) {
+        if (unlisted && adapter.surfaces !== undefined) {
           const dir = typeof found?.dir === 'string' && found.dir !== '' ? found.dir : undefined
           if (dir === undefined) {
             adapterWarn(`${adapter.plugin}: version ${installedVersion} is unlisted and packageOf gave no dir; no surface digest to offer`)
@@ -1590,6 +1605,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             getConsent: pluginConsent,
             loopback: pluginLoopback,
             adapters,
+            getConnectionAdapterVersion,
             tunnel: createPluginTunnel({
               bridge: { registry, getConsent: pluginConsent, loopback: pluginLoopback },
               getTarget: getLoopbackTarget,
@@ -2223,9 +2239,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     ctx.effect(() => () => { stopFallbackTimer() }, 'dsh-zen-remote: fetch-route fallback timer')
     // The plugin bridge's route interception (PB-4): the local webServer's
     // `match` wrap forwarding bridged-plugin requests for REMOTE sessions
-    // through the relay. Injected on `webServer` alone — the only service
-    // it reads — and the raw instance comes off the reflection layer's
-    // symbols lookup, the same face the typert and fetch-route wraps use.
+    // through the relay. Raw HTTP routes depend only on `webServer`.
+    // Connection-backed adapters separately attach to the authenticated Fetch table.
     // The diagnostics flow to the client status route like theirs, refused
     // installs included.
     let pluginRouteHandle: PluginRouteInterceptHandle | undefined
@@ -2283,6 +2298,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         },
         getKnownRealIdsForServer: knownRealIdsForServer,
         adapters,
+        getConnectionAdapterVersion,
         // PB-12: the browser's currently open session — a VIRTUAL id means
         // a remote panel is the request's origin, the signal the adapter
         // routes' deny hooks read (better-sidebar's open.external carries
@@ -2301,6 +2317,16 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         debug: (format, ...args) => { logDebug(`dsh-zen-remote ${format}`, ...args) },
       })
       pluginRouteHandle = handle
+      if (adapters.some((adapter) => adapter.routes.some((route) => route.transport === 'connection-fetch'))) {
+        wsCtx.inject(['connection'], (connectionCtx) => {
+          const connection = (connectionCtx as Context & { connection?: unknown }).connection
+          const rawConnection = connection !== null && typeof connection === 'object'
+            ? (connection as unknown as Record<PropertyKey, unknown>)[symbols.original]
+            : undefined
+          const detach = handle.attachConnection(rawConnection)
+          if (detach !== undefined) connectionCtx.effect(() => detach, 'dsh-zen-remote: plugin connection-fetch intercept')
+        })
+      }
       wsCtx.effect(() => () => {
         handle.uninstall()
         if (pluginRouteHandle === handle) pluginRouteHandle = undefined

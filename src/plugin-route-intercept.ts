@@ -394,6 +394,8 @@ export interface InstallPluginRouteInterceptOptions {
    * Absent/empty — the pluggable default — means no adapter routes exist
    * and this interception behaves exactly as before. */
   adapters?: readonly NormalizedAdapter[]
+  /** The live installed version for a connection-fetch adapter. */
+  getConnectionAdapterVersion?: (plugin: string) => string | undefined
   /** The session id the browser is CURRENTLY looking at (T62's report,
    * read live per call). A VIRTUAL id means a remote session's panel is
    * the request's origin — the signal an adapter route's `deny` hook uses
@@ -456,6 +458,8 @@ export interface PluginRouteInterceptHandle {
   /** Restore `match` — ONLY while the instance still holds our wrapper
    * (chained-over wraps go inert instead). Idempotent. */
   uninstall(): void
+  /** Install after DSH selects an exact Fetch route and admits its owner Peer. */
+  attachConnection(connection: unknown): (() => void) | undefined
   diagnostics(): PluginRouteInterceptDiagnostics
 }
 
@@ -536,6 +540,7 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
     options.log?.('plugin route intercept refused: %s', shape.reasons.join('; '))
     return {
       uninstall() {},
+      attachConnection() { return undefined },
       diagnostics(): PluginRouteInterceptDiagnostics {
         return {
           installed: false,
@@ -698,13 +703,16 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
 
   /** The uniform unbridged 503: one shape for every refusal, the local
    * plugin handler never reached. */
-  const answerUnbridged = (res: ServerResponse, plugin: string, reason: string): void => {
+  const answerUnbridged = (res: ServerResponse, plugin: string, reason: string, includeMessage = false): void => {
     recordRefusal(plugin, reason)
     logRefusal('route', plugin, reason)
     res.setHeader('x-zen-remote', 'unbridged')
     res.setHeader('content-type', 'application/json; charset=utf-8')
     res.writeHead(503)
-    res.end(JSON.stringify({ ok: false, error: { code: 'zr-plugin-unbridged', reason, plugin } }))
+    res.end(JSON.stringify({ ok: false, error: {
+      code: 'zr-plugin-unbridged', reason, plugin,
+      ...(includeMessage ? { message: `Remote plugin request refused (${reason})` } : {}),
+    } }))
   }
 
   type OriginalHttpHandler = (
@@ -925,8 +933,9 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
   const wrapResourceSurrogate = (
     buildSurrogate: (
       originalHandler: OriginalHttpHandler,
-    ) => (req: IncomingMessage, res: ServerResponse, peer?: unknown) => Promise<void>,
+    ) => (req: IncomingMessage, res: ServerResponse, peer?: unknown, bodySource?: Readable) => Promise<void>,
     originalResource: OriginalResource,
+    readRequestBody = false,
   ): OriginalResource =>
     async (request: Request, peer?: unknown): Promise<Response> => {
       const invokeOriginal = (req: Request): Promise<Response> | Response =>
@@ -994,7 +1003,11 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           bridgeRes.closeNullBody()
         }
       })
+      const bodySource = readRequestBody && request.body !== null
+        ? Readable.fromWeb(request.clone().body! as unknown as import('node:stream/web').ReadableStream<Uint8Array>)
+        : undefined
       const onAbort = (): void => {
+        bodySource?.destroy()
         syntheticRes.abortBridge()
       }
       if (request.signal.aborted) {
@@ -1008,8 +1021,10 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           ? originalResource(request, forwardedPeer)
           : originalResource(request))
       })
-      void surrogate(syntheticReq, syntheticRes, peer).then(
+      void surrogate(syntheticReq, syntheticRes, peer, bodySource).then(
         () => {
+          bodySource?.destroy()
+          if (passthroughResponse === undefined && readRequestBody) void request.body?.cancel().catch(() => {})
           cleanupAbort()
           if (passthroughResponse !== undefined && !settled) {
             settled = true
@@ -1027,6 +1042,8 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           }
         },
         (err: unknown) => {
+          bodySource?.destroy()
+          if (readRequestBody) void request.body?.cancel().catch(() => {})
           cleanupAbort()
           const error = err instanceof Error ? err : new Error(String(err))
           syntheticRes.destroy(error)
@@ -1050,6 +1067,7 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
   const declaredRouteOf = (pathname: string): DeclaredHit | undefined => {
     for (const declaration of registry.list()) {
       for (const route of declaration.routes) {
+        if (route.transport === 'connection-fetch') continue
         const locator = routeSessionLocatorOf(route)
         if (locator === undefined) continue
         const view = bridgeRouteAsAdapterRoute(route, locator)
@@ -1644,12 +1662,12 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
    * STILL owns its plugin's registry entry qualifies — a plugin's own
    * cooperative declaration always wins, and the adapter yields silently
    * here (the registration-time yield logged a line already). */
-  const adapterRouteOf = (pathname: string): { adapter: NormalizedAdapter; route: NormalizedAdapterRoute } | undefined => {
+  const adapterRouteOf = (pathname: string, transport?: NormalizedAdapterRoute['transport']): { adapter: NormalizedAdapter; route: NormalizedAdapterRoute } | undefined => {
     if (!installed || adapters.length === 0) return undefined
     for (const adapter of adapters) {
       if (!adapterOwnsRegistryEntry(adapter, registry.get(adapter.plugin))) continue
       for (const route of adapter.routes) {
-        if (route.local) continue
+        if (route.local || route.transport !== transport) continue
         if (adapterPathMatches(route, pathname)) return { adapter, route }
       }
     }
@@ -1662,9 +1680,10 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
     hit: { adapter: NormalizedAdapter; route: NormalizedAdapterRoute },
     originalHandler: OriginalHttpHandler | undefined,
   ) =>
-    async (req: IncomingMessage, res: ServerResponse, peer?: unknown): Promise<void> => {
+    async (req: IncomingMessage, res: ServerResponse, peer?: unknown, bodySource: Readable = req): Promise<void> => {
       const { adapter, route } = hit
       const plugin = adapter.plugin
+      const refuse = (reason: string): void => answerUnbridged(res, plugin, reason, route.transport === 'connection-fetch')
       // The local passthrough. A body-locating route has ALREADY consumed
       // the request body by the time this runs, so the replay hands the
       // buffered bytes back behind the original request's metadata — the
@@ -1700,7 +1719,7 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
         try {
           url = new URL(req.url ?? '/', 'http://local')
         } catch {
-          answerUnbridged(res, plugin, 'bad-query')
+          refuse('bad-query')
           return
         }
         const pathname = url.pathname
@@ -1716,7 +1735,7 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
         if (route.deny !== undefined) {
           const denial = route.deny({ pathname, method, currentSessionId: getCurrentSession?.() })
           if (denial !== undefined) {
-            answerUnbridged(res, plugin, denial)
+            refuse(denial)
             return
           }
         }
@@ -1730,7 +1749,7 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           const chunks: Buffer[] = []
           let size = 0
           let over = false
-          for await (const chunk of req) {
+          for await (const chunk of bodySource) {
             size += (chunk as Buffer).length
             if (size > route.maxBody) {
               over = true
@@ -1741,7 +1760,10 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           if (over) {
             res.setHeader('content-type', 'application/json; charset=utf-8')
             res.writeHead(413)
-            res.end(JSON.stringify({ ok: false, error: { code: 'zr-plugin-body-too-large' } }))
+            res.end(JSON.stringify({ ok: false, error: {
+              code: 'zr-plugin-body-too-large',
+              ...(route.transport === 'connection-fetch' ? { message: 'Remote plugin request body is too large' } : {}),
+            } }))
             recordRefusal(plugin, 'body-too-large')
             return
           }
@@ -1757,7 +1779,12 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
             parsedBody = JSON.parse(bufferedBody.toString('utf8'))
             bodyGiven = true
           } catch {
-            answerUnbridged(res, plugin, 'bad-query')
+            if (route.transport === 'connection-fetch') {
+              // The Fetch handler owns malformed requests and rejects them itself.
+              await passthrough(bufferedBody)
+              return
+            }
+            refuse('bad-query')
             return
           }
         }
@@ -1769,7 +1796,7 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           verdict = classifyAdapterRequest(route, pathname, searchParams, bodyGiven ? parsedBody : undefined)
         } catch (error) {
           if (error instanceof AdapterMultiValueQueryError) {
-            answerUnbridged(res, plugin, 'bad-query')
+            refuse('bad-query')
             return
           }
           throw error
@@ -1779,18 +1806,22 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           return
         }
         if (verdict.kind === 'mixed') {
-          answerUnbridged(res, plugin, 'bad-query')
+          refuse('bad-query')
           return
         }
         // Remote: the route's method wall, then per-id server walls.
         if (!route.methods.includes(method)) {
-          answerUnbridged(res, plugin, 'method-not-bridged')
+          refuse('method-not-bridged')
+          return
+        }
+        if (route.transport === 'connection-fetch' && options.getConnectionAdapterVersion?.(plugin) !== adapter.declaration.version) {
+          refuse('version-mismatch')
           return
         }
         // MS-4: one home server for every located id.
         const home = serverOfHits(verdict.hits)
         if (home === 'bad-query' || home === 'server-changed') {
-          answerUnbridged(res, plugin, home)
+          refuse(home)
           return
         }
         const serverId = home.serverId
@@ -1800,7 +1831,7 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
         // a cooperative one here.
         const status = statusesOfServer(serverId).find((entry) => entry.plugin === plugin)
         if (status === undefined || !status.bridged) {
-          answerUnbridged(res, plugin, status?.reason ?? 'not-on-server')
+          refuse(status?.reason ?? 'not-on-server')
           return
         }
 
@@ -1816,11 +1847,11 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           try {
             hookVerdict = hook({ method, pathname, route, query: rewrite.query, body: hookedBody })
           } catch {
-            answerUnbridged(res, plugin, 'internal')
+            refuse('internal')
             return
           }
           if (!hookVerdict.allow) {
-            answerUnbridged(res, plugin, hookVerdict.reason)
+            refuse(hookVerdict.reason)
             return
           }
           if (hookedBody !== undefined && hookVerdict.body !== undefined) {
@@ -1876,7 +1907,7 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
         const refusal = response.headers.get('x-zen-remote-error')
         if (refusal !== null) {
           await response.body?.cancel().catch(() => {})
-          answerUnbridged(res, plugin, refusal)
+          refuse(refusal)
           return
         }
         const contentType = response.headers.get('content-type')
@@ -2006,11 +2037,62 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           return
         }
         const code = typeof (error as { code?: unknown } | null)?.code === 'string' ? (error as { code: string }).code : 'offline'
-        answerUnbridged(res, plugin, code === 'aborted' ? 'offline' : code)
+        refuse(code === 'aborted' ? 'offline' : code)
       } finally {
         res.off('close', onClientGone)
       }
     }
+
+  const connectionDisposers = new Set<() => void>()
+  const attachConnection = (connection: unknown): (() => void) | undefined => {
+    if (!installed) return undefined
+    if (!isRecord(connection) || !(connection.fetchRoutes instanceof Map)) {
+      log?.('plugin connection-fetch intercept refused: fetchRoutes is not a Map')
+      return undefined
+    }
+    const routes = connection.fetchRoutes as Map<string, unknown>
+    const savedGet = routes.get
+    let attached = true
+    // DSH reads this table both for body mode and after owner admission. Look
+    // up the live entry on each read so late registration and reload still work.
+    const wrappedGet = function get(this: Map<string, unknown>, pathname: string): unknown {
+      const entry = savedGet.call(this, pathname)
+      if (!attached || !isRecord(entry)) return entry
+      const hit = adapterRouteOf(pathname, 'connection-fetch')
+      if (hit === undefined) return entry
+      if (
+        entry.requestBody !== 'buffered' || !(entry.methods instanceof Set) ||
+        entry.methods.size !== 1 || !entry.methods.has('POST') || typeof entry.fetch !== 'function'
+      ) {
+        logRefusal('route', hit.adapter.plugin, 'connection-fetch-shape')
+        return entry
+      }
+      const originalFetch = (entry.fetch as OriginalResource).bind(entry)
+      const surrogate = wrapResourceSurrogate(
+        (passthrough) => adapterSurrogateHandler(hit, passthrough),
+        originalFetch,
+        true,
+      )
+      return {
+        ...entry,
+        fetch: (request: Request) => {
+          if (!attached || !installed || request.method !== 'POST' || new URL(request.url).pathname !== pathname) {
+            return originalFetch(request)
+          }
+          return surrogate(request)
+        },
+      }
+    }
+    routes.get = wrappedGet
+    const detach = (): void => {
+      if (!attached) return
+      attached = false
+      if (routes.get === wrappedGet) routes.get = savedGet
+      connectionDisposers.delete(detach)
+    }
+    connectionDisposers.add(detach)
+    return detach
+  }
 
   /** The wrapped match: original verdict first, then the adapter routes
    * (PB-11 — BEFORE the declaration lookup: the adapter's registry entry
@@ -2780,9 +2862,11 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
   targetWithUpgrades.upgrades.get = wrappedUpgradesGet
 
   return {
+    attachConnection,
     uninstall() {
       if (!installed) return
       installed = false
+      for (const detach of connectionDisposers) detach()
       // Only restore while the instance still holds OUR wrapper — a later
       // wrapper chained over us captured this function, and restoring the
       // original would silently drop ITS wrap. Ours goes inert instead.

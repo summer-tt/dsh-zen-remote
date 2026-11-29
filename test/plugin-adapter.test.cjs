@@ -125,7 +125,7 @@ test('PB-11 core: the rewrite — query re-serialized, path segment re-encoded, 
   assert.equal(one.digest, two.digest)
   assert.notEqual(one.digest, three.digest)
   assert.equal(one.declaration.digest, one.digest)
-  assert.equal(one.declaration.routes[0].scope, 'server', 'an adapter is whole-machine data by definition')
+  assert.equal(one.declaration.routes[0].scope, 'server', 'raw HTTP adapters default to server scope')
 
   void fromVirtual
 })
@@ -153,6 +153,26 @@ test('PB-11 core: validation — versions gate, typo guard, local routes stay ou
   assert.equal(mixed.routes.length, 2, 'both routes live on the adapter')
   assert.equal(mixed.declaration.routes.length, 1, 'the local route never reaches the registry')
   assert.equal(mixed.declaration.routes[0].path, '/p/data')
+})
+
+test('rewind only opts in exact buffered POST routes for the checked version', async () => {
+  const { ADAPTERS } = await importLib('adapters/index.js')
+  const { normalizeAdapter, locateAdapterIds } = await importLib('plugin-adapter-core.js')
+  const rewind = ADAPTERS.find(({ plugin }) => plugin === 'dsh-rewind-plugin')
+  const adapter = normalizeAdapter(rewind, '0.24.1')
+  assert.throws(() => normalizeAdapter(rewind, '0.24.2'), /versions/)
+  assert.deepEqual(adapter.declaration.routes.map(({ path, scope, methods, locator }) => ({ path, scope, methods, locator })), [
+    '/api/dsh-rewind/candidates', '/api/dsh-rewind/v1/commit', '/api/dsh-rewind/v1/preview',
+  ].map((path) => ({ path, scope: 'session', methods: ['POST'], locator: { in: 'json-body', fields: ['sessionId'] } })))
+  for (const patch of [
+    { path: '/api/session/uploadFileBinary' }, { path: '/api/dsh-other/v1/commit' },
+    { path: '/api/dsh-rewind/v1/%63ommit' }, { match: 'prefix' }, { methods: ['GET'] },
+    { stream: true }, { local: true }, { locator: { in: 'query', name: 'sessionId' } },
+  ]) {
+    assert.throws(() => normalizeAdapter({ ...rewind, routes: [{ ...rewind.routes[0], ...patch }] }, '0.24.1'), /connection-fetch/)
+  }
+  const [route] = adapter.routes
+  assert.deepEqual(locateAdapterIds(route, route.path, new URLSearchParams('sessionId=decoy'), { sessionId: ['not-a-scalar'] }), [])
 })
 
 test('PB-23b core: the prefix tail red line — the four illegal shapes refuse on the RAW tail, equality and non-matches stay false', async () => {
@@ -571,7 +591,7 @@ async function startServerSide({ adapter, consent = true, shared = ['session-a']
   const port = server.address().port
   return {
     loopbackHits,
-    pluginPost: (path, query, { method = 'POST', body, digest, version = '1.2.3' } = {}) =>
+    pluginPost: (path, query, { method = 'POST', body, digest, version = '1.2.3', plugin = 'some-panel' } = {}) =>
       // v1/plugin is a POST route; the PLUGIN method rides x-zr-method.
       fetch(`http://127.0.0.1:${port}/_dsh/zen-remote/relay/v1/plugin`, {
         method: 'POST',
@@ -580,7 +600,7 @@ async function startServerSide({ adapter, consent = true, shared = ['session-a']
           'x-zen-remote-via': 'gateway',
           'x-zen-remote-role': 'desktop-client',
           'x-zen-remote-device': 'dev-1',
-          'x-zr-plugin': 'some-panel',
+          'x-zr-plugin': plugin,
           'x-zr-plugin-version': version,
           'x-zr-plugin-digest': digest ?? adapter.digest,
           'x-zr-path': path,
@@ -664,6 +684,31 @@ test('PB-11 server: consent off refuses 403; stale (yielded) coordinates refuse 
   } finally {
     await server.stop()
   }
+})
+
+test('rewind relay binds the exact route to the plugin identity and a scalar body sessionId', async (t) => {
+  const { ADAPTERS } = await importLib('adapters/index.js')
+  const { normalizeAdapter } = await importLib('plugin-adapter-core.js')
+  const plugin = 'dsh-rewind-plugin'
+  const version = '0.24.1'
+  const adapter = normalizeAdapter(ADAPTERS.find((entry) => entry.plugin === plugin), version)
+  const loopbackHits = []
+  const server = await startServerSide({ adapter, consent: false, loopbackHits })
+  t.after(() => server.stop())
+  const route = '/api/dsh-rewind/v1/commit'
+  const body = JSON.stringify({ sessionId: 'session-a', seq: 17, headSeq: 22, mode: 'both' })
+  for (const [path, options, status, code] of [
+    [route, { plugin: 'other-plugin', body }, 409, 'plugin-mismatch'],
+    [route, { version: '0.24.2', body }, 409, 'plugin-mismatch'],
+    [route, { method: 'GET' }, 405, 'method-undeclared'],
+    [route, { body: JSON.stringify({ sessionId: ['session-a'] }) }, 400, 'bad-request'],
+    [`${route}/extra`, { body }, 404, 'route-undeclared'],
+  ]) {
+    const response = await server.pluginPost(path, 'sessionId=session-a', { plugin, version, ...options })
+    assert.equal(response.status, status)
+    assert.equal((await response.json()).error.code, code)
+  }
+  assert.deepEqual(loopbackHits, [])
 })
 
 test('PB-23b server: an illegal prefix tail refuses 400 before the loopback; legal tails (plain, dotted, encoded) still forward verbatim', async () => {
