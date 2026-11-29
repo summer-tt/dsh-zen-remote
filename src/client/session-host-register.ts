@@ -51,8 +51,8 @@ export function registerSessionHostIcons(
   ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
     name: 'conversation.session.header.actions',
     id: 'zr-session-host',
-    // Better Session Topbar's breadcrumb registers at -40.
-    order: -39,
+    // Place the host before Better Session Topbar's breadcrumb (order -40).
+    order: -41,
     locale: NS,
     inject: () => ({ appearance }),
   }, header))
