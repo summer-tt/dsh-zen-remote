@@ -1,4 +1,4 @@
-import { confirmedAppearanceHost, hostStyleOps, readPendingHostAppearance, storePendingHostAppearance } from '../src/client-data/paired-host-appearance.ts'
+import { confirmedAppearanceHost, hostStyleOps, pairedHostStyleOps, readPendingHostAppearances, storePendingHostAppearances } from '../src/client-data/paired-host-appearance.ts'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
@@ -1303,7 +1303,7 @@ test('profile host appearance publishes committed changes and reset on the share
     } }
     state.snapshot = { ...state.snapshot, value: { sessionHostAppearance: config } }
     for (const listener of state.listeners) listener()
-    assert.deepEqual(snapshots[0], { enabled: false, sidebar: false, header: true, hosts: {
+    assert.deepEqual(snapshots[0], { enabled: false, sidebar: false, header: true, customColors: [], hosts: {
       aaaa1111: { color: 'rose', icon: 'cloud' },
       bbbb2222: { icon: 'terminal' },
     } })
@@ -1378,13 +1378,51 @@ test('a cancelled appearance draft is absent and a successful claim can survive 
   } })
   t.after(() => descriptor === undefined ? Reflect.deleteProperty(globalThis, 'sessionStorage') : Object.defineProperty(globalThis, 'sessionStorage', descriptor))
   const pending = { entryId: 'entry', pairingId: 'new-device', serverUrl: 'http://example.test', profile: 'web-profile', style: { icon: 'laptop' } }
-  assert.equal(readPendingHostAppearance(), undefined)
-  storePendingHostAppearance(pending)
-  assert.deepEqual(readPendingHostAppearance(), pending)
+  assert.deepEqual(readPendingHostAppearances(), [])
+  storePendingHostAppearances([pending])
+  assert.deepEqual(readPendingHostAppearances(), [pending])
+  const automatic = { ...pending, style: {}, existingHostIds: ['aaaa1111'] }
+  storePendingHostAppearances([pending, automatic])
+  assert.deepEqual(readPendingHostAppearances(), [pending, automatic])
   assert.equal([...storage.values()][0].includes('token'), false)
   const rows = [{ entryId: 'entry', serverId: 'bbbbbbbb', confirmedPairingId: 'new-device' }]
   assert.equal(confirmedAppearanceHost(pending, rows, 'another-profile'), undefined)
   assert.equal(confirmedAppearanceHost(pending, rows, 'web-profile'), 'bbbbbbbb')
-  storePendingHostAppearance(undefined)
-  assert.equal(readPendingHostAppearance(), undefined)
+  storePendingHostAppearances([])
+  assert.deepEqual(readPendingHostAppearances(), [])
+})
+
+
+test('custom host colors use a revision-fenced profile write and canonical deduplication', async () => {
+  const { scope, state } = fakeScope()
+  const form = new ZenRemoteSettingsForm(scope)
+  state.snapshot = { ...state.snapshot, value: { sessionHostAppearance: { customColors: ['#aa2200'] } } }
+  try {
+    assert.equal(await form.addHostAppearanceColor('#AA2200'), true)
+    assert.equal(await form.addHostAppearanceColor('#606875'), true)
+    assert.equal(await form.addHostAppearanceColor('#invalid'), false)
+    assert.equal(await form.addHostAppearanceColor('#BC55FF'), true)
+    assert.deepEqual(state.mutateCalls, [{
+      ops: [{ op: 'set', path: ['sessionHostAppearance', 'customColors'], value: ['#aa2200', '#bc55ff'] }],
+      expectedRevision: 7,
+    }])
+  } finally {
+    form.dispose()
+  }
+})
+
+test('new pairing persists a unique cloud color and re-pair preserves saved appearance', () => {
+  const saved = { hosts: { aaaa1111: { icon: 'cloud', color: 'blue', alias: 'Existing' } }, allocatedCloudColors: ['#606875'] }
+  const ops = pairedHostStyleOps('bbbb2222', { alias: ' Office ' }, saved, ['aaaa1111'])
+  assert.ok(ops.some(op => op.path.at(-1) === 'icon' && op.value === 'cloud'))
+  const history = ops.find(op => op.path.at(-1) === 'allocatedCloudColors').value
+  assert.deepEqual(history.slice(0,1), ['#606875'])
+  assert.equal(history.length, 2)
+  assert.notEqual(history[1], '#2465a8')
+  assert.ok(ops.some(op => op.path.at(-1) === 'alias' && op.value === 'Office'))
+  assert.deepEqual(pairedHostStyleOps('aaaa1111', { alias: '  ' }, saved, ['aaaa1111']), [])
+  assert.deepEqual(pairedHostStyleOps('aaaa1111', { alias: 'New name' }, saved, ['aaaa1111']), [
+    { op: 'set', path: ['hosts', 'aaaa1111', 'alias'], value: 'New name' },
+  ])
+  assert.deepEqual(pairedHostStyleOps('cccc3333', {}, saved, ['cccc3333']), [])
 })

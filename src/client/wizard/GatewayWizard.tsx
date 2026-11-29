@@ -102,7 +102,7 @@ import {
 import { NS } from '../locales.ts'
 import { HostAppearanceEditor, HostAppearanceFields, LocalHostAppearance } from './HostAppearanceFields.tsx'
 import { isSessionHostId, resolveHostStyle, type HostAppearanceStore, type HostStyle } from '../../client-data/session-host-appearance.ts'
-import { confirmedAppearanceHost, hostStyleOps, readPendingHostAppearance, storePendingHostAppearance, storeHostAppearanceNotice, takeHostAppearanceNotice } from '../../client-data/paired-host-appearance.ts'
+import { confirmedAppearanceHost, readPendingHostAppearances, storePendingHostAppearances, storeHostAppearanceNotice, takeHostAppearanceNotice } from '../../client-data/paired-host-appearance.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
 import { MigrateCard } from './cards/MigrateCard.tsx'
 import { PortForwardCard } from './cards/PortForwardCard.tsx'
@@ -428,8 +428,17 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [clientServerUrl, setClientServerUrl] = useState('')
   const [clientPairCode, setClientPairCode] = useState('')
   const [pairAppearance, setPairAppearance] = useState<HostStyle>({})
-  const [pendingAppearance, setPendingAppearance] = useState(readPendingHostAppearance)
-  const [appearanceSave, setAppearanceSave] = useState<'waiting' | 'saving' | 'failed' | 'saved'>('waiting')
+  const [pendingAppearances, setPendingAppearances] = useState(readPendingHostAppearances)
+  const pendingAppearanceRef = useRef(pendingAppearances)
+  const changePendingAppearances = useCallback((update: (current: typeof pendingAppearances) => typeof pendingAppearances) => {
+    const next = update(pendingAppearanceRef.current)
+    pendingAppearanceRef.current = next
+    storePendingHostAppearances(next)
+    setPendingAppearances(next)
+  }, [])
+  const [failedAppearances, setFailedAppearances] = useState<ReadonlySet<(typeof pendingAppearances)[number]>>(() => new Set())
+  const [savingAppearance, setSavingAppearance] = useState<(typeof pendingAppearances)[number]>()
+  const [appearanceSaved, setAppearanceSaved] = useState(false)
   const [appearanceUnsupported, setAppearanceUnsupported] = useState(() => takeHostAppearanceNotice())
   const appearanceWrite = useRef(false)
   const [appearanceModalOpen, setAppearanceModalOpen] = useState(false)
@@ -443,7 +452,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   // 管理弹窗, the entry the wizard's step 3 is staring at, and the per-entry
   // action busy/failed markers both the modal and step 3 share.
   const [serversModalOpen, setServersModalOpen] = useState(false)
-  const [activeClientEntryId, setActiveClientEntryId] = useState<string | undefined>(() => pendingAppearance?.entryId)
+  const [activeClientEntryId, setActiveClientEntryId] = useState<string | undefined>(() => pendingAppearances[0]?.entryId)
   const [serverBusyEntry, setServerBusyEntry] = useState<string | null>(null)
   const [serverActionFailed, setServerActionFailed] = useState(false)
 
@@ -520,27 +529,33 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }, [])
 
+  const confirmedHostFor = (pending: (typeof pendingAppearances)[number]) =>
+    confirmedAppearanceHost(pending, clientView?.servers ?? [], clientView?.appearanceProfile)
+  const readyAppearance = pendingAppearances.find(pending => !failedAppearances.has(pending) && confirmedHostFor(pending) !== undefined)
+  const pendingAppearance = savingAppearance ?? readyAppearance ?? pendingAppearances.find(pending => failedAppearances.has(pending)) ?? pendingAppearances[0]
   const pendingServer = clientView?.servers.find(row => row.entryId === pendingAppearance?.entryId)
   const pairingMissing = pendingAppearance !== undefined && clientView !== undefined && (
     pendingAppearance.profile !== clientView.appearanceProfile || pendingServer === undefined || pendingServer.pairingDeviceId !== pendingAppearance.pairingId
   )
-  const confirmedHost = pendingAppearance === undefined ? undefined : confirmedAppearanceHost(pendingAppearance, clientView?.servers ?? [], clientView?.appearanceProfile)
+  const appearanceSave = pendingAppearance === undefined ? appearanceSaved ? 'saved' : 'waiting'
+    : pendingAppearance === savingAppearance ? 'saving' : failedAppearances.has(pendingAppearance) ? 'failed' : 'waiting'
+  const confirmedHost = readyAppearance === undefined ? undefined : confirmedHostFor(readyAppearance)
   const canSaveAppearance = roleSnapshot.scopeStatus === 'ready' && roleSnapshot.writable && !roleSnapshot.saving && !clientClaimBusy
   useEffect(() => {
-    if (pendingAppearance === undefined || confirmedHost === undefined || !canSaveAppearance || appearanceSave !== 'waiting' || appearanceWrite.current) return
+    if (readyAppearance === undefined || confirmedHost === undefined || !canSaveAppearance || appearanceWrite.current) return
     appearanceWrite.current = true
-    setAppearanceSave('saving')
-    void config.writeHostAppearanceFields(hostStyleOps(confirmedHost, pendingAppearance.style)).then(saved => {
+    setSavingAppearance(readyAppearance)
+    void config.writePairedHostAppearance(confirmedHost, readyAppearance.style, readyAppearance.existingHostIds ?? []).then(saved => {
       appearanceWrite.current = false
+      setSavingAppearance(undefined)
       if (saved) {
-        storePendingHostAppearance(undefined)
-        setPendingAppearance(undefined)
-        setAppearanceSave('saved')
+        changePendingAppearances(current => current.filter(pending => pending !== readyAppearance))
+        setAppearanceSaved(true)
       } else {
-        setAppearanceSave('failed')
+        setFailedAppearances(current => new Set(current).add(readyAppearance))
       }
     })
-  }, [pendingAppearance, confirmedHost, canSaveAppearance, appearanceSave, config])
+  }, [readyAppearance, confirmedHost, canSaveAppearance, changePendingAppearances, config])
 
   // PG-9: the peer node's status poll — same shape as the client's, against
   // the peer status route. A non-peer row answers 503; the view then stays
@@ -1326,6 +1341,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       setClientClaimFail({ code: 'limit-reached' })
       return
     }
+    const existingHostIds = (clientView?.servers ?? []).flatMap(server => (
+      server.serverId !== 'local' && isSessionHostId(server.serverId) ? [server.serverId] : []
+    ))
     setClientClaimBusy(true)
     try {
       // If the deployment is currently running as 'host', switch role to 'client'
@@ -1361,7 +1379,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           // token never rides the answer) — remember WHICH entry the wizard
           // just touched so step 3 opens on it.
           setActiveClientEntryId(body.entryId)
-          if (pendingAppearance === undefined && Object.keys(pairAppearance).length > 0) {
+          {
             if (typeof body.deviceId === 'string' && body.deviceId !== '') {
               const pending = {
                 entryId: body.entryId,
@@ -1369,10 +1387,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 serverUrl: typeof body.serverUrl === 'string' ? body.serverUrl : trimmedUrl,
                 ...(typeof body.appearanceProfile === 'string' ? { profile: body.appearanceProfile } : {}),
                 style: pairAppearance,
+                existingHostIds,
               }
-              storePendingHostAppearance(pending)
-              setPendingAppearance(pending)
-              setAppearanceSave('waiting')
+              changePendingAppearances(current => [...current.filter(entry => entry.entryId !== pending.entryId), pending])
+              setAppearanceSaved(false)
             } else {
               unsupportedAppearance = true
             }
@@ -1725,10 +1743,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     openWizardAt('configure', { role: 'client' })
   }
 
-  const pairAppearanceHost = serverRows.find(server => server.identityPending !== true && server.serverId !== 'local' && isSessionHostId(server.serverId) && server.serverUrl.replace(/\/$/u, '') === clientServerUrl.trim().replace(/\/$/u, ''))?.serverId
-  const pairAppearancePreview = pairAppearanceHost === undefined
-    ? { color: 'gray' as const, icon: 'server' as const }
-    : resolveHostStyle(hostConfig, pairAppearanceHost)
+  const pairAppearanceServer = serverRows.find(server => server.identityPending !== true && server.serverId !== 'local' && isSessionHostId(server.serverId) && server.serverUrl.replace(/\/$/u, '') === clientServerUrl.trim().replace(/\/$/u, ''))
+  const pairAppearancePreview = pairAppearanceServer === undefined
+    ? { color: 'gray' as const, icon: 'cloud' as const }
+    : resolveHostStyle(hostConfig, pairAppearanceServer.serverId)
+  const pairedServerName = (server: ClientServerView): string =>
+    (server.identityPending === true ? undefined : hostConfig.hosts[server.serverId]?.alias) || server.displayName || server.serverUrl
   const pendingAppearanceNotice = pendingAppearance === undefined
     ? appearanceSave === 'saved' ? <p className="zr-wizard-notice" role="status" data-tone="ok">{t('hostAppearance.saved')}</p> : null
     : (
@@ -1736,11 +1756,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       <p className="zr-wizard-hint">{pendingServer?.displayName || pendingAppearance.serverUrl}</p>
       <p className="zr-wizard-hint">{t(pairingMissing ? 'hostAppearance.pairingMissing' : appearanceSave === 'failed' ? 'hostAppearance.failed' : appearanceSave === 'saving' ? 'hostAppearance.saving' : 'hostAppearance.awaitHandshake')}</p>
       <div className="zr-wizard-deviceActions">
-        {appearanceSave === 'failed' && !pairingMissing && <button type="button" className="zr-wizard-linkBtn" disabled={!canSaveAppearance} onClick={() => setAppearanceSave('waiting')}>{t('hostAppearance.retry')}</button>}
+        {appearanceSave === 'failed' && !pairingMissing && <button type="button" className="zr-wizard-linkBtn" disabled={!canSaveAppearance} onClick={() => setFailedAppearances(current => new Set([...current].filter(pending => pending !== pendingAppearance)))}>{t('hostAppearance.retry')}</button>}
         <button type="button" className="zr-wizard-linkBtn" disabled={appearanceSave === 'saving'} onClick={() => {
-          storePendingHostAppearance(undefined)
-          setPendingAppearance(undefined)
-          setAppearanceSave('waiting')
+          changePendingAppearances(current => current.filter(pending => pending !== pendingAppearance))
+          setFailedAppearances(current => new Set([...current].filter(pending => pending !== pendingAppearance)))
         }}>{t('hostAppearance.discardPending')}</button>
       </div>
     </div>
@@ -1840,7 +1859,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                     : serverRows.length === 0
                       ? t('settings.client.serversEmpty', { max: poolSummary.maxServers })
                       : t('wizard.overview.clientPairedNames', {
-                          names: serverRows.map((server) => (server.displayName !== '' ? server.displayName : server.serverUrl)).join('、'),
+                          names: serverRows.map(pairedServerName).join('、'),
                           max: poolSummary.maxServers,
                         })}
                 </p>
@@ -3009,7 +3028,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         <summary className="zr-wizard-label">{t('hostAppearance.edit')}</summary>
                         <HostAppearanceFields style={pairAppearance} preview={{
                           ...pairAppearancePreview, ...pairAppearance,
-                        }} disabled={clientClaimBusy || pendingAppearance !== undefined || !canSaveAppearance} onChange={setPairAppearance} t={t} />
+                        }} hostName={pairAppearanceServer?.displayName || clientServerUrl.trim() || t('hostAppearance.host')}
+                          customColors={hostConfig.customColors} onAddColor={color => config.addHostAppearanceColor(color)}
+                          disabled={clientClaimBusy || !canSaveAppearance} onChange={setPairAppearance} t={t} />
                         <p className="zr-wizard-hint">{t('hostAppearance.pairHint')}</p>
                       </details>
                       {pendingAppearanceNotice}
@@ -3355,7 +3376,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                                 data-selected={selected}
                                 onClick={() => setActiveClientEntryId(server.entryId)}
                               >
-                                {server.displayName !== '' ? server.displayName : server.serverUrl}
+                                {pairedServerName(server)}
                               </button>
                             )
                           })}
@@ -3365,7 +3386,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       {activeServer !== undefined ? (
                         <div className="zr-wizard-serviceInfo">
                           <span className="zr-wizard-dot" data-state={serverDotState(activeServer.state)} />
-                          <span className="zr-wizard-lightName">{activeServer.displayName !== '' ? activeServer.displayName : activeServer.serverUrl}</span>
+                          <span className="zr-wizard-lightName">{pairedServerName(activeServer)}</span>
                           <span className="zr-wizard-hint">{activeServer.serverUrl}</span>
                         </div>
                       ) : null}
@@ -3777,13 +3798,15 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 <ul className="zr-wizard-deviceList">
                   {serverRows.map((server) => {
                     const badge = serverBadgeCopy(server, now, t)
-                    const name = server.displayName !== '' ? server.displayName : server.serverUrl
+                    const originalName = server.displayName || server.serverUrl
+                    const name = pairedServerName(server)
                     return (
                       <li key={server.entryId} className="zr-wizard-deviceItem">
                         <div className="zr-wizard-deviceHead">
                           <div className="zr-wizard-deviceTitleRow">
                             <span className="zr-wizard-dot" data-state={serverDotState(server.state)} />
                             <span className="zr-wizard-lightName">{name}</span>
+                            {name !== originalName && originalName !== server.serverUrl && <span className="zr-wizard-hint">{originalName}</span>}
                             <span className="zr-wizard-deviceBadge" data-tone={badge.tone}>
                               {badge.text}
                             </span>
@@ -3847,7 +3870,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           </button>
                         </div>
                         {server.identityPending !== true && server.serverId !== 'local' && isSessionHostId(server.serverId) ? (
-                          <HostAppearanceEditor key={server.serverId} appearance={appearance} form={config} hostId={server.serverId} disabled={serverBusyEntry !== null} t={t} />
+                          <HostAppearanceEditor key={server.serverId} appearance={appearance} form={config} hostId={server.serverId} hostName={originalName} disabled={serverBusyEntry !== null} t={t} />
                         ) : <p className="zr-wizard-hint">{t('hostAppearance.awaitHandshake')}</p>}
                       </li>
                     )
@@ -4002,7 +4025,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           <span className="zr-wizard-hint">{device.nodeId}</span>
                         </div>
                         {device.path !== 'mismatch' && device.nodeId !== 'local' && isSessionHostId(device.nodeId) && (
-                          <HostAppearanceEditor appearance={appearance} form={config} hostId={device.nodeId} disabled={peerBusyNode !== null} t={t} />
+                          <HostAppearanceEditor appearance={appearance} form={config} hostId={device.nodeId} hostName={device.name || device.nodeId} disabled={peerBusyNode !== null} t={t} />
                         )}
 
                         {device.path === 'mismatch' ? (

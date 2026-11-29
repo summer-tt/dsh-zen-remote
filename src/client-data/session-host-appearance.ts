@@ -4,13 +4,34 @@ import type { SettingsFormScope } from './settings-form.ts'
 
 export const HOST_APPEARANCE_FIELD = 'sessionHostAppearance'
 export const HOST_COLORS = ['gray', 'blue', 'teal', 'violet', 'amber', 'rose', 'indigo', 'green'] as const
-export const HOST_ICONS = ['monitor', 'server', 'laptop', 'cloud', 'terminal'] as const
-export type HostColor = (typeof HOST_COLORS)[number]
-export type HostIcon = (typeof HOST_ICONS)[number]
+export const COMMON_HOST_ICONS = ['cloud', 'server', 'laptop', 'cluster', 'terminal', 'database', 'chip', 'box'] as const
+export const HOST_ICONS = [
+  ...COMMON_HOST_ICONS, 'rack', 'hub', 'cabinet', 'gpu', 'flask', 'robot', 'board', 'tower', 'drive', 'usb',
+  'memory', 'mobile', 'disk', 'fan', 'cube', 'tablet', 'keyboard', 'switcher', 'hexagon', 'triangle', 'diamond',
+  'rings', 'minipc', 'orb',
+] as const
+export type HostPresetColor = (typeof HOST_COLORS)[number]
+export type HostHexColor = `#${string}`
+export type HostColor = HostPresetColor | HostHexColor
+export type SelectableHostIcon = (typeof HOST_ICONS)[number]
+export type HostIcon = SelectableHostIcon | 'monitor'
+
+const PRESET_HEX: Record<HostPresetColor, HostHexColor> = {
+  gray: '#606875',
+  blue: '#2465a8',
+  teal: '#16776e',
+  violet: '#744ab2',
+  amber: '#925700',
+  rose: '#a63564',
+  indigo: '#4754ad',
+  green: '#416f22',
+}
+const PRESET_HEX_VALUES = new Set(Object.values(PRESET_HEX))
 
 export interface HostStyle {
   color?: HostColor
   icon?: HostIcon
+  alias?: string
 }
 
 export interface HostAppearance {
@@ -18,9 +39,58 @@ export interface HostAppearance {
   sidebar: boolean
   header: boolean
   hosts: Readonly<Record<string, HostStyle>>
+  customColors: readonly HostHexColor[]
 }
 
-const DEFAULTS: HostAppearance = { enabled: true, sidebar: true, header: true, hosts: {} }
+const DEFAULTS: HostAppearance = { enabled: true, sidebar: true, header: true, hosts: {}, customColors: [] }
+
+export function normalizeHostHexColor(value: unknown): HostHexColor | undefined {
+  if (typeof value !== 'string') return undefined
+  const digits = value.trim().toLowerCase().replace(/^#/u, '')
+  return /^[0-9a-f]{6}$/u.test(digits) ? `#${digits}` : undefined
+}
+
+export function isHostPresetColor(value: unknown): value is HostPresetColor {
+  return typeof value === 'string' && Object.hasOwn(PRESET_HEX, value)
+}
+
+export function hostColorHex(color: HostColor): HostHexColor {
+  return isHostPresetColor(color) ? PRESET_HEX[color] : color
+}
+
+function parseCustomColors(values: readonly unknown[]): HostHexColor[] {
+  const colors = new Set<HostHexColor>()
+  for (const value of values) {
+    const hex = normalizeHostHexColor(value)
+    if (hex !== undefined && !PRESET_HEX_VALUES.has(hex)) colors.add(hex)
+  }
+  return [...colors]
+}
+
+export function allocateCloudStyle(
+  used: Iterable<HostStyle>,
+  customColors: readonly HostHexColor[] = [],
+  random = Math.random,
+): { icon: 'cloud'; color: HostColor } {
+  const taken = new Set<HostHexColor>()
+  for (const style of used) {
+    if (style.icon !== 'cloud' || style.color === undefined) continue
+    const hex = normalizeHostHexColor(hostColorHex(style.color))
+    if (hex !== undefined) taken.add(hex)
+  }
+  const palette: HostColor[] = [...HOST_COLORS, ...parseCustomColors(customColors)]
+  const available = palette.filter(color => !taken.has(hostColorHex(color)))
+  if (available.length > 0) {
+    return { icon: 'cloud', color: available[Math.floor(random() * available.length)]! }
+  }
+  // An odd step visits each 24-bit color once. At most taken.size + 1 candidates are needed.
+  const rgbCount = 0x1000000
+  for (let i = 0, rgb = 0xba5890; i < Math.min(taken.size + 1, rgbCount); i++, rgb = (rgb + 0x9e3779) % rgbCount) {
+    const color: HostHexColor = `#${rgb.toString(16).padStart(6, '0')}`
+    if (!taken.has(color)) return { icon: 'cloud', color }
+  }
+  throw new RangeError('All 24-bit cloud colors are in use')
+}
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
@@ -35,13 +105,17 @@ export function parseHostAppearance(value: unknown): HostAppearance {
   const hosts: Record<string, HostStyle> = {}
   for (const [key, entry] of Object.entries(asRecord(config.hosts))) {
     if (!isSessionHostId(key)) continue
-    const { color, icon } = asRecord(entry)
+    const { color, icon, alias } = asRecord(entry)
     const style: HostStyle = {}
-    if (HOST_COLORS.includes(color as HostColor)) style.color = color as HostColor
-    if (HOST_ICONS.includes(icon as HostIcon)) style.icon = icon as HostIcon
-    if (style.color !== undefined || style.icon !== undefined) hosts[key] = style
+    const validColor = isHostPresetColor(color) ? color : normalizeHostHexColor(color)
+    const validAlias = typeof alias === 'string' ? alias.trim() : ''
+    if (validColor !== undefined) style.color = validColor
+    if (icon === 'monitor' || HOST_ICONS.includes(icon as SelectableHostIcon)) style.icon = icon as HostIcon
+    if (validAlias) style.alias = validAlias
+    if (Object.keys(style).length > 0) hosts[key] = style
   }
-  return { enabled: config.enabled !== false, sidebar: config.sidebar !== false, header: config.header !== false, hosts }
+  const customColors = Array.isArray(config.customColors) ? parseCustomColors(config.customColors) : []
+  return { enabled: config.enabled !== false, sidebar: config.sidebar !== false, header: config.header !== false, hosts, customColors }
 }
 
 export function visibleSessionHostId(
@@ -54,7 +128,7 @@ export function visibleSessionHostId(
   return fromVirtual(sessionId)?.serverId ?? (surface === 'sidebar' ? 'local' : undefined)
 }
 
-export function resolveHostStyle(config: HostAppearance, hostId: string): Required<HostStyle> {
+export function resolveHostStyle(config: HostAppearance, hostId: string): Required<Pick<HostStyle, 'color' | 'icon'>> {
   const style = config.hosts[hostId]
   // The complete 32-bit id, including its upper bits, contributes to the palette.
   const id = Number.parseInt(hostId, 16)
@@ -65,14 +139,21 @@ export function resolveHostStyle(config: HostAppearance, hostId: string): Requir
   }
 }
 
-export function hostDisplayName(hostId: string, status: RemoteStatusView | undefined, localName: string): string {
-  if (hostId === 'local') return localName
+export function hostDisplayName(
+  hostId: string,
+  status: RemoteStatusView | undefined,
+  localName: string,
+  config?: HostAppearance,
+): string {
+  const local = config?.hosts.local?.alias || localName
+  if (hostId === 'local') return local
   const servers = status?.servers ?? {}
-  const server = servers[hostId]
-  const name = server?.displayName?.trim() || server?.serverName.trim() || hostId
-  const duplicate = name === localName || Object.entries(servers).some(([id, other]) =>
-    id !== hostId && (other.displayName?.trim() || other.serverName.trim() || id) === name,
-  )
+  const nameFor = (id: string): string => {
+    const server = servers[id]
+    return config?.hosts[id]?.alias || server?.displayName?.trim() || server?.serverName.trim() || id
+  }
+  const name = nameFor(hostId)
+  const duplicate = name === local || Object.keys(servers).some(id => id !== hostId && nameFor(id) === name)
   return duplicate ? `${name} (${hostId})` : name
 }
 

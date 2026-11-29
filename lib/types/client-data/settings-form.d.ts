@@ -24,6 +24,7 @@
  * separate task; the shapes mirror `lib/lan-gate-server.cjs`'s status payload
  * (devices / pairing) plus the T14 envelope (ok / gateway / config / viaGateway).
  */
+import { type HostHexColor, type HostStyle } from './session-host-appearance.ts';
 import { type PluginBridgeStatusView } from './plugin-bridge.ts';
 /** Where a resolved field value came from (mirror of src/config.ts's union; the client half cannot import the host module). */
 export type ConfigSource = 'env' | 'row' | 'file' | 'default';
@@ -990,6 +991,9 @@ export declare class ZenRemoteSettingsForm {
     /** Persist a host appearance change alongside the row's other instant edits. */
     writeHostAppearance(op: SettingsFormOp): Promise<boolean>;
     writeHostAppearanceFields(ops: readonly SettingsFormOp[]): Promise<boolean>;
+    /** Add a reusable color using the live revision and preserve existing entries. */
+    addHostAppearanceColor(value: HostHexColor): Promise<boolean>;
+    writePairedHostAppearance(hostId: string, draft: HostStyle, existingHostIds: readonly string[]): Promise<boolean>;
     /**
      * Drop ONE field's staged draft (T60): after the pairing write landed the
      * name in the row, the draft that produced it is stale — it now equals the

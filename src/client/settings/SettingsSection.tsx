@@ -32,6 +32,8 @@
  * summary view renders its one-liner alone and never fetches a thing.
  */
 
+import { confirmedAppearanceHost, readPendingHostAppearances, storePendingHostAppearances } from '../../client-data/paired-host-appearance.ts'
+import { isSessionHostId } from '../../client-data/session-host-appearance.ts'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
@@ -418,6 +420,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [pairCode, setPairCode] = useState('')
   const [claimBusy, setClaimBusy] = useState(false)
   const [claimFail, setClaimFail] = useState<PairFail | null>(null)
+  const [pendingAppearances, setPendingAppearances] = useState(readPendingHostAppearances)
+  const [appearanceWriteFailed, setAppearanceWriteFailed] = useState(false)
+  const appearanceWrite = useRef(false)
   const [unpairBusy, setUnpairBusy] = useState(false)
   const [unpairDone, setUnpairDone] = useState(false)
   // T43: the 立即重连 button's in-flight marker.
@@ -487,6 +492,23 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   // MS-7: the paired-server pool, in pairing order (empty on a legacy body),
   // and the cap the counters and the red alert read.
   const serverRows: readonly ClientServerView[] = clientView?.servers ?? []
+  const readyAppearance = pendingAppearances.find(pending => confirmedAppearanceHost(pending, serverRows, clientView?.appearanceProfile) !== undefined)
+  const appearanceHost = readyAppearance && confirmedAppearanceHost(readyAppearance, serverRows, clientView?.appearanceProfile)
+  useEffect(() => {
+    if (!readyAppearance || !appearanceHost || !form.writable || !form.available || form.saving || appearanceWriteFailed || appearanceWrite.current) return
+    appearanceWrite.current = true
+    void config.writePairedHostAppearance(appearanceHost, readyAppearance.style, readyAppearance.existingHostIds ?? []).then(saved => {
+      appearanceWrite.current = false
+      if (!saved) {
+        setAppearanceWriteFailed(true)
+        return
+      }
+      const next = readPendingHostAppearances().filter(pending => pending.entryId !== readyAppearance.entryId || pending.pairingId !== readyAppearance.pairingId)
+      storePendingHostAppearances(next)
+      setPendingAppearances(next)
+    })
+  }, [readyAppearance, appearanceHost, appearanceWriteFailed, form.writable, form.available, form.saving, config])
+
   // #56: the 立即重连 entries key off the REAL offline state, never the
   // presence of a scheduled retry — the ladder can legitimately sit
   // offline with no timer armed (a handshake a retry joined just died),
@@ -1036,10 +1058,21 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
       })
       const body = await res.json().catch(() => ({})) as ClaimRouteBody
       if (res.ok && body.ok === true) {
-        // MS-5/MS-7: the backend landed the pairing straight into
-        // zen-remote-state.json (the token never reaches the browser), so
-        // there is nothing to write here — only the FIRST activation still
-        // reloads, so the page's resident global streams reopen wrapped.
+        if (typeof body.entryId === 'string' && body.entryId && typeof body.deviceId === 'string' && body.deviceId && typeof body.appearanceProfile === 'string') {
+          const pending = {
+            entryId: body.entryId,
+            pairingId: body.deviceId,
+            serverUrl: typeof body.serverUrl === 'string' ? body.serverUrl : pairUrl.trim(),
+            profile: body.appearanceProfile,
+            style: {},
+            existingHostIds: serverRows.flatMap(server => server.serverId !== 'local' && isSessionHostId(server.serverId) ? [server.serverId] : []),
+          }
+          const next = [...readPendingHostAppearances().filter(entry => entry.entryId !== pending.entryId), pending]
+          storePendingHostAppearances(next)
+          setPendingAppearances(next)
+          setAppearanceWriteFailed(false)
+        }
+        // First activation reloads so the resident streams reopen wrapped.
         if (shouldReloadAfterClientActivation({
           wasEffectiveClient,
           nowClientRole: true,
@@ -2002,6 +2035,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
             {/* T60: the pairing button is disabled while the device-name
                 draft is invalid — this line says why. */}
             {form.serverName.invalid && <span className="zr-settings-hint" data-invalid="true">{t('settings.client.fixDeviceName')}</span>}
+            {appearanceWriteFailed && <span role="status" className="zr-settings-hint" data-invalid="true">{t('hostAppearance.failed')}{' '}
+              <button type="button" onClick={() => setAppearanceWriteFailed(false)}>{t('hostAppearance.retry')}</button>
+            </span>}
             {claimFail !== null && <span className="zr-settings-hint" data-invalid="true">{pairFailText(claimFail, t)}</span>}
           </div>
 
