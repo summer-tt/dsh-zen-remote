@@ -322,8 +322,16 @@ test('T34: desktop shell — the status icon and composer banner register and re
     assert.equal(typeof share.status.getSnapshot, 'function')
     const bannerShare = banner.options.inject('zr~abcd1234~session-a')
     assert.equal(typeof bannerShare.setComposerBlock, 'function')
+    const blocks = []
+    ctx.get = (name) => name === 'conversation' ? { blocks: { set: (...args) => blocks.push(args) } } : undefined
     bannerShare.setComposerBlock('reason')
+    bannerShare.setComposerBlock('offline', true)
     bannerShare.setComposerBlock(undefined)
+    assert.deepEqual(blocks, [
+      ['zr~abcd1234~session-a', { reason: 'reason' }],
+      ['zr~abcd1234~session-a', { reason: 'offline', allowOfflineStaging: true }],
+      ['zr~abcd1234~session-a', undefined],
+    ])
   } finally {
     delete globalThis.dshDesktop
   }
@@ -341,7 +349,7 @@ test('T34: desktop shell — the status icon and composer banner register and re
   assert.match(icon, /<span\b[^>]*\brole="img"[^>]*\baria-label=/s)
   assert.doesNotMatch(icon, /<button\b|\b(?:tabIndex|onClick|onKeyDown|onKeyUp)\s*=|\.unshare\(/)
   const banner = readFileSync(join(ROOT, 'src', 'client', 'RemoteComposerBanner.tsx'), 'utf8')
-  assert.ok(banner.includes('setComposerBlock(text)'))
+  assert.ok(banner.includes('setComposerBlock(text, transient ? true : undefined)'))
   assert.ok(banner.includes('setComposerBlock(undefined)'))
   const css = readFileSync(join(ROOT, 'src', 'client', 'remote-status-css.ts'), 'utf8')
   assert.ok(!css.includes('data-zr-remote-readonly'))

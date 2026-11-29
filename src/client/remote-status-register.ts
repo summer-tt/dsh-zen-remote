@@ -49,7 +49,7 @@ export type RemoteComposerBannerComponent = (props: RemoteComposerBannerProps) =
  * hard-depending on the host's type layout.
  */
 interface ComposerBlocksLike {
-  set(sessionId: SessionId, block: { readonly reason: string } | undefined): void
+  set(sessionId: SessionId, block: { readonly reason: string; readonly allowOfflineStaging?: true } | undefined): void
 }
 
 /** Resolve the composer-block registry at CALL time, or undefined where the
@@ -99,8 +99,10 @@ export function registerRemoteStatusUi(
       // Raise/clear THIS session's composer block (undefined clears — the
       // contract's own clear method; `forget` would drop the store
       // entirely and is the host's teardown verb, not ours).
-      setComposerBlock: (reason: string | undefined) => {
-        composerBlocksOf(ctx)?.set(sessionId, reason === undefined ? undefined : { reason })
+      setComposerBlock: (reason: string | undefined, allowOfflineStaging?: true) => {
+        composerBlocksOf(ctx)?.set(sessionId, reason === undefined ? undefined : {
+          reason, ...(allowOfflineStaging === true ? { allowOfflineStaging } : {}),
+        })
       },
     }),
   }, banner))

@@ -28,7 +28,7 @@
 
 import { useCallback, useLayoutEffect, useSyncExternalStore } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import { bannerText, subscribeIfVirtual } from '../client-data/remote-status.ts'
+import { bannerText, resolveServerStatusView, subscribeIfVirtual } from '../client-data/remote-status.ts'
 import type { RemoteStatusStore } from '../client-data/remote-status.ts'
 import { isVirtual } from '../virtual-id.js'
 import { NS } from './locales.ts'
@@ -41,7 +41,7 @@ export interface RemoteComposerBannerProps extends PropsRuntime<'conversation.in
    * service's `blocks.set`, bound per session by the registration). `undefined`
    * clears. A composition whose conversation service is absent (no composer)
    * gets a no-op binding — the banner still renders, the disable degrades. */
-  setComposerBlock: (reason: string | undefined) => void
+  setComposerBlock: (reason: string | undefined, allowOfflineStaging?: true) => void
 }
 
 export function RemoteComposerBanner({ sessionId, status, t, setComposerBlock }: RemoteComposerBannerProps) {
@@ -56,17 +56,18 @@ export function RemoteComposerBanner({ sessionId, status, t, setComposerBlock }:
   )
   const virtual = isVirtual(sessionId)
   const text = virtual && snap.ready ? bannerText(snap.view, sessionId, t) : undefined
+  const transient = snap.view?.closed[sessionId] === undefined && resolveServerStatusView(snap.view, sessionId)?.state === 'offline'
   // Raise the block in the same commit that draws the banner (layout effect:
   // before paint). The cleanup is what restores the composer — when the
   // link recovers, the session closes, or the component unmounts, the block
   // goes with it.
   useLayoutEffect(() => {
     if (text === undefined) return
-    setComposerBlock(text)
+    setComposerBlock(text, transient ? true : undefined)
     return () => {
       setComposerBlock(undefined)
     }
-  }, [text, sessionId, setComposerBlock])
+  }, [text, transient, sessionId, setComposerBlock])
   if (!virtual || !snap.ready || text === undefined) return null
   return (
     <div className="zr-remote-banner" data-zen-remote="remote-banner" role="status">

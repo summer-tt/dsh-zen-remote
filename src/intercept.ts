@@ -517,6 +517,8 @@ export type InterceptLang = MergerLang
 const INTERCEPT_COPY = {
   zh: {
     writeOffline: '服务端离线，远程会话暂时只读',
+    promptRouteMismatch: '远程会话的发送路由已变化，消息尚未提交',
+    expectedTurnUnsupported: '服务端无法验证待发送消息的目标回合',
     closed: '远程已关闭',
     notConnected: '尚未连接到服务端',
     mismatch: '此远程会话属于其他主服务端',
@@ -534,6 +536,8 @@ const INTERCEPT_COPY = {
   },
   en: {
     writeOffline: 'Server offline — remote session is temporarily read-only',
+    promptRouteMismatch: 'The remote prompt route changed before submission',
+    expectedTurnUnsupported: 'The server cannot verify the turn for a staged prompt',
     closed: 'Remote closed',
     notConnected: 'Not connected to the server yet',
     mismatch: 'This remote session belongs to another server',
@@ -3804,12 +3808,56 @@ async function* mergedMultiSnapshotStream(deps: MultiSnapshotStreamDeps): AsyncG
 
 interface HistoryRoute {
   readonly serverId: string
+  /** Per-leg in-flight request fence: a fresh randomUUID for EVERY `$zr/events` leg. */
   readonly epoch: string
   readonly leg: string
   readonly client: RelayClient
   readonly peer: unknown
   readonly pairing: object
   readonly controller: AbortController
+  /**
+   * The continuity identity: stable across every PROVEN-TRANSIENT loss of the
+   * leg while `(serverId, pairing, peer, shareEpoch)` all hold, so the Core may keep
+   * its authorized history across the reconnect gap instead of revoking it.
+   * A terminal loss (unshare, re-pair, peer change, share-epoch rotation) lets
+   * the next leg mint a DIFFERENT one — the Core then sees no match and revokes
+   * exactly as before. Opaque; the Host leg itself never rides the frame.
+   */
+  readonly continuityEpoch: string
+  /**
+   * The Host's share-table epoch as of this leg's `history-ready` (rotated by
+   * the Host on EVERY unshare, even with no subscriber). `undefined` only for a
+   * legacy Host that does not send it — such a route may never suspend/resume.
+   */
+  readonly shareEpoch: string | undefined
+  /**
+   * Whether the Host behind this leg accepted strict-steer prompts
+   * (`expectedTurn`) at the handshake this route was opened under. Rides the
+   * active and suspended frames so the browser can gate staged sends; true
+   * or absent, never false.
+   */
+  readonly supportsExpectedPromptTurn?: true
+}
+
+/**
+ * The retained identity of a route closed on a proven transient loss. The
+ * parts that must still match at the next leg are `pairing` (a re-pair
+ * replaces it), `peer` (a Core owner change replaces it) and `shareEpoch`
+ * (the Host rotates it on EVERY unshare, with or without subscribers — the
+ * fence for an unshare that happened while this leg was detached). The Host
+ * leg is NOT part of the match: the Host mints a FRESH leg on every
+ * `$zr/events` open, so a transient reopen always carries a new leg.
+ * `routeEpoch` is the DEAD leg's epoch, re-announced on a new Web generation
+ * so the Core can line the re-announcement up with the suspend it saw.
+ */
+interface SuspendedContinuity {
+  readonly pairing: object
+  readonly peer: unknown
+  readonly shareEpoch: string
+  readonly continuityEpoch: string
+  readonly routeEpoch: string
+  /** Carried so the re-announcement after a Web-carrier reopen still tells the browser whether staged strict-steer sends may resume. */
+  readonly supportsExpectedPromptTurn: true | undefined
 }
 
 function historyRequest(endpoint: string, args: unknown): Record<string, unknown> | undefined {
@@ -3826,6 +3874,14 @@ interface PoolEventSlot {
   historyPairing?: object
   historyEvents?: boolean
   historyRoute?: HistoryRoute
+  /**
+   * Set by the pump's catch when the leg died of a LINK fact (`offline`,
+   * `server-restart`) and cleared on every leg open: the only cause the
+   * route close treats as a proven transient loss. Anything else — a
+   * refusal, an `unshared` frame, a clean end — leaves it false and the
+   * close stays terminal.
+   */
+  linkDownAtEnd: boolean
   controller: AbortController | undefined
   offState: () => void
   /** This server's shown-and-uncanceled virtual eventIds — the orphan-close
@@ -3855,7 +3911,34 @@ interface MergedEventsStreamMultiDeps {
   watchUninstall(fn: () => void): () => void
   history?: {
     peer: unknown
-    change(route: HistoryRoute, available: boolean): void
+    /**
+     * @param suspended - the route closed on a PROVEN transient loss and its
+     * continuity is retained: the Zen history cache stays warm and the Core
+     * gets `available:false, suspended:true` with the continuityEpoch.
+     */
+    change(route: HistoryRoute, available: boolean, suspended?: boolean): void
+    /**
+     * Install-scoped (NOT per merged stream): one suspended continuity per
+     * server, surviving the Web carrier's own generation change so the NEXT
+     * merged stream can re-announce and later resume it. Keyed by serverId.
+     */
+    readonly suspended: Map<string, SuspendedContinuity>
+    /**
+     * Whether the intercept is still installed AND the history browser peer
+     * is unchanged — the two facts that make the caller's `$events` abort a
+     * transient carrier loss (Core's ConnectionController reopens the next
+     * generation under the same peer) rather than a terminal teardown.
+     */
+    readonly liveOwner: () => boolean
+    /**
+     * Drop a suspended continuity for good (hard wall, identity/epoch mismatch,
+     * or a re-announcement the current pairing/peer/state no longer vouches
+     * for): the install owns the Zen history cache, so it purges the server's
+     * cache here — there is no live route whose close would do it — and the
+     * stream layer emits the terminal `available:false` on the entry's own
+     * epochs so the Core discards what it retained.
+     */
+    readonly purge: (serverId: string) => void
   }
   onServerSessionsRemoved?: (fn: (serverId: string, virtualIds: readonly string[]) => void) => () => void
   rememberSession?: (virtualId: string) => void
@@ -4109,20 +4192,178 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   }
 
   const historySignals = new WeakSet<object>()
-  const historyRouteFrame = (route: HistoryRoute, available: boolean): void => {
-    const frame = { type: 'emit', event: 'api-session/history-route', args: [{
+  /**
+   * Install-scoped via `deps.history.suspended` (see the deps doc): the ONE
+   * suspended continuity per server survives this merged stream's own
+   * teardown, so a Web-carrier generation change neither loses it nor
+   * resumes it by accident. Absent when history is not wired (no peer).
+   */
+  const suspendedContinuity = deps.history?.suspended
+  /**
+   * Emit the TERMINAL close of a suspended entry (no `suspended`, its own
+   * dead routeEpoch and continuityEpoch): the one frame that tells the Core
+   * to discard what it retained. Never a resume.
+   */
+  const emitTerminalFor = (serverId: string, suspended: SuspendedContinuity): void => {
+    if (!localOpened) return
+    channel.push({ type: 'emit', event: 'api-session/history-route', args: [{
+      serverId, routeEpoch: suspended.routeEpoch, available: false, continuityEpoch: suspended.continuityEpoch,
+    }] })
+  }
+  /**
+   * Drop a suspended continuity for good and make the loss visible on BOTH
+   * sides: the install purges the server's Zen cache (there is no live route
+   * whose close would), and the Core gets the terminal frame. Safe to call
+   * with no entry (a no-op). `exceptRouteEpoch` suppresses the frame when
+   * the caller is about to close THAT very route itself (same dead epoch).
+   */
+  const dropSuspendedContinuity = (serverId: string, exceptRouteEpoch?: string): void => {
+    const suspended = suspendedContinuity?.get(serverId)
+    if (suspended === undefined) return
+    suspendedContinuity?.delete(serverId)
+    deps.history?.purge(serverId)
+    if (suspended.routeEpoch !== exceptRouteEpoch) emitTerminalFor(serverId, suspended)
+  }
+  /**
+   * Re-announce every suspended continuity to a fresh Web generation that
+   * still finds its Zen leg offline: the Core sees `available:false,
+   * suspended:true` again, with the SAME continuityEpoch and the dead leg's
+   * routeEpoch, and may keep holding the authorized history.
+   *
+   * Every entry is RE-VALIDATED against the live facts before it is
+   * replayed — the subscription delivers no initial state, so a pairing that
+   * was replaced, a peer that changed, or a client that went `unpaired` /
+   * `revoked` while the Web carrier was dormant has NOT been seen here yet.
+   * A failed entry is purged (terminal frame + cache wipe), never replayed.
+   */
+  const announceSuspended = (): void => {
+    if (suspendedContinuity === undefined) return
+    const peer = deps.history?.peer
+    for (const [serverId, suspended] of [...suspendedContinuity]) {
+      const slot = slots.get(serverId)
+      // A slot that already reopened its leg has its live route; the pump
+      // emits the resume itself and the entry was consumed on resume.
+      if (slot !== undefined && slot.historyRoute !== undefined) continue
+      const stillVouched = peer !== undefined && suspended.peer === peer &&
+        slot !== undefined && slot.historyPairing !== undefined && suspended.pairing === slot.historyPairing &&
+        slot.client.state !== 'unpaired' && slot.client.state !== 'revoked'
+      if (!stillVouched) {
+        dropSuspendedContinuity(serverId)
+        continue
+      }
+      channel.push({ type: 'emit', event: 'api-session/history-route', args: [{
+        serverId, routeEpoch: suspended.routeEpoch, available: false,
+        continuityEpoch: suspended.continuityEpoch, suspended: true,
+        ...(suspended.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
+      }] })
+    }
+  }
+  /**
+   * The per-Web-generation history-route replay: suspended continuities
+   * FIRST, then every live route's `available:true`. Runs once the Core's
+   * `api-session/history-owner` has been seen on this generation (so a new
+   * owner epoch is already known), with a short fallback for a Host that
+   * never emits one. Idempotent per generation.
+   */
+  let historyOwnerSeen = false
+  let historyReplayTimer: unknown
+  const replayHistoryRoutes = (): void => {
+    if (historyReplayTimer !== undefined) {
+      clock.clearTimeout(historyReplayTimer)
+      historyReplayTimer = undefined
+    }
+    if (!alive || !localOpened || historyRoutesReplayed) return
+    historyRoutesReplayed = true
+    announceSuspended()
+    for (const slot of [...slots.values()]) {
+      if (slot.historyRoute !== undefined) historyRouteFrame(slot.historyRoute, true)
+    }
+  }
+  const HISTORY_OWNER_FALLBACK_MS = 250
+  const scheduleHistoryReplay = (): void => {
+    if (historyOwnerSeen || historyReplayTimer !== undefined) return
+    historyReplayTimer = clock.setTimeout(() => {
+      historyReplayTimer = undefined
+      replayHistoryRoutes()
+    }, HISTORY_OWNER_FALLBACK_MS)
+  }
+  let historyRoutesReplayed = false
+  const historyRouteFrame = (route: HistoryRoute, available: boolean, suspended = false): void => {
+    // Before this generation's owner notice, the Core would drop the frame;
+    // the live route is already in `historyRoutes` (reads work), and the
+    // replay below announces it once the owner is known.
+    if (!historyRoutesReplayed) return
+    // LEGACY Host (no verified shareEpoch): the frame carries NO continuity
+    // and NO staged-send capability — exactly the pre-continuity wire. A
+    // Core that saw a continuityEpoch here would park the route on a later
+    // physical disconnect, with nothing that could ever resume it.
+    const continuous = route.shareEpoch !== undefined
+    const entry: Record<string, unknown> = {
       serverId: route.serverId, routeEpoch: route.epoch, available,
-    }] }
+      ...(continuous ? { continuityEpoch: route.continuityEpoch } : {}),
+      ...(suspended && continuous ? { suspended: true } : {}),
+      ...(continuous && route.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
+    }
+    const frame = { type: 'emit', event: 'api-session/history-route', args: [entry] }
     if (available) historySignals.add(frame)
     channel.push(frame)
   }
-  const closeHistoryRoute = (slot: PoolEventSlot): void => {
+  /**
+   * Close the slot's history route. `transient` is the ONLY path that keeps
+   * the continuity: the route's in-flight requests are still fenced off (the
+   * epoch is gone from `historyRoutes` and the controller aborted) and the
+   * Core still receives `available:false` — but with `suspended:true` and
+   * the continuityEpoch, so it may retain authorized history and resume on
+   * the matching `available:true`. A terminal close drops the entry, wipes
+   * the Zen history cache for the server, and sends the bare `available:false`
+   * exactly as before. `preserveSuspended` (the stream's own final teardown
+   * after a local-leg death) leaves an already-suspended entry in place for
+   * the next merged stream instead of dropping it.
+   */
+  const closeHistoryRoute = (slot: PoolEventSlot, transient = false, preserveSuspended = false): void => {
     const route = slot.historyRoute
-    if (route === undefined) return
+    if (route === undefined) {
+      if (!transient && !preserveSuspended) dropSuspendedContinuity(slot.serverId)
+      return
+    }
     delete slot.historyRoute
-    deps.history?.change(route, false)
+    // A legacy Host (no share epoch on the ready) can never suspend: without
+    // the epoch the client cannot prove no unshare happened while detached.
+    const keep = transient && alive && !slot.removed && suspendedContinuity !== undefined &&
+      route.shareEpoch !== undefined &&
+      route.peer !== undefined && route.peer === deps.history?.peer &&
+      route.client.state !== 'unpaired' && route.client.state !== 'revoked'
+    if (keep) {
+      suspendedContinuity!.set(slot.serverId, {
+        pairing: route.pairing, peer: route.peer, shareEpoch: route.shareEpoch!,
+        continuityEpoch: route.continuityEpoch, routeEpoch: route.epoch,
+        supportsExpectedPromptTurn: route.supportsExpectedPromptTurn,
+      })
+    } else if (!preserveSuspended) {
+      dropSuspendedContinuity(slot.serverId, route.epoch)
+    }
+    deps.history?.change(route, false, keep)
     route.controller.abort()
-    if (localOpened) historyRouteFrame(route, false)
+    if (localOpened) historyRouteFrame(route, false, keep)
+  }
+  /**
+   * The continuityEpoch for a NEW leg on `slot` authorized under `shareEpoch`:
+   * the suspended one when the identity that can survive a gap — `pairing`,
+   * `peer`, `shareEpoch` — still matches (the entry is CONSUMED, one resume
+   * per suspend), else a fresh opaque UUID with the stale entry dropped. A
+   * legacy Host (no share epoch) never matches. The Host leg is deliberately
+   * NOT compared: it rotates on every stream open by Host design.
+   */
+  const continuityEpochFor = (slot: PoolEventSlot, shareEpoch: string | undefined): { continuityEpoch: string; resumed: boolean } => {
+    const suspended = suspendedContinuity?.get(slot.serverId)
+    const peer = deps.history?.peer
+    if (suspended !== undefined && peer !== undefined && slot.historyPairing !== undefined && shareEpoch !== undefined &&
+      suspended.pairing === slot.historyPairing && suspended.peer === peer && suspended.shareEpoch === shareEpoch) {
+      suspendedContinuity?.delete(slot.serverId)
+      return { continuityEpoch: suspended.continuityEpoch, resumed: true }
+    }
+    dropSuspendedContinuity(slot.serverId)
+    return { continuityEpoch: randomUUID(), resumed: false }
   }
   const acceptHistoryEvent = (slot: PoolEventSlot, frame: unknown): boolean => {
     if (!isPlainObject(frame) || (frame.type !== 'history-ready' && frame.type !== 'history-unshared')) return false
@@ -4136,10 +4377,30 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         serverId: slot.serverId, routeEpoch: previous.epoch, sessionId: toVirtual(slot.serverId, frame.sessionId),
       }] })
     } else if (previous !== undefined) return true
+    // The share epoch this leg is authorized under. Both frame types carry
+    // it on a current Host (`history-ready` at open, `history-unshared`
+    // after the post-unshare leg rotation — the sub-client opens its new
+    // route from THAT frame, so it must not read as legacy). A legacy Host
+    // sends none on either: the route still serves reads, but can never
+    // suspend/resume (`shareEpoch` undefined fails the keep-guard and match).
+    const shareEpoch = typeof frame.shareEpoch === 'string' && /^[a-f0-9]{32}$/u.test(frame.shareEpoch)
+      ? frame.shareEpoch
+      : undefined
+    // Resolve the continuity BEFORE the terminal close below (which drops
+    // the suspended entry): a resume needs the identity match first. On the
+    // `history-unshared` path the Host has rotated `shareEpoch`, so a
+    // suspended entry from before the unshare never matches — it is purged
+    // here (terminal frame + cache wipe) and the new route starts fresh.
+    const { continuityEpoch } = continuityEpochFor(slot, shareEpoch)
     closeHistoryRoute(slot)
     const route = {
       serverId: slot.serverId, epoch: randomUUID(), leg: frame.leg, client: slot.client,
       peer: deps.history.peer, pairing: slot.historyPairing, controller: new AbortController(),
+      continuityEpoch, shareEpoch,
+      // Staged sends need a Host-proven share epoch; a legacy Host has none,
+      // so its route must not advertise the capability even if some other
+      // handshake field says yes (no false positive for the composer gate).
+      ...(shareEpoch !== undefined && slot.client.handshakeInfo?.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true as const } : {}),
     }
     slot.historyRoute = route
     deps.history.change(route, true)
@@ -4156,6 +4417,9 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         }
         const controller = new AbortController()
         slot.controller = controller
+        // Cleared per leg: only a LINK-fact death of THIS leg (the catch
+        // below) may turn the route close into a suspend.
+        slot.linkDownAtEnd = false
         try {
           slot.historyEvents = deps.history !== undefined && slot.historyPairing !== undefined &&
             slot.client.handshakeInfo?.supportsVerifiedHistoryWindow === true
@@ -4221,11 +4485,34 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
             channel.push(rewritten)
           }
         } catch (error) {
+          // The classification the route close needs: a RelayError whose code
+          // is a LINK fact (`offline`, `server-restart`) and NOT our own
+          // abort — the one proven-transient cause. A refusal (`unshared`,
+          // `not-shared`, a wall), a clean end, or a controller abort (state
+          // handler / retire / uninstall) stays terminal.
+          // The error's CODE is the link fact; `controller.signal.aborted` is
+          // NOT part of the test — the client's own state flip to `offline`
+          // runs the slot's state handler, which aborts this controller as a
+          // CONSEQUENCE of the same death and may win the race to this catch.
+          // A genuine terminal abort (retire, uninstall, a capability flip)
+          // surfaces as a plain AbortError, never as a RelayError link code.
+          slot.linkDownAtEnd = error instanceof RelayError && LINK_DOWN_CODES.has(error.code) &&
+            alive && !slot.removed
           if (alive && !slot.removed && !controller.signal.aborted && signal?.aborted !== true) {
             recordFailure('$zr/events', error instanceof RelayError ? error.code : 'internal')
           }
         } finally {
-          closeHistoryRoute(slot)
+          // `linkDownAtEnd` classifies a death THIS catch saw as a link
+          // fact. When it is false the route may STILL be a suspend the
+          // caller already classified (the caller abort / slot state handler
+          // ran first and aborted this controller; the catch then saw a bare
+          // AbortError with `alive` already false): that path removed
+          // `slot.historyRoute` and stored the entry, so a terminal close
+          // here would drop what was just retained. Hence preserve: any
+          // genuine terminal teardown (retire, uninstall, wall) has already
+          // dropped the entry itself, so there is nothing left to protect.
+          closeHistoryRoute(slot, slot.linkDownAtEnd, true)
+          slot.linkDownAtEnd = false
           if (slot.controller === controller) slot.controller = undefined
         }
         // THIS leg is over — close only ITS prompts. A disconnect is not a
@@ -4331,6 +4618,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         client: entry.client,
         ...(historyPairing !== undefined ? { historyPairing } : {}),
         controller: undefined,
+        linkDownAtEnd: false,
         offState: () => {},
         shownEvents: new Set(),
         reopenDelayMs: REMOTE_REOPEN_FIRST_MS,
@@ -4346,16 +4634,32 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         try {
           const firstOnline = state === 'online' && slot.stateSeen !== 'online'
           slot.stateSeen = state
-          const historyEvents = slot.historyPairing !== undefined && state === 'online' &&
-            slot.client.handshakeInfo?.supportsVerifiedHistoryWindow === true
-          if (slot.controller !== undefined && historyEvents !== slot.historyEvents) {
-            closeHistoryRoute(slot)
-            slot.controller.abort()
-          }
           if (state === 'unpaired' || state === 'revoked') {
+            // A hard wall: the credentials are gone or refused. Any
+            // continuity waiting for a resume on this server is dead even
+            // with no route open right now — a later re-pair must never
+            // resume onto it (the re-pair replaces `pairing` anyway).
+            if (slot.controller !== undefined) {
+              closeHistoryRoute(slot)
+              slot.controller.abort()
+            }
+            dropSuspendedContinuity(serverId)
             slot.controller?.abort()
             noteSlotIdentity(slot)
             return
+          }
+          // Leaving `online` for any OTHER reason (offline, connecting,
+          // incompatible) is the transport death itself: RelayClient flips
+          // state SYNCHRONOUSLY before it throws the typed `offline` the
+          // pump's catch would see, so THIS handler runs first and must
+          // classify the close as a suspend here — a terminal close would
+          // drop the route (and its retained continuity) before the pump
+          // could keep it. Back `online`, a capability flip stays terminal.
+          const historyEvents = slot.historyPairing !== undefined && state === 'online' &&
+            slot.client.handshakeInfo?.supportsVerifiedHistoryWindow === true
+          if (slot.controller !== undefined && historyEvents !== slot.historyEvents) {
+            closeHistoryRoute(slot, state !== 'online')
+            slot.controller.abort()
           }
           noteSlotIdentity(slot)
           if (state === 'online' && firstOnline) noteFirstOnline(slot)
@@ -4399,17 +4703,40 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     flushWaiters()
   }) ?? (() => {})
 
-  const onExternalAbort = (): void => {
-    alive = false
+  /**
+   * Tear the merged stream down. `transient` marks the ONE non-terminal
+   * entry: the local `$events` leg ended (pumpLocal below) — Core's own
+   * RemoteStream reopens it on a new generation with the SAME browserPeer,
+   * so every `(serverId, pairing, peer, leg)` survives and the routes may
+   * suspend. The caller's abort and the plugin uninstall are terminal.
+   */
+  const onExternalAbort = (transient: boolean): void => {
+    // The routes close while `alive` still reads true: closeHistoryRoute's
+    // keep-guard checks it, and the transient entry IS a live-stream event.
     for (const slot of [...slots.values()]) {
-      closeHistoryRoute(slot)
+      closeHistoryRoute(slot, transient)
       slot.controller?.abort()
     }
+    alive = false
+    if (!transient) suspendedContinuity?.clear()
     flushWaiters()
     channel.end()
   }
-  if (signal !== undefined) signal.addEventListener('abort', onExternalAbort)
-  const offUninstall = deps.history === undefined ? () => {} : deps.watchUninstall(onExternalAbort)
+  // The two listeners must be zero-arg closures: an AbortSignal listener
+  // receives its Event as argument 1, which would otherwise read as `true`.
+  //
+  // The CALLER's abort is Core's own ConnectionController ending a
+  // generation (manual reconnect, browser offline/online, a generation
+  // death): it loops and reopens `$events` under the SAME browserPeer, so
+  // while the install is live and the owner unchanged this is a TRANSIENT
+  // loss and the routes suspend. Only the plugin uninstall (which flips
+  // `installed` first) and an owner change are terminal.
+  const onCallerAbort = (): void => {
+    onExternalAbort(deps.history?.liveOwner() === true)
+  }
+  const onLocalLegEnded = (): void => onExternalAbort(true)
+  if (signal !== undefined) signal.addEventListener('abort', onCallerAbort)
+  const offUninstall = deps.history === undefined ? () => {} : deps.watchUninstall(onCallerAbort)
 
   if (alive) scanSlots()
 
@@ -4437,19 +4764,37 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
             deferredSummarySync = false
             runSummarySync(pendingBatch)
           }
+          // The history-route replay waits for the Core's own
+          // `api-session/history-owner` frame (next local frame after `ready`,
+          // see the observation below): a new Web generation may carry a
+          // DIFFERENT owner epoch, and the Core only accepts history
+          // authorization once it knows whose it is. Fallback if the Core
+          // never sends one (older Host): the short timer below.
+          scheduleHistoryReplay()
           for (const slot of [...slots.values()]) {
-            if (slot.historyRoute !== undefined) historyRouteFrame(slot.historyRoute, true)
             if (slot.statusDeferred) {
               slot.statusDeferred = false
               runStatusSync(slot)
             }
           }
         }
+        // Core's Host emits `ready` then `api-session/history-owner` as the
+        // first two frames of its `$events` stream (gateway index.ts). That
+        // owner notice is the gate for every history-route frame Zen
+        // replays on this generation.
+        if (!historyOwnerSeen && isPlainObject(result.value) && result.value.type === 'emit' &&
+          result.value.event === 'api-session/history-owner') {
+          historyOwnerSeen = true
+          replayHistoryRoutes()
+        }
       }
     } catch (error) {
       if (alive) channel.fail(error)
     }
-    if (alive) onExternalAbort()
+    // The local `$events` leg ended: the ONE transient teardown. Core's
+    // RemoteStream reopens `$events` on a new generation under the SAME
+    // browserPeer, and the new merged stream resumes the routes.
+    if (alive) onLocalLegEnded()
   }
 
   void pumpLocal()
@@ -4466,15 +4811,28 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   } finally {
     alive = false
     if (retryTimer !== undefined) clock.clearTimeout(retryTimer)
+    // The owner-notice fallback must not outlive the stream: a teardown
+    // before the notice leaves it armed, and its callback would push into a
+    // dead channel.
+    if (historyReplayTimer !== undefined) {
+      clock.clearTimeout(historyReplayTimer)
+      historyReplayTimer = undefined
+    }
     offSyncRequest()
     offPool()
     offUninstall()
     offServerRemoved()
-    if (signal !== undefined) signal.removeEventListener('abort', onExternalAbort)
+    if (signal !== undefined) signal.removeEventListener('abort', onCallerAbort)
+    // A consumer-close right after a local-leg death is the normal reopen
+    // handoff: the suspended continuities belong to the NEXT merged stream
+    // (same install, same `historyRoutes` map) and must survive it. Any
+    // other consumer-close (caller abort, uninstall, a thrown error) is
+    // terminal — those already cleared the map in their own teardown, so
+    // `preserveSuspended` has nothing to preserve there.
     for (const slot of [...slots.values()]) {
       slot.removed = true
       slot.offState()
-      closeHistoryRoute(slot)
+      closeHistoryRoute(slot, false, true)
       slot.controller?.abort()
     }
     slots.clear()
@@ -4534,6 +4892,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   const singleRelay = relay as RelayClient
   const singleGetServerId = getServerId as () => string | undefined
   const historyRoutes = new Map<string, HistoryRoute>()
+  /**
+   * Install-scoped suspended continuities (one per serverId), surviving
+   * each merged `$events` stream's own teardown so a Web-carrier generation
+   * change neither loses nor accidentally resumes one. Cleared on uninstall.
+   */
+  const suspendedContinuities = new Map<string, SuspendedContinuity>()
   const isHistoryBrowser = (peer: unknown): boolean => peer !== undefined && peer === options.getHistoryBrowserPeer?.()
   const isCurrentHistoryRoute = (route: HistoryRoute): boolean => {
     const target = pool?.getByServerId(route.serverId)
@@ -5272,16 +5636,21 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     peer?: unknown,
   ): Promise<DispatchEnvelope> {
     const verified = historyRequest(endpoint, args)?.verifiedHistoryWindow === true
+    const promptRequest = endpoint === 'session/prompt' && isPlainObject(args) && isPlainObject(args.request) ? args.request : undefined
+    const expectedRouteEpoch = promptRequest?.expectedRouteEpoch
+    const stagedPrompt = expectedRouteEpoch !== undefined || promptRequest?.expectedTurn !== undefined
     const verdict = validate(endpoint, virtuals)
-    if (!verdict.ok) return verified
-      ? failEnvelope(endpoint, HISTORY_ROUTE_CHANGED, HISTORY_ROUTE_CHANGED_MESSAGE)
-      : failEnvelope(endpoint, verdict.code, verdict.message)
+    if (!verdict.ok) {
+      if (stagedPrompt) return failEnvelope(endpoint, 'prompt-route-mismatch', copy().promptRouteMismatch)
+      if (verified) return failEnvelope(endpoint, HISTORY_ROUTE_CHANGED, HISTORY_ROUTE_CHANGED_MESSAGE)
+      return failEnvelope(endpoint, verdict.code, verdict.message)
+    }
     // A WRITE while the relay is not serving (T34, whitelist rule per
     // T34-fix): refused here, never sent — the call could only fail out
     // there, and the read paths answer for themselves (forwarded as today,
     // failing with their own transport error). Pool mode (MS-3): the verdict
     // names the TARGET leg — its state is the one that counts.
-    if (isRemoteWrite(endpoint) && verdict.client.state !== 'online') {
+    if (!stagedPrompt && isRemoteWrite(endpoint) && verdict.client.state !== 'online') {
       return failEnvelope(endpoint, 'remote-offline', copy().writeOffline)
     }
     const serverId = verdict.serverId
@@ -5363,9 +5732,28 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       const leaveFg = enterForeground(serverId)
       let value: unknown
       try {
-        value = historyRoute === undefined
-          ? await client.invoke(namespace, method, clone, signal)
-          : await client.invoke(namespace, method, clone, historyRouteSignal(historyRoute, signal), historyRoute.leg)
+        if (stagedPrompt) {
+          let promptRoute: HistoryRoute
+          try {
+            promptRoute = requireHistoryRoute(serverId, client, peer, expectedRouteEpoch)
+          } catch (error) {
+            if (!(error instanceof RelayError) || error.code !== HISTORY_ROUTE_CHANGED) throw error
+            return failEnvelope(endpoint, 'prompt-route-mismatch', copy().promptRouteMismatch)
+          }
+          if (promptRoute.shareEpoch === undefined) {
+            return failEnvelope(endpoint, 'prompt-route-mismatch', copy().promptRouteMismatch)
+          }
+          if (promptRoute.supportsExpectedPromptTurn !== true || client.handshakeInfo?.supportsExpectedPromptTurn !== true) {
+            return failEnvelope(endpoint, 'expected-turn-unsupported', copy().expectedTurnUnsupported)
+          }
+          if (isPlainObject(clone) && isPlainObject(clone.request)) delete clone.request.expectedRouteEpoch
+          // The write's outcome belongs to the invoke even after its event leg ends.
+          value = await client.invoke(namespace, method, clone, signal, promptRoute.leg)
+        } else {
+          value = historyRoute === undefined
+            ? await client.invoke(namespace, method, clone, signal)
+            : await client.invoke(namespace, method, clone, historyRouteSignal(historyRoute, signal), historyRoute.leg)
+        }
       } finally {
         leaveFg()
       }
@@ -6737,11 +7125,26 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             watchUninstall,
             ...(isHistoryBrowser(peer) ? { history: {
               peer,
-              change(route, available) {
+              // Install-scoped: survives each merged stream's own teardown
+              // (a Web-carrier generation change) and is cleared on uninstall.
+              suspended: suspendedContinuities,
+              // Live, not captured: the uninstall flips `installed` and an
+              // owner change swaps the peer BEFORE the abort reaches us.
+              liveOwner: () => installed && isHistoryBrowser(peer),
+              // No live route to close: the entry's own epochs already went
+              // out (or were never announced on this generation), so this
+              // is where the Zen cache for a dropped suspended server dies.
+              purge: (serverId) => historyCache?.deleteServer(serverId),
+              change(route, available, suspended) {
                 if (available && installed) historyRoutes.set(route.epoch, route)
                 else {
                   historyRoutes.delete(route.epoch)
-                  historyCache?.deleteServer(route.serverId)
+                  // A suspend keeps the Zen cache warm through the gap: the
+                  // Core holds its authorized history and the next leg on the
+                  // same continuity resumes. Every other close wipes the
+                  // server exactly as before (unshare, re-pair, revoke…).
+                  if (suspended !== true) historyCache?.deleteServer(route.serverId)
+                  else historyCache?.markServerOffline(route.serverId)
                 }
               },
             } } : {}),
@@ -7051,6 +7454,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       installed = false
       for (const route of historyRoutes.values()) route.controller.abort()
       historyRoutes.clear()
+      suspendedContinuities.clear()
       // P55-2: the attribution state dies with the wrap — the fetch-route
       // half reads the wiring's live `interceptHandle` slot, which the
       // uninstall clears, so this is hygiene; a stale map must never

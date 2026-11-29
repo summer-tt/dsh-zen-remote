@@ -212,6 +212,10 @@ function fakeClock() {
 
 function startReverseProxy(getGwPort) {
   let hits = 0
+  // Every in-flight upstream request, so a test can drop the LIVE connections
+  // (a real transport reset on a long-lived NDJSON stream) instead of only
+  // refusing new ones.
+  const live = new Set()
   const server = http.createServer((req, res) => {
     hits += 1
     const headers = { ...req.headers, 'x-forwarded-for': '203.0.113.9', 'x-forwarded-proto': 'https' }
@@ -228,6 +232,11 @@ function startReverseProxy(getGwPort) {
       res.flushHeaders()
       upRes.pipe(res)
     })
+    live.add({ upstream, res })
+    const done = () => { live.delete(entry) }
+    const entry = { upstream, res }
+    upstream.on('close', done)
+    upstream.on('error', done)
     upstream.on('error', () => {
       try { if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' }) } catch { /* gone */ }
       try { res.end() } catch { /* gone */ }
@@ -238,16 +247,29 @@ function startReverseProxy(getGwPort) {
     server.closeAllConnections()
     server.close(resolve)
   })
+  /** Destroy every in-flight upstream request: the client sees its stream
+   * reset mid-body (RelayClient maps that to the typed `offline`). */
+  const dropUpstreams = () => {
+    for (const { upstream, res } of live) {
+      // BOTH ends: destroying only the proxy→gateway leg leaves the client's
+      // response open (headers already sent, so the error handler does not
+      // end it) and the client would sit until its idle timeout.
+      try { upstream.destroy(new Error('e2e: upstream reset')) } catch { /* gone */ }
+      try { res.destroy() } catch { /* gone */ }
+      try { res.socket?.destroy() } catch { /* gone */ }
+    }
+  }
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
     server,
     port: server.address().port,
     getHits: () => hits,
+    dropUpstreams,
     stop,
   })))
 }
 
 function buildRelayParts(home, opts = {}) {
-  const { shared = [], workspaces, heartbeatMs, invoke, fingerprints, plugins, pluginBridge, apiFetch, parentOf, getHistoryWindowService } = opts
+  const { shared = [], workspaces, heartbeatMs, invoke, fingerprints, plugins, pluginBridge, apiFetch, parentOf, getHistoryWindowService, supportsExpectedPromptTurn } = opts
   const store = createShareStore({ file: path.join(home, 'shares.json'), idleHours: 48 })
   for (const id of shared) store.share(id)
   const invokeCalls = []
@@ -293,6 +315,7 @@ function buildRelayParts(home, opts = {}) {
     gateway,
     ...(parentOf !== undefined ? { parentOf } : {}),
     ...(getHistoryWindowService !== undefined ? { getHistoryWindowService } : {}),
+    ...(supportsExpectedPromptTurn !== undefined ? { supportsExpectedPromptTurn } : {}),
     ...(apiFetch !== undefined
       ? {
           getApiFetch: () => async (request) => {
@@ -374,6 +397,7 @@ function createE2eHarness(prefix = 'dsh-zen-remote-e2e-') {
       proxyPort: sharedProxyPort,
       gwPort: sharedGwPort,
       getProxyHits: () => sharedProxy.getHits(),
+      dropUpstreams: () => sharedProxy.dropUpstreams(),
       allClients,
       client: registerClient(createRelayClient({
         getServerUrl: () => `http://127.0.0.1:${sharedProxyPort}`,
@@ -416,6 +440,7 @@ function createE2eHarness(prefix = 'dsh-zen-remote-e2e-') {
       gwPort,
       proxyPort: isoProxy.port,
       getProxyHits: () => isoProxy.getHits(),
+      dropUpstreams: () => isoProxy.dropUpstreams(),
       allClients,
       client: registerClient(createRelayClient({
         getServerUrl: () => `http://127.0.0.1:${isoProxy.port}`,

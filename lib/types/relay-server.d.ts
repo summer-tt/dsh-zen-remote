@@ -146,6 +146,8 @@ export interface RelayHandlerOptions {
     supportsWorkspaceAdd?: () => boolean;
     /** Current SessionController instance, when it supports the authoritative window. */
     getHistoryWindowService?: () => object | undefined;
+    /** Whether the current SessionController enforces an exact turn on prompt admission. */
+    supportsExpectedPromptTurn?: () => boolean;
     /** Create and submit on behalf of an authenticated paired device. */
     describeDraftModelControls?: (address: DraftControlsAddress) => Promise<DraftModelControls>;
     createWithFirstMessage?: (device: string, request: unknown, authorize: (phase: 'admission' | 'share') => void) => Promise<{

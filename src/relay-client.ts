@@ -236,6 +236,7 @@ export interface RelayHandshake {
   supportsDraftModelControls?: true
   supportsWorkspaceAdd?: true
   supportsVerifiedHistoryWindow?: true
+  supportsExpectedPromptTurn?: true
   /**
    * The SERVER's record of THIS device's name (T59) — what the pairing
    * registered and renames have since made of it. `undefined` from an older
@@ -1279,10 +1280,14 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     if (plugins !== previous.plugins) changed = true
     const supportsVerifiedHistoryWindow = payload.supportsVerifiedHistoryWindow === true ? true : undefined
     if (supportsVerifiedHistoryWindow !== previous.supportsVerifiedHistoryWindow) changed = true
+    const supportsExpectedPromptTurn = payload.supportsExpectedPromptTurn === true ? true : undefined
+    if (supportsExpectedPromptTurn !== previous.supportsExpectedPromptTurn) changed = true
     if (!changed) return
+    const { supportsExpectedPromptTurn: _previousPromptSupport, ...previousInfo } = previous
     handshakeInfo = {
-      ...previous,
+      ...previousInfo,
       supportsVerifiedHistoryWindow,
+      ...(supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
       serverName,
       ...(deviceName !== undefined ? { deviceName } : {}),
       ...(plugins !== previous.plugins ? { plugins } : {}),
@@ -1661,6 +1666,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         ...(payload.supportsDraftModelControls === true ? { supportsDraftModelControls: true } : {}),
         ...(payload.supportsWorkspaceAdd === true ? { supportsWorkspaceAdd: true } : {}),
         ...(payload.supportsVerifiedHistoryWindow === true ? { supportsVerifiedHistoryWindow: true } : {}),
+        ...(payload.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
         // T59: the gateway's record of THIS device's name, when the server
         // speaks the field at all (an older server omits it and the client
         // keeps whatever it had).
@@ -1837,6 +1843,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
 
   async function invoke(namespace: string, method: string, args: unknown, signal?: AbortSignal, historyEventLeg?: string): Promise<unknown> {
     const creds = requireCredentials()
+    // historyEventLeg is relay metadata for verified reads and staged prompts.
     // One serialization, two uses: the body on the wire and the size the
     // round-trip budget scales with. The timeout deliberately does NOT move
     // the connection state — a slow prompt is a slow call, not a dead link.

@@ -294,6 +294,8 @@ export interface RelayHandlerOptions {
   supportsWorkspaceAdd?: () => boolean
   /** Current SessionController instance, when it supports the authoritative window. */
   getHistoryWindowService?: () => object | undefined
+  /** Whether the current SessionController enforces an exact turn on prompt admission. */
+  supportsExpectedPromptTurn?: () => boolean
   /** Create and submit on behalf of an authenticated paired device. */
   describeDraftModelControls?: (address: DraftControlsAddress) => Promise<DraftModelControls>
   createWithFirstMessage?: (device: string, request: unknown, authorize: (phase: 'admission' | 'share') => void) => Promise<{ sessionId: string }>
@@ -1517,9 +1519,31 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
    * stream whose pump is still parked on a full socket buffer.
    */
   const tableUnsubscribers = new Set<() => void>()
+  /**
+   * The SHARE EPOCH: a random UUID minted per handler instance (so a server
+   * restart or plugin-row reload — a new share table — never continues an
+   * older continuity) and rotated on EVERY `unshared` event, with or without
+   * any open stream. It rides each `history-ready` frame; the sub-client
+   * includes it in its suspend/resume match so an unshare (or unshare +
+   * re-share) that happened while its `$zr/events` leg was detached — when
+   * the `history-unshared` frame had no subscriber to reach — can never let
+   * a suspended route resume onto stale authorization. A Host that omits the
+   * field is legacy: the client treats that as a hard terminal for
+   * continuity (never suspend/resume).
+   */
+  let shareEpoch = randomBytes(16).toString('hex')
+  // The ONLY rotation site. This listener is installed at handler creation,
+  // before any per-stream subscriber, and share-store `emit` is synchronous
+  // over a Set snapshot — so on any `unshared` the epoch has already turned
+  // by the time the per-stream `history-unshared` writers read it. All legs
+  // live on one unshare therefore publish the SAME epoch the next
+  // `history-ready` carries.
   tableUnsubscribers.add(
     store.subscribe((event) => {
-      if (event.type === 'unshared') recentJobs.delete(event.sessionId)
+      if (event.type === 'unshared') {
+        recentJobs.delete(event.sessionId)
+        shareEpoch = randomBytes(16).toString('hex')
+      }
     }),
   )
 
@@ -1806,6 +1830,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       // present in the reply: only its ABSENCE (an older server) can ever
       // mean server-too-old on the client.
       const deviceHeader = headerValue(req, 'x-zen-remote-device') ?? ''
+      const ordinaryDevice = deviceHeader !== '' && !deviceHeader.startsWith('peer:')
       let plugins: Record<string, ServerPluginEntry> = {}
       try {
         plugins = serverInfo.plugins?.(deviceHeader) ?? {}
@@ -1821,8 +1846,8 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         ...(options.createWithFirstMessage === undefined ? {} : { supportsCreateDraft: true, supportsCreateDraftImages: true, supportsDraftSessionReferences: true }),
         ...(options.describeDraftModelControls === undefined ? {} : { supportsDraftModelControls: true }),
         ...(options.supportsWorkspaceAdd?.() === true ? { supportsWorkspaceAdd: true } : {}),
-        ...(deviceHeader !== '' && !deviceHeader.startsWith('peer:') && options.getHistoryWindowService?.() !== undefined
-          ? { supportsVerifiedHistoryWindow: true } : {}),
+        ...(ordinaryDevice && options.getHistoryWindowService?.() !== undefined ? { supportsVerifiedHistoryWindow: true } : {}),
+        ...(ordinaryDevice && options.supportsExpectedPromptTurn?.() === true ? { supportsExpectedPromptTurn: true } : {}),
         // T42: the server's own interface fingerprints (empty when the wiring
         // had nothing to compute — the client judges group by group).
         fingerprints,
@@ -1962,6 +1987,13 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
         return
       }
+      const isPrompt = namespace === 'session' && method === 'prompt'
+      const promptRequest = isPrompt && isPlainObject(args) && isPlainObject(args.request) ? args.request : undefined
+      if (promptRequest?.expectedRouteEpoch !== undefined) {
+        responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
+        return
+      }
+      const stagedPrompt = isPrompt && (body.historyEventLeg !== undefined || promptRequest?.expectedTurn !== undefined)
       const isDraftSubmission = namespace === 'session' && method === 'createWithFirstMessage'
       const isDraftFileCandidates = namespace === 'session' && method === DRAFT_FILE_CANDIDATES_METHOD
       const isDraftSkillCandidates = namespace === 'session' && method === DRAFT_SKILL_CANDIDATES_METHOD
@@ -2210,12 +2242,30 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         // Session-scoped catalog calls reach this point only after the share
         // check. DSH's catalog itself takes no session argument.
         const catalogForSession = namespace === 'session' && method === 'modelCatalogForSession'
-        const value = await gateway.invoke(withPeer({
+        const invocation = withPeer({
           namespace,
           method: catalogForSession ? 'modelCatalog' : method,
           args: catalogForSession ? {} : args,
           signal: hangUp.signal,
-        }, options.getPeer))
+        }, options.getPeer)
+        if (stagedPrompt) {
+          // Fence admission to the current event leg and live Host capability.
+          // After invoke starts, preserve its acknowledgement or failure.
+          hangUp.signal.throwIfAborted()
+          if (options.supportsExpectedPromptTurn?.() !== true) {
+            responseJson(res, 409, { ok: false, error: { code: 'expected-turn-unsupported' } })
+            return
+          }
+          if (device.startsWith('peer:') || currentHistoryLeg(device, body.historyEventLeg) === undefined) {
+            responseJson(res, 403, { ok: false, error: { code: 'prompt-route-mismatch' } })
+            return
+          }
+          if (!decideInvoke(namespace, method, args, isAccessible).allow) {
+            responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+            return
+          }
+        }
+        const value = await gateway.invoke(invocation)
         // T31: a session created or forked THROUGH the relay is shared
         // automatically — the client only ever sees shared sessions, so an
         // unshared result would be born unreachable. Re-sharing (a fork the
@@ -3786,8 +3836,17 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
               // An address exposes only its immediate parent. Rotate the leg
               // on every unshare to cover deeper inherited authorization.
               eventsSub.historyLeg = randomBytes(16).toString('hex')
+              // Publish the ALREADY-rotated share epoch (the install-level
+              // table listener runs first — share-store listeners are
+              // Set-ordered and it was installed first — so by the time this
+              // per-stream subscriber sees the event the epoch has turned).
+              // Never rotate here: several legs may be live on one unshare,
+              // and each must name the SAME epoch the next `history-ready`
+              // carries. The sub-client opens its post-unshare route from
+              // THIS frame, so the field must not read as legacy.
               void writeLine({ type: 'frame', frame: {
                 type: 'history-unshared', sessionId: event.sessionId, leg: eventsSub.historyLeg,
+                shareEpoch,
               } })
             }
             for (const [eventId, agentId] of [...eventsSub.events]) {
@@ -3944,7 +4003,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
                 isPlainObject(filtered) && filtered.type === 'ready' && eventsSub.clientId !== undefined &&
                 options.getHistoryWindowService?.() === eventsSub.historyService) {
                 eventsSub.historyLeg = randomBytes(16).toString('hex')
-                await writeLine({ type: 'frame', frame: { type: 'history-ready', leg: eventsSub.historyLeg } })
+                await writeLine({ type: 'frame', frame: { type: 'history-ready', leg: eventsSub.historyLeg, shareEpoch } })
               }
               let outFrame = filtered
               if (isFirstFrame) {

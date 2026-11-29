@@ -537,8 +537,8 @@ test('e2e T23b-2: the interceptor merges the global workspace stream — local g
 
 // ---- Verified session history through the paired relay -----------------------
 
-async function openHistoryBrowser(t, env) {
-  const { pool, wiring } = makePool(path.join(ROOT, `history-${env.gwPort}-${Math.random()}.json`))
+async function openHistoryBrowser(t, env, poolExtra = {}) {
+  const { pool, wiring } = makePool(path.join(ROOT, `history-${env.gwPort}-${Math.random()}.json`), poolExtra)
   const serverUrl = `http://127.0.0.1:${env.proxyPort}`
   const pairing = await pool.pair({ serverUrl, token: env.deviceToken, deviceId: env.deviceId })
   assert.equal(pairing.ok, true)
@@ -546,8 +546,15 @@ async function openHistoryBrowser(t, env) {
   await client.connect()
   const controller = new AbortController()
   const peer = { principal: { kind: 'owner' } }
-  const gate = makeLocalGate(controller.signal)
+  let gate = makeLocalGate(controller.signal)
+  // Per-test gateway whose `$events` open answers with the CURRENT gate, so a
+  // local-leg reopen (Core's RemoteStream on a new Web generation) gets a
+  // fresh iterable instead of the exhausted one the shared class returns.
   const gateway = new LocalEventsGateway(gate)
+  gateway.openWireStream = (endpoint, payload, uplink, p, signal) => {
+    if (endpoint === '$events') return gate.iterable
+    return (async function* () { yield { type: 'baseline', value: { items: [] } } })()
+  }
   const handle = installIntercept({ raw: gateway, pool, getHistoryBrowserPeer: () => peer, prewarm: false })
   wiring.notePoolEvent = () => handle.notePoolEvent()
   t.after(async () => {
@@ -557,10 +564,42 @@ async function openHistoryBrowser(t, env) {
     await env.stop()
   })
   const frames = []
-  const events = await gateway.wireStream.open('$events', { args: {} }, undefined, peer, controller.signal)
-  const reading = (async () => { for await (const frame of events) frames.push(frame) })()
+  // Core's RemoteStream owns a per-generation AbortController: a carrier
+  // loss or `stream.stop()` aborts it, and the ConnectionController opens
+  // the next generation under the SAME peer with a fresh one. Mirror that
+  // exactly: one controller + one local gate per generation, `abortLocalLeg()`
+  // is the real WebSocket-close path, and the reopen is immediate + automatic.
+  let generation = 0
+  let legController = new AbortController()
+  const openGeneration = () => {
+    generation += 1
+    legController = new AbortController()
+    gate = makeLocalGate(controller.signal)
+    // Core's Host emits `ready` then `api-session/history-owner` as its first
+    // two `$events` frames; Zen gates the history-route replay on the owner
+    // notice, so the fake must send both like the real gateway does.
+    gate.push({ type: 'ready', clientId: `browser-${generation}` })
+    gate.push({ type: 'emit', event: 'api-session/history-owner', args: [{ ownerEpoch: 'e2e-owner', supportsHistoryWindowStart: true }] })
+  }
+  openGeneration()
+  const reading = (async () => {
+    while (!controller.signal.aborted) {
+      const mine = legController
+      try {
+        const events = await gateway.wireStream.open('$events', { args: {} }, undefined, peer, mine.signal)
+        for await (const frame of events) frames.push(frame)
+      } catch { /* aborted mid-stream */ }
+      if (controller.signal.aborted) return
+      // Let the intercept's own teardown push its suspend frames into the
+      // OLD channel before Core would reopen — the reopen reads the NEW one.
+      await new Promise(resolve => setImmediate(resolve))
+      openGeneration()
+    }
+  })()
   t.after(() => reading)
-  gate.push({ type: 'ready', clientId: 'browser' })
+  /** The real Core WebSocket close: the generation's AbortSignal fires. The
+   * merged stream tears down (suspend, not wipe); the reader reopens at once. */
+  const abortLocalLeg = () => { legController.abort(new Error('client api: Remote stream reconnect requested')) }
   const serverId = client.handshakeInfo.serverId
   const nextRoute = async (...previous) => {
     const find = () => frames.find(frame => frame.event === 'api-session/history-route' &&
@@ -581,7 +620,7 @@ async function openHistoryBrowser(t, env) {
   const page = (epoch, request = {}) => gateway.rpcBridge('session/page', { args: { request: {
     address, beforeSeq: 3, throughSeq: 8, ...marker(epoch), ...request,
   } } }, controller.signal, peer)
-  return { address, client, follow, frames, gateway, handle, nextRoute, page, peer, pool, serverId, serverUrl }
+  return { abortLocalLeg, address, client, follow, frames, gateway, handle, nextRoute, page, peer, pool, serverId, serverUrl }
 }
 
 test('verified history reads use the live session service and bypass populated legacy caches', async (t) => {
@@ -762,6 +801,250 @@ test('a Zen relay without the Core history capability keeps unmarked reads and d
   assert.equal((await browser.page()).ok, true)
   assert.equal((await browser.page('old-epoch')).error.code, 'history-route-changed')
   assert.equal(browser.frames.some(frame => frame.event === 'api-session/history-route'), false)
+})
+
+// ---- Continuity: a PROVEN transient leg loss suspends the route; every other
+// close is terminal. The Core keeps authorized history across a suspend only
+// when the resume carries the same opaque continuityEpoch; routeEpoch still
+// rotates per leg so in-flight requests on the old leg stay fenced.
+
+/** All history-route frames, in arrival order. */
+const routeFrames = (browser) => browser.frames.filter(frame => frame.event === 'api-session/history-route').map(frame => frame.args[0])
+/** Wait until the nth history-route frame lands and return the slice. */
+async function routeFramesAtLeast(browser, n) {
+  await waitFor(() => routeFrames(browser).length >= n)
+  return routeFrames(browser)
+}
+const isUuid = (value) => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(value)
+
+test('continuity: a transport death of the Zen leg suspends with the same continuityEpoch and the resume keeps it', async (t) => {
+  const service = {}
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service,
+    invoke: (call) => call.method === 'page' ? { records: [] } : { items: [] },
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const opened = (await routeFramesAtLeast(browser, 1))[0]
+  assert.equal(opened.available, true)
+  assert.ok(isUuid(opened.continuityEpoch), `continuityEpoch is an opaque UUID, got ${JSON.stringify(opened)}`)
+  assert.equal(opened.suspended, undefined)
+  assert.ok(isUuid(opened.routeEpoch))
+  // The replay is gated on Core's owner notice, which the fake sends right
+  // after `ready`; the owner frame precedes every history-route frame.
+  const ownerIndex = browser.frames.findIndex(frame => frame.event === 'api-session/history-owner')
+  const routeIndex = browser.frames.findIndex(frame => frame.event === 'api-session/history-route')
+  assert.ok(ownerIndex >= 0 && ownerIndex < routeIndex, 'history-owner precedes the first history-route replay')
+  // Warm the Zen cache the way the existing verified-history test does: an
+  // UNMARKED legacy follow delivers a snapshot (putSnapshot), which the
+  // suspend must then preserve. (Verified pages are never cached — the
+  // pageCacheable gate requires `!verified`.)
+  const snapshot = { type: 'snapshot', header: { id: 'session-a' }, cursor: 8, hasMore: true, records: [] }
+  const legacy = await browser.follow()
+  const firstLegacy = legacy.next()
+  await waitFor(() => env.streams.length === 1)
+  env.streams[0].push(snapshot)
+  env.streams[0].finish()
+  assert.equal((await firstLegacy).value.cursor, 8)
+  await waitFor(() => browser.handle.historyCacheStats().snapshotCount === 1)
+  assert.equal((await browser.page(opened.routeEpoch)).ok, true)
+
+  // Kill every live upstream connection at the proxy: the Zen `$zr/events`
+  // stream resets mid-body — the real transport death RelayClient maps to
+  // the typed `offline`, and the reconnect ladder (1s first step) reopens it.
+  env.dropUpstreams()
+  await new Promise(r => setTimeout(r, 300))
+  await waitFor(() => routeFrames(browser).length >= 2)
+  const suspended = routeFrames(browser)[1]
+  assert.deepEqual(
+    { available: suspended.available, suspended: suspended.suspended, continuityEpoch: suspended.continuityEpoch, routeEpoch: suspended.routeEpoch },
+    { available: false, suspended: true, continuityEpoch: opened.continuityEpoch, routeEpoch: opened.routeEpoch },
+    'the suspend reuses the dead leg\'s routeEpoch and the SAME continuityEpoch',
+  )
+  // The Zen cache survived the gap (the existing 30 min offline TTL owns it).
+  assert.equal(browser.handle.historyCacheStats().snapshotCount, 1, 'suspend must not wipe the Zen history cache')
+
+  // The ladder reopens on its own (real clock, first step ~1s): the resume
+  // carries the SAME continuityEpoch on a NEW routeEpoch.
+  const resumedFrames = await routeFramesAtLeast(browser, 3)
+  const resumed = resumedFrames[2]
+  assert.equal(resumed.available, true)
+  assert.equal(resumed.suspended, undefined)
+  assert.equal(resumed.continuityEpoch, opened.continuityEpoch, 'the resume carries the SAME continuityEpoch')
+  assert.notEqual(resumed.routeEpoch, opened.routeEpoch, 'routeEpoch still rotates per leg')
+  // The old leg's epoch is dead even after resume; the new one serves.
+  assert.equal((await browser.page(opened.routeEpoch)).error.code, 'history-route-changed')
+  assert.equal((await browser.page(resumed.routeEpoch)).ok, true)
+  // The leg never rides the frame.
+  for (const frame of routeFrames(browser)) assert.equal(frame.leg, undefined)
+})
+
+test('continuity: an unshare rotates the Host leg and the next route mints a fresh continuityEpoch and wipes the cache', async (t) => {
+  const service = {}
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }),
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const first = (await routeFramesAtLeast(browser, 1))[0]
+  assert.equal((await browser.page(first.routeEpoch)).ok, true)
+  // An UNMARKED page is the cacheable kind (the verified one never is).
+  assert.equal((await browser.page()).ok, true)
+  assert.equal(browser.handle.historyCacheStats().pageCount, 1)
+
+  env.store.unshare('session-a', 'manual')
+  const afterUnshare = await routeFramesAtLeast(browser, 3)
+  const closed = afterUnshare[1]
+  assert.equal(closed.available, false)
+  assert.equal(closed.suspended, undefined, 'an unshare is terminal — never a suspend')
+  assert.equal(closed.continuityEpoch, first.continuityEpoch)
+  const reopened = afterUnshare[2]
+  assert.equal(reopened.available, true)
+  assert.notEqual(reopened.continuityEpoch, first.continuityEpoch, 'a rotated Host leg never resumes the old continuity')
+  assert.equal(browser.handle.historyCacheStats().pageCount, 0, 'the terminal close wipes the Zen cache exactly as before')
+  assert.equal((await browser.page(first.routeEpoch)).error.code, 'history-route-changed')
+})
+
+test('continuity: a suspend followed by an unshare before any resume never resumes the suspended continuity', async (t) => {
+  const service = {}
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }),
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const first = (await routeFramesAtLeast(browser, 1))[0]
+  assert.equal((await browser.page()).ok, true)
+  assert.equal(browser.handle.historyCacheStats().pageCount, 1)
+  env.dropUpstreams()
+  const suspended = (await routeFramesAtLeast(browser, 2))[1]
+  assert.equal(suspended.suspended, true)
+  assert.equal(browser.handle.historyCacheStats().pageCount, 1, 'the suspend keeps the cache')
+
+  // Unshare while the leg is down (Host-side, synchronous, before the 1s
+  // ladder reconnects). The reopen reaches a Host whose share table no
+  // longer carries session-a under the suspended leg's authority: the
+  // terminal `history-unshared` path runs and the suspended continuity
+  // must NOT be resumed onto the next route.
+  env.store.unshare('session-a', 'manual')
+  // Read frames AFTER the predicate: the reopen's `available:true` is the
+  // frame that proves the Zen leg is back; only then judge the sequence.
+  const reopenedFrame = async () => {
+    await waitFor(() => routeFrames(browser).slice(2).some(frame => frame.available))
+    return routeFrames(browser).slice(2).find(frame => frame.available)
+  }
+  const afterReopen = await reopenedFrame()
+  // The terminal close of the suspended entry (Core must discard it)…
+  await waitFor(() => routeFrames(browser).slice(2).some(frame => !frame.available && !frame.suspended))
+  const terminalFrames = routeFrames(browser).slice(2).filter(frame => !frame.available && !frame.suspended)
+  // …names the SUSPENDED entry's epochs, never the fresh route's.
+  for (const frame of terminalFrames) {
+    assert.equal(frame.continuityEpoch, first.continuityEpoch, 'the terminal frame closes the suspended continuity')
+    assert.equal(frame.routeEpoch, suspended.routeEpoch, "the terminal frame names the dead leg's routeEpoch")
+  }
+  // NO later available frame may reuse the suspended continuityEpoch…
+  assert.notEqual(afterReopen.continuityEpoch, first.continuityEpoch, 'the dead suspended continuity is never resumed')
+  assert.notEqual(afterReopen.routeEpoch, suspended.routeEpoch, 'the reopen is a fresh leg')
+  // …and the Zen cache is purged with the dropped entry.
+  await waitFor(() => browser.handle.historyCacheStats().pageCount === 0)
+  assert.equal(browser.handle.historyCacheStats().pageCount, 0)
+})
+
+test('continuity: a Core WebSocket close (caller AbortSignal) suspends, and the same-peer reopen re-announces after the owner notice', async (t) => {
+  const service = {}
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }),
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const first = (await routeFramesAtLeast(browser, 1))[0]
+  assert.equal(browser.handle.historyCacheStats().pageCount, 0)
+
+  // Core's real carrier loss: the RemoteStream is stopped, which aborts
+  // the `$events` caller signal. The intercept is still installed and the
+  // browser peer is unchanged, so this is a TRANSIENT loss: the routes
+  // suspend (NOT wiped), and Core reopens `$events` under the same peer.
+  browser.abortLocalLeg()
+  const suspended = (await routeFramesAtLeast(browser, 2))[1]
+  assert.equal(suspended.suspended, true, 'a caller abort under a live install suspends')
+  assert.equal(suspended.continuityEpoch, first.continuityEpoch)
+  assert.equal(suspended.routeEpoch, first.routeEpoch)
+
+  // Core's ConnectionController reopens at once: a fresh `$events` open
+  // under the SAME peer with its own `ready` + owner notice. The Zen leg is
+  // still offline (the ladder has not reconnected yet), so the reopen must
+  // RE-ANNOUNCE the suspended route — after the owner notice, with the dead
+  // leg's epoch — not resume it.
+  // The predicate IS the re-announcement: a suspended frame that belongs to
+  // the SECOND Web generation (the local `ready` after the abort came first).
+  const secondReady = () => browser.frames.filter(frame => frame.type === 'ready').length >= 2
+  await waitFor(() => secondReady() && routeFrames(browser).slice(2).some(frame => frame.suspended === true))
+  const ownerFrames = browser.frames.filter(frame => frame.event === 'api-session/history-owner')
+  const lastOwnerIndex = browser.frames.lastIndexOf(ownerFrames.at(-1))
+  const reannounced = routeFrames(browser).slice(2).find(frame => frame.suspended === true)
+  assert.ok(reannounced !== undefined, 'the suspended route is re-announced on the new generation')
+  assert.equal(reannounced.continuityEpoch, first.continuityEpoch)
+  assert.equal(reannounced.routeEpoch, first.routeEpoch, 're-announcement carries the dead leg\'s routeEpoch')
+  const reannounceIndex = browser.frames.findIndex(frame => frame.event === 'api-session/history-route' && frame.args[0] === reannounced)
+  assert.ok(lastOwnerIndex >= 0 && lastOwnerIndex < reannounceIndex, 'the re-announcement follows the owner notice')
+  assert.equal(browser.handle.historyCacheStats().pageCount, 0)
+})
+
+test('continuity: uninstall is terminal — a caller abort after uninstall never suspends or resumes', async (t) => {
+  const service = {}
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }),
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const first = (await routeFramesAtLeast(browser, 1))[0]
+  // Uninstall flips `installed` and clears the map BEFORE any abort reaches
+  // the merged stream: nothing may be retained, so no later reopen can resume.
+  browser.handle.uninstall()
+  const framesBeforeAbort = routeFrames(browser).length
+  browser.abortLocalLeg()
+  // Give the teardown its tick (the suspend, if any, would land here), THEN
+  // judge — a synchronous read would race the merged stream's finally.
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  const after = routeFrames(browser).slice(framesBeforeAbort)
+  // The uninstall may close the LIVE route (a bare terminal frame is
+  // correct and expected); what must NEVER appear is a suspend.
+  for (const frame of after) assert.notEqual(frame.suspended, true, 'no suspend frame survives an uninstall')
+  assert.equal(routeFrames(browser).filter(frame => frame.suspended === true).length, 0, 'no suspend frame survives an uninstall')
+  assert.equal(browser.handle.historyCacheStats().pageCount, 0)
+  assert.notEqual(first.continuityEpoch, undefined)
+})
+
+test('continuity: a LEGACY Host (no shareEpoch) never suspends and emits the pre-continuity wire', async (t) => {
+  const service = {}
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }),
+  })
+  const browser = await openHistoryBrowser(t, env, { fetchImpl: makeLegacyHostFetch() })
+  const first = (await routeFramesAtLeast(browser, 1))[0]
+  assert.equal(first.available, true)
+  // Pre-continuity wire: no continuityEpoch, no staged-send capability.
+  assert.equal(first.continuityEpoch, undefined, 'legacy route carries no continuityEpoch')
+  assert.equal(first.supportsExpectedPromptTurn, undefined, 'legacy route advertises no staged-send capability')
+  assert.ok(isUuid(first.routeEpoch))
+
+  // A transport death must close TERMINALLY: the client cannot prove no
+  // unshare happened while detached, so it may not retain anything.
+  env.dropUpstreams()
+  await waitFor(() => routeFrames(browser).length >= 2)
+  const closed = routeFrames(browser)[1]
+  assert.equal(closed.available, false)
+  assert.equal(closed.suspended, undefined, 'a legacy Host never yields a suspend')
+  assert.equal(closed.continuityEpoch, undefined)
+  assert.equal(closed.routeEpoch, first.routeEpoch)
+  assert.equal(browser.handle.historyCacheStats().pageCount, 0)
+
+  // The ladder reopens a fresh legacy route — again bare.
+  const afterReopen = await routeFramesAtLeast(browser, 3)
+  const reopened = afterReopen[2]
+  assert.equal(reopened.available, true)
+  assert.equal(reopened.continuityEpoch, undefined)
+  assert.notEqual(reopened.routeEpoch, first.routeEpoch)
+  for (const frame of routeFrames(browser)) {
+    assert.equal(frame.suspended, undefined)
+    assert.equal(frame.continuityEpoch, undefined)
+    assert.equal(frame.supportsExpectedPromptTurn, undefined)
+  }
 })
 
 // ---- T32: the forwarded approval/question events, end to end --------------------
@@ -1781,16 +2064,61 @@ async function bootStack(opts = {}) {
 /** The REAL pool over one state file, with the intercept's pool hub wired
  * through a mutable ref (the handle does not exist at pool creation — the
  * same ordering src/index.ts lives with). */
-function makePool(stateFile) {
+function makePool(stateFile, extra = {}) {
   const wiring = { notePoolEvent: () => {} }
   const pool = createRelayPool({
     stateFile,
     computeOwnFingerprints: () => ({}),
     onStateChange: () => wiring.notePoolEvent(),
     onServerRemoved: () => wiring.notePoolEvent(),
+    ...extra,
   })
   return { pool, wiring }
 }
+
+/**
+ * A pool `fetchImpl` that makes the real relay look like a LEGACY Host on
+ * the wire: every NDJSON line of a `…/relay/v1/stream` response that names a
+ * `history-ready` / `history-unshared` frame has its `shareEpoch` removed.
+ * Everything else passes through untouched. The continuity code must then
+ * treat the route as un-suspendable (no `continuityEpoch`, no `suspended`,
+ * no `supportsExpectedPromptTurn` on any frame) — the pre-continuity wire.
+ */
+function makeLegacyHostFetch() {
+  return async (url, init) => {
+    const response = await fetch(url, init)
+    if (typeof url !== 'string' || !url.endsWith('/relay/v1/stream') || response.body === null) return response
+    const decode = new TextDecoder()
+    const encode = new TextEncoder()
+    let rest = ''
+    const rewrite = (chunk) => {
+      rest += decode.decode(chunk, { stream: true })
+      const lines = rest.split('\n')
+      rest = lines.pop() ?? ''
+      return lines.map((line) => {
+        if (line === '' || !line.includes('"history-ready"') && !line.includes('"history-unshared"')) return line
+        try {
+          const parsed = JSON.parse(line)
+          const frame = typeof parsed === 'object' && parsed !== null ? parsed.frame : undefined
+          if (typeof frame === 'object' && frame !== null) delete frame.shareEpoch
+          return JSON.stringify(parsed)
+        } catch { return line }
+      }).join('\n') + (lines.length > 0 ? '\n' : '')
+    }
+    const body = response.body.pipeThrough(new TransformStream({
+      transform(chunk, controller) {
+        const out = rewrite(chunk)
+        if (out !== '') controller.enqueue(encode.encode(out))
+      },
+      flush(controller) {
+        const tail = rest + decode.decode()
+        if (tail !== '') controller.enqueue(encode.encode(tail))
+      },
+    }))
+    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
+  }
+}
+
 
 /** The client routes (createClientHandler, pool mode) on a plain port, the
  * same composition the CLIENT role's mount serves. */

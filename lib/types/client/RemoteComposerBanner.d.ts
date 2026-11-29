@@ -36,7 +36,7 @@ export interface RemoteComposerBannerProps extends PropsRuntime<'conversation.in
      * service's `blocks.set`, bound per session by the registration). `undefined`
      * clears. A composition whose conversation service is absent (no composer)
      * gets a no-op binding — the banner still renders, the disable degrades. */
-    setComposerBlock: (reason: string | undefined) => void;
+    setComposerBlock: (reason: string | undefined, allowOfflineStaging?: true) => void;
 }
 export declare function RemoteComposerBanner({ sessionId, status, t, setComposerBlock }: RemoteComposerBannerProps): import("react").JSX.Element | null;
 //# sourceMappingURL=RemoteComposerBanner.d.ts.map
