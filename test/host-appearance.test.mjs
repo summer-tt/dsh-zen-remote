@@ -3,17 +3,16 @@ import test from 'node:test'
 import { HOST_GLYPHS } from '../src/client-data/host-glyphs.ts'
 import { parseRemoteStatusBody } from '../src/client-data/remote-status.ts'
 import {
-  allocateCloudStyle, COMMON_HOST_ICONS, HOST_COLORS, HOST_ICONS, hostColorHex,
+  allocateHostColor, COMMON_HOST_ICONS, HOST_COLORS, HOST_ICONS, hostColorHex,
   hostDisplayName, normalizeHostHexColor, parseHostAppearance, resolveHostStyle,
 } from '../src/client-data/session-host-appearance.ts'
 
-test('the picker offers 32 glyphs and legacy monitors still render', () => {
-  assert.equal(HOST_ICONS.length, 32)
-  assert.equal(new Set(HOST_ICONS).size, 32)
-  assert.deepEqual(COMMON_HOST_ICONS, ['cloud', 'server', 'laptop', 'cluster', 'terminal', 'database', 'chip', 'box'])
+test('the picker offers 33 glyphs with monitors in the common set', () => {
+  assert.equal(HOST_ICONS.length, 33)
+  assert.equal(new Set(HOST_ICONS).size, 33)
+  assert.deepEqual(COMMON_HOST_ICONS, ['monitor', 'cloud', 'server', 'laptop', 'cluster', 'terminal', 'database', 'chip'])
   assert.deepEqual(HOST_ICONS.slice(0, 8), COMMON_HOST_ICONS)
-  assert.ok(!HOST_ICONS.includes('monitor'))
-  for (const icon of [...HOST_ICONS, 'monitor']) assert.ok(HOST_GLYPHS[icon], icon)
+  for (const icon of HOST_ICONS) assert.ok(HOST_GLYPHS[icon], icon)
 
   const config = parseHostAppearance({ hosts: { aaaa1111: { icon: 'monitor' }, bbbb2222: { icon: 'tower' } } })
   assert.deepEqual(resolveHostStyle(config, 'local'), { icon: 'monitor', color: 'gray' })
@@ -67,32 +66,31 @@ test('session host labels use aliases and disambiguate duplicates against the ac
   assert.equal(hostDisplayName('aaaa1111', status, 'Local'), 'Studio-1')
 })
 
-test('cloud allocation excludes equivalent preset and HEX colors used on clouds', () => {
+test('monitor allocation excludes equivalent preset and HEX colors used on monitors', () => {
   const used = [
-    { icon: 'cloud', color: '#606875' },
-    { icon: 'cloud', color: 'blue' },
-    { icon: 'cloud', color: '#abcdef' },
+    { icon: 'monitor', color: '#606875' },
+    { icon: 'monitor', color: 'blue' },
+    { icon: 'monitor', color: '#abcdef' },
     { icon: 'laptop', color: 'teal' },
   ]
-  assert.deepEqual(allocateCloudStyle(used, ['#2465a8', '#abcdef', '#123456'], () => 0), { icon: 'cloud', color: 'teal' })
-  assert.deepEqual(allocateCloudStyle(used, ['#2465a8', '#abcdef', '#123456'], () => 0.99), { icon: 'cloud', color: '#123456' })
+  assert.deepEqual(allocateHostColor('monitor', used, ['#2465a8', '#abcdef', '#123456'], () => 0), 'teal')
+  assert.deepEqual(allocateHostColor('monitor', used, ['#2465a8', '#abcdef', '#123456'], () => 0.99), '#123456')
 })
 
-test('cloud allocation produces deterministic, unused canonical HEX when the palette is exhausted', () => {
+test('monitor allocation produces deterministic, unused canonical HEX when the palette is exhausted', () => {
   const taken = new Set(HOST_COLORS.map(hostColorHex))
-  const used = HOST_COLORS.map(color => ({ icon: 'cloud', color }))
+  const used = HOST_COLORS.map(color => ({ icon: 'monitor', color }))
   const customColors = ['#ba5890']
-  used.push({ icon: 'cloud', color: '#ba5890' })
+  used.push({ icon: 'monitor', color: '#ba5890' })
   taken.add('#ba5890')
 
-  const first = allocateCloudStyle(used, customColors, () => 0)
-  assert.deepEqual(allocateCloudStyle(used, customColors, () => 0.99), first)
+  const first = allocateHostColor('monitor', used, customColors, () => 0)
+  assert.deepEqual(allocateHostColor('monitor', used, customColors, () => 0.99), first)
   for (let i = 0; i < 32; i++) {
-    const assigned = allocateCloudStyle(used, customColors)
-    assert.equal(assigned.icon, 'cloud')
-    assert.match(assigned.color, /^#[0-9a-f]{6}$/u)
-    assert.ok(!taken.has(assigned.color), assigned.color)
-    taken.add(assigned.color)
-    used.push(assigned)
+    const assigned = allocateHostColor('monitor', used, customColors)
+    assert.match(assigned, /^#[0-9a-f]{6}$/u)
+    assert.ok(!taken.has(assigned), assigned)
+    taken.add(assigned)
+    used.push({ icon: 'monitor', color: assigned })
   }
 })

@@ -50,6 +50,7 @@ import {
 } from '../lib/wizard/routes.js'
 import { en, zh } from '../src/client/locales.ts'
 import { registerGatewayWizard, WIZARD_BUNDLE_KEY } from '../src/client/wizard/register-wizard.ts'
+import { WIZARD_CSS } from '../src/client/wizard/wizard-css.ts'
 
 test('initialStep and isWizardConfigured', () => {
   assert.equal(initialStep(undefined), 'pick')
@@ -744,4 +745,109 @@ test('appearance settings use the wizard forms in server management and pairing'
   assert.match(fields, /type="radio" name=\{`\$\{id\}-icon`\}/u)
   assert.doesNotMatch(fields, /<select\b/u)
   assert.match(palette, /\.showModal\(\)/u)
+})
+
+test('host appearance: no monitor special case, preview and actions share one row', () => {
+  const source = path => readFileSync(new URL(path, import.meta.url), 'utf8')
+  const fields = source('../src/client/wizard/HostAppearanceFields.tsx')
+  // `monitor` is selectable again: a non-common selection (legacy monitor included)
+  // takes the last common slot instead of being hidden behind a special branch.
+  assert.doesNotMatch(fields, /===\s*'monitor'/u)
+  assert.match(fields, /common\.slice\(0,\s*-1\),\s*selectedIcon\]/u)
+  // The editor's save / restore block is passed to the fields as `actions`, so it
+  // renders inside the same `.zr-host-editorBar` row as the preview. Labels and
+  // handlers stay the same.
+  const actionsBlock = fields.match(/actions=\{\s*<div className="zr-wizard-deviceActions">([\s\S]*?)<\/div>\s*\}/u)
+  assert.ok(actionsBlock, 'editor passes its actions to HostAppearanceFields')
+  assert.match(actionsBlock[1], /className="zr-wizard-btn" disabled=\{blocked \|\| changes\.length === 0\} onClick=\{\(\) => void saveEditor\(changes\)\}/u)
+  assert.match(actionsBlock[1], /className="zr-wizard-linkBtn" disabled=\{blocked \|\| resetOps\.length === 0\} onClick=\{\(\) => void saveEditor\(resetOps\)\}/u)
+  // Only one deviceActions block remains in the editor (the one handed to `actions`);
+  // nothing is left behind after the fields.
+  assert.equal(fields.match(/zr-wizard-deviceActions/gu)?.length, 2, 'local resetAll row + editor actions')
+  assert.match(fields, /className="zr-host-editorBar">\s*<div className="zr-wizard-labelRow zr-host-preview"[^>]*>[\s\S]*?\{actions\}\s*\{pendingColor && <p[^>]*className="zr-wizard-hint zr-host-pendingHint">\{t\('hostAppearance\.colorAssignedAfterPairing'\)\}<\/p>\}\s*<\/div>/u)
+})
+
+test('host appearance: a pending pairing color selects no swatch and says so', () => {
+  const fields = readFileSync(new URL('../src/client/wizard/HostAppearanceFields.tsx', import.meta.url), 'utf8')
+  // Optional flag; the explicit color always wins over it.
+  assert.match(fields, /pendingDefaultColor = false, t/u)
+  assert.match(fields, /const pendingColor = pendingDefaultColor && style\.color === undefined/u)
+  // No swatch checked while pending (so the gray stand-in cannot read as the host's color)…
+  assert.match(fields, /const checked = !pendingColor && selectedColor === hex/u)
+  // …the stand-in color is not injected into the swatch list as a custom color…
+  assert.match(fields, /if \(!pendingColor\) custom\.add\(selectedColor\)/u)
+  // …and the fieldset is described by the new hint, which lead supplies in both locales.
+  assert.match(fields, /aria-describedby=\{pendingColor \? `\$\{id\}-pendingColor` : undefined\}/u)
+  assert.match(fields, /id=\{`\$\{id\}-pendingColor`\} className="zr-wizard-hint zr-host-pendingHint">\{t\('hostAppearance\.colorAssignedAfterPairing'\)\}/u)
+  // The bar keeps the known icon and name (same glyph + name markup as before, just flagged).
+  assert.match(fields, /data-pending-color=\{pendingColor \|\| undefined\}/u)
+  const zhCopy = zh['hostAppearance.colorAssignedAfterPairing']
+  const enCopy = en['hostAppearance.colorAssignedAfterPairing']
+  assert.ok(zhCopy && enCopy, 'locale key exists in zh and en')
+  // Hint owns the bar's next line; the provisional glyph is dimmed, not hidden.
+  const scope = '[data-zen-remote="wizard"]'
+  const hintRule = WIZARD_CSS.match(new RegExp(`${scope.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')} \\.zr-host-pendingHint\\s*\\{([^}]*)\\}`, 'u'))
+  assert.ok(hintRule, 'pending hint rule exists')
+  assert.match(hintRule[1], /flex-basis:\s*100%/u)
+  assert.match(WIZARD_CSS, /\.zr-host-preview\[data-pending-color="true"\] \.zr-session-host-glyph \{\s*opacity: \.55;/u)
+})
+
+test('host appearance CSS: theme-proof dot, separate selection ring and focus ring, wrapping editor bar', () => {
+  // Rule bodies keyed by exact selector; a RegExp selects a whole selector list
+  // (so one declaration set shared by several selectors is still reachable).
+  const rule = selector => {
+    const source = selector instanceof RegExp ? selector.source : selector.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+    const match = WIZARD_CSS.match(new RegExp(`${source}\\s*\\{([^}]*)\\}`, 'u'))
+    assert.ok(match, `rule "${selector}" exists in WIZARD_CSS`)
+    return match[1]
+  }
+  const scope = '[data-zen-remote="wizard"]'
+
+  // Solid dot: author color only, no theme border; survives Windows high contrast.
+  const dot = rule(`${scope} .zr-host-colorDot`)
+  assert.match(dot, /border:\s*0;/u)
+  assert.match(dot, /forced-color-adjust:\s*none/u)
+  assert.doesNotMatch(dot, /--dsw-alias/u, 'dot must not take any theme token')
+  assert.match(dot, /border-radius:\s*50%/u)
+  // The palette preview dot reuses the same class, so it inherits the same guarantees.
+  const palette = readFileSync(new URL('../src/client/wizard/HostColorPalette.tsx', import.meta.url), 'utf8')
+  assert.match(palette, /className="zr-host-colorDot" style=\{\{ backgroundColor: color \}\}/u)
+
+  // Swatch frame: positioned so the selection ring can sit on it; no border of its own.
+  const swatch = rule(`${scope} .zr-host-swatch`)
+  assert.match(swatch, /position:\s*relative/u)
+  assert.match(swatch, /border:\s*0;/u)
+
+  // Selection = an independent ::after ring on the swatch, not a border/box-shadow on the dot.
+  const ring = rule(`${scope} .zr-host-pickerOption > input:checked + .zr-host-swatch::after`)
+  assert.match(ring, /position:\s*absolute/u)
+  assert.match(ring, /border:\s*2px solid/u)
+  assert.match(ring, /border-radius:\s*50%/u)
+  assert.match(ring, /pointer-events:\s*none/u)
+  // Focus = an outline on the swatch, offset outside the selection ring.
+  const focus = rule(/\[data-zen-remote="wizard"\] \.zr-host-pickerOption > input:focus-visible \+ span,\n\[data-zen-remote="wizard"\] :is\(\.zr-host-pickerToggle, \.zr-host-colorPlane\):focus-visible/)
+  assert.match(focus, /outline:\s*2px solid/u)
+  assert.match(focus, /outline-offset:\s*2px/u)
+  // The old blanket checked rule (border + inset shadow on both tile and swatch) is gone
+  // for the swatch; it only remains for the icon tile.
+  const tileChecked = rule(`${scope} .zr-host-pickerOption > input:checked + .zr-host-iconTile`)
+  assert.match(tileChecked, /box-shadow:\s*inset 0 0 0 1px/u)
+  assert.doesNotMatch(WIZARD_CSS, /input:checked \+ span \{/u)
+
+  // Forced colors: the system Highlight paints the tile border and the swatch ring;
+  // the dot keeps its author color (forced-color-adjust: none above).
+  const forced = WIZARD_CSS.match(/@media \(forced-colors: active\)\s*\{([\s\S]*?)\n\}/u)
+  assert.ok(forced, 'forced-colors block exists')
+  assert.match(forced[1], /input:checked \+ \.zr-host-iconTile \{\s*border: 2px solid Highlight;/u)
+  assert.match(forced[1], /input:checked \+ \.zr-host-swatch::after \{\s*border-color: Highlight;/u)
+
+  // Editor bar: one row, wraps on narrow widths, actions pushed to the end.
+  const bar = rule(`${scope} .zr-host-editorBar`)
+  assert.match(bar, /display:\s*flex/u)
+  assert.match(bar, /flex-wrap:\s*wrap/u)
+  assert.match(rule(`${scope} .zr-host-editorBar > .zr-wizard-deviceActions`), /margin-inline-start:\s*auto/u)
+  const preview = rule(`${scope} .zr-host-preview`)
+  assert.match(preview, /flex:\s*1 1 160px/u)
+  assert.match(preview, /min-width:\s*0/u)
+  assert.match(preview, /overflow-wrap:\s*anywhere/u)
 })

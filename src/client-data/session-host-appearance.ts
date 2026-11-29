@@ -4,9 +4,10 @@ import type { SettingsFormScope } from './settings-form.ts'
 
 export const HOST_APPEARANCE_FIELD = 'sessionHostAppearance'
 export const HOST_COLORS = ['gray', 'blue', 'teal', 'violet', 'amber', 'rose', 'indigo', 'green'] as const
-export const COMMON_HOST_ICONS = ['cloud', 'server', 'laptop', 'cluster', 'terminal', 'database', 'chip', 'box'] as const
+export const DEFAULT_PAIRED_HOST_ICON = 'monitor'
+export const COMMON_HOST_ICONS = [DEFAULT_PAIRED_HOST_ICON, 'cloud', 'server', 'laptop', 'cluster', 'terminal', 'database', 'chip'] as const
 export const HOST_ICONS = [
-  ...COMMON_HOST_ICONS, 'rack', 'hub', 'cabinet', 'gpu', 'flask', 'robot', 'board', 'tower', 'drive', 'usb',
+  ...COMMON_HOST_ICONS, 'box', 'rack', 'hub', 'cabinet', 'gpu', 'flask', 'robot', 'board', 'tower', 'drive', 'usb',
   'memory', 'mobile', 'disk', 'fan', 'cube', 'tablet', 'keyboard', 'switcher', 'hexagon', 'triangle', 'diamond',
   'rings', 'minipc', 'orb',
 ] as const
@@ -14,7 +15,7 @@ export type HostPresetColor = (typeof HOST_COLORS)[number]
 export type HostHexColor = `#${string}`
 export type HostColor = HostPresetColor | HostHexColor
 export type SelectableHostIcon = (typeof HOST_ICONS)[number]
-export type HostIcon = SelectableHostIcon | 'monitor'
+export type HostIcon = SelectableHostIcon
 
 const PRESET_HEX: Record<HostPresetColor, HostHexColor> = {
   gray: '#606875',
@@ -67,29 +68,30 @@ function parseCustomColors(values: readonly unknown[]): HostHexColor[] {
   return [...colors]
 }
 
-export function allocateCloudStyle(
+export function allocateHostColor(
+  icon: HostIcon,
   used: Iterable<HostStyle>,
   customColors: readonly HostHexColor[] = [],
   random = Math.random,
-): { icon: 'cloud'; color: HostColor } {
+): HostColor {
   const taken = new Set<HostHexColor>()
   for (const style of used) {
-    if (style.icon !== 'cloud' || style.color === undefined) continue
+    if (style.icon !== icon || style.color === undefined) continue
     const hex = normalizeHostHexColor(hostColorHex(style.color))
     if (hex !== undefined) taken.add(hex)
   }
   const palette: HostColor[] = [...HOST_COLORS, ...parseCustomColors(customColors)]
   const available = palette.filter(color => !taken.has(hostColorHex(color)))
   if (available.length > 0) {
-    return { icon: 'cloud', color: available[Math.floor(random() * available.length)]! }
+    return available[Math.floor(random() * available.length)]!
   }
   // An odd step visits each 24-bit color once. At most taken.size + 1 candidates are needed.
   const rgbCount = 0x1000000
   for (let i = 0, rgb = 0xba5890; i < Math.min(taken.size + 1, rgbCount); i++, rgb = (rgb + 0x9e3779) % rgbCount) {
     const color: HostHexColor = `#${rgb.toString(16).padStart(6, '0')}`
-    if (!taken.has(color)) return { icon: 'cloud', color }
+    if (!taken.has(color)) return color
   }
-  throw new RangeError('All 24-bit cloud colors are in use')
+  throw new RangeError('All 24-bit colors for this icon are in use')
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -110,7 +112,7 @@ export function parseHostAppearance(value: unknown): HostAppearance {
     const validColor = isHostPresetColor(color) ? color : normalizeHostHexColor(color)
     const validAlias = typeof alias === 'string' ? alias.trim() : ''
     if (validColor !== undefined) style.color = validColor
-    if (icon === 'monitor' || HOST_ICONS.includes(icon as SelectableHostIcon)) style.icon = icon as HostIcon
+    if (HOST_ICONS.includes(icon as HostIcon)) style.icon = icon as HostIcon
     if (validAlias) style.alias = validAlias
     if (Object.keys(style).length > 0) hosts[key] = style
   }

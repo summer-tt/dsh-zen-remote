@@ -924,10 +924,14 @@ export const WIZARD_CSS = `
   border-radius: 6px;
   background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-module-platform));
 }
+/* The swatch is a plain frame: no border of its own, so no theme token reaches
+   the color. Selection paints a separate ring (::after) and focus an outline,
+   each independent of the dot and of each other. */
 [data-zen-remote="wizard"] .zr-host-swatch {
+  position: relative;
   inline-size: 28px;
   block-size: 28px;
-  border-color: transparent;
+  border: 0;
   border-radius: 50%;
 }
 [data-zen-remote="wizard"] .zr-host-colorDot {
@@ -936,15 +940,15 @@ export const WIZARD_CSS = `
   inline-size: 17px;
   block-size: 17px;
   flex: none;
-  border: 1px solid var(--dsw-alias-border-l2);
+  border: 0;
   border-radius: 50%;
+  /* The hex IS the data (also for the palette preview): keep the author color
+     under Windows high contrast, where the UA would otherwise repaint it. */
   forced-color-adjust: none;
 }
-[data-zen-remote="wizard"] .zr-host-pickerOption > input:checked + span {
+[data-zen-remote="wizard"] .zr-host-pickerOption > input:checked + .zr-host-iconTile {
   border-color: var(--dsw-alias-label-primary);
   box-shadow: inset 0 0 0 1px var(--dsw-alias-label-primary);
-}
-[data-zen-remote="wizard"] .zr-host-pickerOption > input:checked + .zr-host-iconTile {
   background: var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-module-platform));
 }
 [data-zen-remote="wizard"] .zr-host-pickerOption > input:checked + .zr-host-iconTile::after {
@@ -956,6 +960,15 @@ export const WIZARD_CSS = `
   border-inline-start: 1px solid;
   border-block-end: 1px solid;
   transform: rotate(-45deg);
+}
+[data-zen-remote="wizard"] .zr-host-pickerOption > input:checked + .zr-host-swatch::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  border: 2px solid var(--dsw-alias-label-primary);
+  border-radius: 50%;
+  pointer-events: none;
 }
 [data-zen-remote="wizard"] .zr-host-pickerOption > input:disabled + span {
   cursor: default;
@@ -1036,13 +1049,35 @@ export const WIZARD_CSS = `
   transform: rotate(225deg);
   vertical-align: 0;
 }
-[data-zen-remote="wizard"] .zr-host-preview {
+/* Preview and editor actions share one row while there is room; the preview
+   has a basis so that a narrow container wraps the actions below it instead
+   of squeezing the host name. */
+[data-zen-remote="wizard"] .zr-host-editorBar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   padding-top: 8px;
   border-top: 1px solid var(--dsw-alias-border-l2);
+}
+[data-zen-remote="wizard"] .zr-host-editorBar > .zr-wizard-deviceActions {
+  margin-inline-start: auto;
+}
+[data-zen-remote="wizard"] .zr-host-preview {
+  flex: 1 1 160px;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 [data-zen-remote="wizard"] .zr-host-preview > :not(:last-child) {
   flex: none;
+}
+/* Pending pairing color: the hint takes the bar's next line; the glyph stays (the
+   icon is known) but reads as provisional, matching the unchecked swatches. */
+[data-zen-remote="wizard"] .zr-host-pendingHint {
+  flex-basis: 100%;
+}
+[data-zen-remote="wizard"] .zr-host-preview[data-pending-color="true"] .zr-session-host-glyph {
+  opacity: .55;
 }
 [data-zen-remote="wizard"] .zr-host-paletteDialog {
   box-sizing: border-box;
@@ -1115,8 +1150,11 @@ export const WIZARD_CSS = `
   cursor: default;
 }
 @media (forced-colors: active) {
-  [data-zen-remote="wizard"] .zr-host-pickerOption > input:checked + span {
+  [data-zen-remote="wizard"] .zr-host-pickerOption > input:checked + .zr-host-iconTile {
     border: 2px solid Highlight;
+  }
+  [data-zen-remote="wizard"] .zr-host-pickerOption > input:checked + .zr-host-swatch::after {
+    border-color: Highlight;
   }
 }
 [data-zen-remote="wizard"] .zr-wizard-select {

@@ -119,6 +119,7 @@ export declare const zh: {
     readonly 'hostAppearance.addColorFailed': "颜色保存失败，请重试。";
     readonly 'hostAppearance.customColor': "自定义颜色 {color}";
     readonly 'hostAppearance.preview': "预览";
+    readonly 'hostAppearance.colorAssignedAfterPairing': "配对确认后分配颜色";
     readonly 'hostAppearance.resetHost': "恢复默认图标和颜色";
     readonly 'hostAppearance.resetAll': "恢复全部默认设置";
     readonly 'hostAppearance.readOnly': "当前 profile 的主机图标设置为只读。";

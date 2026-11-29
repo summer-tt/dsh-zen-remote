@@ -828,6 +828,7 @@ export interface ClaimRouteBody {
    * `entryId` — the token never reaches the browser in pool mode). The
    * wizard records it as the step-3 selected server. */
   entryId?: unknown
+  previousServerId?: unknown
   appearanceProfile?: unknown
   /** The normalized address the backend validated — what the form writes. */
   serverUrl?: unknown

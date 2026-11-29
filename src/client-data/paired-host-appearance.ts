@@ -1,4 +1,4 @@
-import { allocateCloudStyle, hostColorHex, isSessionHostId, normalizeHostHexColor, parseHostAppearance, resolveHostStyle, type HostHexColor, type HostStyle } from './session-host-appearance.ts'
+import { allocateHostColor, DEFAULT_PAIRED_HOST_ICON, hostColorHex, isSessionHostId, normalizeHostHexColor, parseHostAppearance, resolveHostStyle, type HostHexColor, type HostStyle } from './session-host-appearance.ts'
 import type { ClientServerView, SettingsFormOp } from './settings-form.ts'
 
 export interface PairedHostAppearance {
@@ -43,21 +43,21 @@ export function pairedHostStyleOps(
   const existing = existingHostIds.includes(hostId) || Object.hasOwn(appearance.hosts, hostId)
   if (existing) return hostStyleOps(hostId, { ...current, ...explicitStyle }, current)
 
-  // Keep automatic assignments unique even when an earlier host is removed.
-  const record = rawAppearance as { allocatedCloudColors?: unknown } | undefined
-  const usedColors = Array.isArray(record?.allocatedCloudColors)
-    ? record.allocatedCloudColors.map(normalizeHostHexColor).filter((color): color is HostHexColor => color !== undefined)
+  const icon = explicitStyle.icon ?? DEFAULT_PAIRED_HOST_ICON
+  // Retain the two allocation histories independently, including after a host is removed.
+  const historyField = icon === 'monitor' ? 'allocatedMonitorColors' : icon === 'cloud' ? 'allocatedCloudColors' : undefined
+  const record = rawAppearance as Partial<Record<'allocatedMonitorColors' | 'allocatedCloudColors', unknown>> | undefined
+  const history = historyField === undefined ? undefined : record?.[historyField]
+  const usedColors = Array.isArray(history)
+    ? history.map(normalizeHostHexColor).filter((color): color is HostHexColor => color !== undefined)
     : []
-  const used = [
-    ...new Set([...Object.keys(appearance.hosts), ...existingHostIds]),
-  ].filter(id => id !== hostId).map(id => resolveHostStyle(appearance, id))
-  used.push(...usedColors.map(color => ({ icon: 'cloud' as const, color })))
-  const automatic = allocateCloudStyle(used, appearance.customColors)
-  const style = { ...automatic, ...explicitStyle }
-  const ops = hostStyleOps(hostId, style, current)
-  if (style.icon === 'cloud') {
-    const color = hostColorHex(style.color)
-    if (!usedColors.includes(color)) ops.push({ op: 'set', path: ['allocatedCloudColors'], value: [...usedColors, color] })
+  const used = [...new Set(['local', ...Object.keys(appearance.hosts), ...existingHostIds])]
+    .filter(id => id !== hostId).map(id => resolveHostStyle(appearance, id))
+  used.push(...usedColors.map(color => ({ icon, color })))
+  const color = explicitStyle.color ?? allocateHostColor(icon, used, appearance.customColors)
+  const ops = hostStyleOps(hostId, { ...explicitStyle, icon, color }, current)
+  if (historyField !== undefined && !usedColors.includes(hostColorHex(color))) {
+    ops.push({ op: 'set', path: [historyField], value: [...usedColors, hostColorHex(color)] })
   }
   return ops
 }

@@ -1411,18 +1411,26 @@ test('custom host colors use a revision-fenced profile write and canonical dedup
   }
 })
 
-test('new pairing persists a unique cloud color and re-pair preserves saved appearance', () => {
-  const saved = { hosts: { aaaa1111: { icon: 'cloud', color: 'blue', alias: 'Existing' } }, allocatedCloudColors: ['#606875'] }
-  const ops = pairedHostStyleOps('bbbb2222', { alias: ' Office ' }, saved, ['aaaa1111'])
-  assert.ok(ops.some(op => op.path.at(-1) === 'icon' && op.value === 'cloud'))
-  const history = ops.find(op => op.path.at(-1) === 'allocatedCloudColors').value
-  assert.deepEqual(history.slice(0,1), ['#606875'])
+test('new pairing reserves monitor colors including the local default and keeps cloud history separate', () => {
+  const saved = {
+    hosts: { aaaa1111: { icon: 'cloud', color: 'blue', alias: 'Existing' }, cccc3333: { icon: 'monitor', color: '#16776e' } },
+    allocatedCloudColors: ['#2465a8'],
+    allocatedMonitorColors: ['#744ab2'],
+  }
+  const ops = pairedHostStyleOps('bbbb2222', { alias: ' Office ' }, saved, ['aaaa1111', 'cccc3333'])
+  assert.ok(ops.some(op => op.path.at(-1) === 'icon' && op.value === 'monitor'))
+  assert.ok(!ops.some(op => op.path.at(-1) === 'allocatedCloudColors'))
+  const history = ops.find(op => op.path.at(-1) === 'allocatedMonitorColors').value
   assert.equal(history.length, 2)
-  assert.notEqual(history[1], '#2465a8')
+  assert.equal(history[0], '#744ab2')
+  assert.ok(!['#606875', '#16776e', '#744ab2'].includes(history[1]))
   assert.ok(ops.some(op => op.path.at(-1) === 'alias' && op.value === 'Office'))
   assert.deepEqual(pairedHostStyleOps('aaaa1111', { alias: '  ' }, saved, ['aaaa1111']), [])
   assert.deepEqual(pairedHostStyleOps('aaaa1111', { alias: 'New name' }, saved, ['aaaa1111']), [
     { op: 'set', path: ['hosts', 'aaaa1111', 'alias'], value: 'New name' },
   ])
-  assert.deepEqual(pairedHostStyleOps('cccc3333', {}, saved, ['cccc3333']), [])
+  assert.deepEqual(pairedHostStyleOps('dddd4444', {}, saved, ['dddd4444']), [])
+  const cloud = pairedHostStyleOps('bbbb2222', { icon: 'cloud' }, saved, [])
+  assert.ok(!cloud.some(op => op.path.at(-1) === 'allocatedMonitorColors'))
+  assert.notEqual(cloud.find(op => op.path.at(-1) === 'allocatedCloudColors').value.at(-1), '#2465a8')
 })

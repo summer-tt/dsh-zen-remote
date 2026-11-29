@@ -1313,6 +1313,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         // file through the pool (which also starts/refreshes the live
         // client) and answer without the token. The pair() can only refuse
         // past the pre-check on a concurrent writer — the same envelopes.
+        const previousServerId = pool.entries().find(entry => entry.serverUrl === normalized.url)?.serverId
         const paired = await pool.pair({
           serverUrl: normalized.url,
           token: outcome.token,
@@ -1328,6 +1329,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           ok: true,
           ...(profileKey === undefined ? {} : { appearanceProfile: profileKey }),
           entryId: paired.entry.entryId,
+          ...(paired.replaced && previousServerId !== undefined ? { previousServerId } : {}),
           deviceId: outcome.deviceId,
           deviceName: outcome.deviceName,
           serverUrl: normalized.url,

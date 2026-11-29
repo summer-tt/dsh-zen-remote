@@ -1875,6 +1875,7 @@ test('MS-5 claim pool mode: an ALREADY-paired address re-pairs fine at 8/8 (toke
     const body = JSON.parse(res.body)
     assert.equal(body.ok, true)
     assert.equal(body.entryId, target.entryId, 'the same address keeps its entry')
+    assert.equal(body.previousServerId, target.serverId, 'the settings UI can recognize a re-pair without an earlier status snapshot')
     assert.equal(body.token, undefined)
     assert.equal(pool.calls.pair.length, 1)
     assert.equal(pool.calls.pair[0].serverUrl, target.serverUrl)

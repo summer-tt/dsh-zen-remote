@@ -101,7 +101,7 @@ import {
 } from '../../client-data/wizard.ts'
 import { NS } from '../locales.ts'
 import { HostAppearanceEditor, HostAppearanceFields, LocalHostAppearance } from './HostAppearanceFields.tsx'
-import { isSessionHostId, resolveHostStyle, type HostAppearanceStore, type HostStyle } from '../../client-data/session-host-appearance.ts'
+import { DEFAULT_PAIRED_HOST_ICON, isSessionHostId, resolveHostStyle, type HostAppearanceStore, type HostStyle } from '../../client-data/session-host-appearance.ts'
 import { confirmedAppearanceHost, readPendingHostAppearances, storePendingHostAppearances, storeHostAppearanceNotice, takeHostAppearanceNotice } from '../../client-data/paired-host-appearance.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
 import { MigrateCard } from './cards/MigrateCard.tsx'
@@ -1387,7 +1387,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 serverUrl: typeof body.serverUrl === 'string' ? body.serverUrl : trimmedUrl,
                 ...(typeof body.appearanceProfile === 'string' ? { profile: body.appearanceProfile } : {}),
                 style: pairAppearance,
-                existingHostIds,
+                existingHostIds: typeof body.previousServerId === 'string' ? [...existingHostIds, body.previousServerId] : existingHostIds,
               }
               changePendingAppearances(current => [...current.filter(entry => entry.entryId !== pending.entryId), pending])
               setAppearanceSaved(false)
@@ -1744,8 +1744,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }
 
   const pairAppearanceServer = serverRows.find(server => server.identityPending !== true && server.serverId !== 'local' && isSessionHostId(server.serverId) && server.serverUrl.replace(/\/$/u, '') === clientServerUrl.trim().replace(/\/$/u, ''))
-  const pairAppearancePreview = pairAppearanceServer === undefined
-    ? { color: 'gray' as const, icon: 'cloud' as const }
+  const pairAppearancePreview: ReturnType<typeof resolveHostStyle> = pairAppearanceServer === undefined
+    ? { color: 'gray', icon: DEFAULT_PAIRED_HOST_ICON }
     : resolveHostStyle(hostConfig, pairAppearanceServer.serverId)
   const pairedServerName = (server: ClientServerView): string =>
     (server.identityPending === true ? undefined : hostConfig.hosts[server.serverId]?.alias) || server.displayName || server.serverUrl
@@ -3029,6 +3029,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         <HostAppearanceFields style={pairAppearance} preview={{
                           ...pairAppearancePreview, ...pairAppearance,
                         }} hostName={pairAppearanceServer?.displayName || clientServerUrl.trim() || t('hostAppearance.host')}
+                          pendingDefaultColor={pairAppearanceServer === undefined && pairAppearance.color === undefined}
                           customColors={hostConfig.customColors} onAddColor={color => config.addHostAppearanceColor(color)}
                           disabled={clientClaimBusy || !canSaveAppearance} onChange={setPairAppearance} t={t} />
                         <p className="zr-wizard-hint">{t('hostAppearance.pairHint')}</p>

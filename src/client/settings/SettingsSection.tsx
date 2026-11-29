@@ -1065,7 +1065,10 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
             serverUrl: typeof body.serverUrl === 'string' ? body.serverUrl : pairUrl.trim(),
             profile: body.appearanceProfile,
             style: {},
-            existingHostIds: serverRows.flatMap(server => server.serverId !== 'local' && isSessionHostId(server.serverId) ? [server.serverId] : []),
+            existingHostIds: [
+              ...serverRows.flatMap(server => server.serverId !== 'local' && isSessionHostId(server.serverId) ? [server.serverId] : []),
+              ...(typeof body.previousServerId === 'string' ? [body.previousServerId] : []),
+            ],
           }
           const next = [...readPendingHostAppearances().filter(entry => entry.entryId !== pending.entryId), pending]
           storePendingHostAppearances(next)

@@ -1,4 +1,4 @@
-import { useId, useState, useSyncExternalStore } from 'react'
+import { useId, useState, useSyncExternalStore, type ReactNode } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import {
   COMMON_HOST_ICONS, HOST_APPEARANCE_FIELD, HOST_COLORS, HOST_ICONS, hostColorHex, isHostPresetColor, parseHostAppearance, resolveHostStyle,
@@ -14,7 +14,7 @@ import { HostColorPalette } from './HostColorPalette.tsx'
 type Copy = PropsLocale<typeof NS>
 type SettingsProps = Copy & { appearance: HostAppearanceStore; form: ZenRemoteSettingsForm; disabled?: boolean }
 
-export function HostAppearanceFields({ style, preview, hostName, customColors = [], onAddColor, onChange, disabled, t }: Copy & {
+export function HostAppearanceFields({ style, preview, hostName, customColors = [], onAddColor, onChange, disabled, actions, pendingDefaultColor = false, t }: Copy & {
   style: HostStyle
   preview: Required<Pick<HostStyle, 'icon' | 'color'>>
   hostName: string
@@ -22,18 +22,29 @@ export function HostAppearanceFields({ style, preview, hostName, customColors = 
   onAddColor?(color: HostHexColor): Promise<boolean>
   onChange(style: HostStyle, field: keyof HostStyle): void
   disabled: boolean
+  /** Editor actions (save / restore) that share the preview row when there is room. */
+  actions?: ReactNode
+  /**
+   * The host is not paired yet and its color is unknown: `preview.color` is only a
+   * stand-in (the real color is assigned when the pairing confirms). No swatch is
+   * selected and the bar says so, instead of showing a gray that will not hold.
+   * An explicit `style.color` always wins over this flag.
+   */
+  pendingDefaultColor?: boolean
 }) {
   const id = useId()
   const [expanded, setExpanded] = useState(false)
   const selectedIcon = style.icon ?? preview.icon
+  const pendingColor = pendingDefaultColor && style.color === undefined
   const selectedColor = hostColorHex(style.color ?? preview.color)
   const common: readonly SelectableHostIcon[] = COMMON_HOST_ICONS
-  const icons = expanded ? HOST_ICONS : selectedIcon === 'monitor' || common.includes(selectedIcon)
+  // A legacy `monitor` or any other non-common selection takes the last slot so it stays visible and changeable.
+  const icons = expanded ? HOST_ICONS : common.some(icon => icon === selectedIcon)
     ? common
     : [...common.slice(0, -1), selectedIcon]
   const custom = new Set(customColors)
   // A host can reference a valid custom color even if its profile palette was edited separately.
-  custom.add(selectedColor)
+  if (!pendingColor) custom.add(selectedColor)
   for (const color of HOST_COLORS) custom.delete(hostColorHex(color))
   const colors = [...HOST_COLORS, ...custom]
   const previewName = style.alias?.trim() || hostName
@@ -54,13 +65,14 @@ export function HostAppearanceFields({ style, preview, hostName, customColors = 
         />
         <p id={`${id}-aliasHint`} className="zr-wizard-hint">{t('hostAppearance.aliasHint')}</p>
       </div>
-      <fieldset className="zr-host-picker" disabled={disabled}>
+      <fieldset className="zr-host-picker" disabled={disabled} aria-describedby={pendingColor ? `${id}-pendingColor` : undefined}>
         <legend className="zr-wizard-label">{t('hostAppearance.color')}</legend>
         <div className="zr-host-swatches">
           {colors.map(color => {
             const hex = hostColorHex(color)
             const label = isHostPresetColor(color) ? t(`hostAppearance.color.${color}`) : t('hostAppearance.customColor', { color: hex.toUpperCase() })
-            const checked = selectedColor === hex
+            // While the color is pending nothing is checked: the stand-in must not read as the host's color.
+            const checked = !pendingColor && selectedColor === hex
             return (
               <label className="zr-host-pickerOption" key={hex}>
                 <input type="radio" name={`${id}-color`} aria-label={label} checked={checked}
@@ -106,10 +118,14 @@ export function HostAppearanceFields({ style, preview, hostName, customColors = 
           aria-label={t(expanded ? 'hostAppearance.lessIcons' : 'hostAppearance.moreIcons')}
           onClick={() => setExpanded(value => !value)}>{t(expanded ? 'hostAppearance.less' : 'hostAppearance.more')}</button>
       </fieldset>
-      <div className="zr-wizard-labelRow zr-host-preview">
-        <span className="zr-wizard-label">{t('hostAppearance.preview')}</span>
-        <HostGlyph icon={selectedIcon} color={style.color ?? preview.color} size={16} label={t(`hostAppearance.icon.${selectedIcon}`)} />
-        <span>{previewName}</span>
+      <div className="zr-host-editorBar">
+        <div className="zr-wizard-labelRow zr-host-preview" data-pending-color={pendingColor || undefined}>
+          <span className="zr-wizard-label">{t('hostAppearance.preview')}</span>
+          <HostGlyph icon={selectedIcon} color={style.color ?? preview.color} size={16} label={t(`hostAppearance.icon.${selectedIcon}`)} />
+          <span>{previewName}</span>
+        </div>
+        {actions}
+        {pendingColor && <p id={`${id}-pendingColor`} className="zr-wizard-hint zr-host-pendingHint">{t('hostAppearance.colorAssignedAfterPairing')}</p>}
       </div>
     </div>
   )
@@ -170,16 +186,18 @@ export function HostAppearanceEditor({ appearance, form, hostId, hostName, title
         onAddColor={color => form.addHostAppearanceColor(color)}
         disabled={blocked}
         onChange={changeEditor}
+        actions={
+          <div className="zr-wizard-deviceActions">
+            <button type="button" className="zr-wizard-btn" disabled={blocked || changes.length === 0} onClick={() => void saveEditor(changes)}>
+              {t('settings.save')}
+            </button>
+            <button type="button" className="zr-wizard-linkBtn" disabled={blocked || resetOps.length === 0} onClick={() => void saveEditor(resetOps)}>
+              {t('hostAppearance.resetHost')}
+            </button>
+          </div>
+        }
         t={t}
       />
-      <div className="zr-wizard-deviceActions">
-        <button type="button" className="zr-wizard-btn" disabled={blocked || changes.length === 0} onClick={() => void saveEditor(changes)}>
-          {t('settings.save')}
-        </button>
-        <button type="button" className="zr-wizard-linkBtn" disabled={blocked || resetOps.length === 0} onClick={() => void saveEditor(resetOps)}>
-          {t('hostAppearance.resetHost')}
-        </button>
-      </div>
       {!writable && <p className="zr-wizard-hint">{t('hostAppearance.readOnly')}</p>}
       {failedOps !== undefined && <button type="button" className="zr-wizard-linkBtn" disabled={blocked} onClick={() => void saveEditor(failedOps)}>{t('hostAppearance.retry')}</button>}
       <p role="status" className="zr-wizard-hint">{status === 'idle' ? null : t(`hostAppearance.${status}`)}</p>
