@@ -1,7 +1,7 @@
 import { createElement, type ComponentType } from 'react'
 import { mainSessionIdOf, type ClientContext, type SessionId } from './compat/types.ts'
 import { fromVirtual } from '../virtual-id.js'
-import { DraftTarget, draftKey, hostSelectable, nativeLocalWorkspace, type HostDirectorySnapshot, type HostId, type Source } from './new-conversation/target.ts'
+import { DraftTarget, draftKey, hostSelectable, hostWorkspace, nativeLocalWorkspace, type HostDirectorySnapshot, type HostId, type Source } from './new-conversation/target.ts'
 import { browserDraftStorage, createDraftStore } from './new-conversation/draft-store.ts'
 import { draftCompletionSessions } from './new-conversation/completion-sessions.ts'
 import { bareSessionOnlyCommand, type DraftFileCandidate } from './new-conversation/completion.ts'
@@ -19,7 +19,15 @@ const CREATE = '/_dsh/zen-remote/new-conversation'
 const HOSTS = '/_dsh/zen-remote/client/session-hosts'
 const HOST = '/_dsh/zen-remote/client/session-host'
 
-interface HostRow { hostId: string; displayName: string; state: string; supportsCreateDraft?: true; supportsCreateDraftImages?: true; supportsWorkspaceAdd?: true }
+interface HostRow {
+  hostId: string
+  displayName: string
+  state: string
+  supportsCreateDraft?: true
+  supportsCreateDraftImages?: true
+  supportsDraftSessionReferences?: true
+  supportsWorkspaceAdd?: true
+}
 interface StoredSubmission {
   workspaceId: string
   text: string
@@ -63,7 +71,7 @@ class HostRequestError extends Error {}
 
 const rejectedBeforeCreation = new Set([
   'bad-request', 'body-too-large', 'origin-rejected', 'remote-mismatch', 'remote-unsupported',
-  'references-require-session', 'workspace-not-found', 'model-unavailable', 'draft-images-unsupported',
+  'references-require-session', 'draft-reference-not-shared', 'workspace-not-found', 'model-unavailable', 'draft-images-unsupported',
   'draft-model-controls-rejected', 'draft-model-controls-unsupported', 'preset-unavailable',
 ])
 
@@ -102,12 +110,6 @@ function copy(zh: boolean): NewConversationView['copy'] {
     resumeImagesHint: 'Retry uses the text, images, and model from the previous submission.',
     title: 'New conversation', hostLabel: 'Host', workspaceLabel: 'Workspace', localHost: 'Local', chooseWorkspace: 'Choose a workspace', noWorkspaces: 'No workspaces on this Host', loadingHosts: 'Loading Hosts', directoryFailed: 'Could not load Hosts', retry: 'Retry', offlineHost: 'Offline', unpairedNotice: 'The previous Host was unpaired. Local is selected.', modelUnset: 'Select a model', openModelPicker: 'Open model picker', retrySubmission: 'Retry previous submission', resumeHint: 'Retry uses the text and model from the previous submission.', submit: 'Send', submitting: 'Sending', pickWorkspaceFirst: 'Choose a workspace first', pickHostFirst: 'Choose a Host first', writeFirstMessage: 'Enter your question first', pickModelFirst: 'Choose a model first', hostOffline: 'The selected Host is unavailable', ariaHostPicker: 'Choose Host', ariaWorkspacePicker: 'Choose workspace', ariaOpenModelPicker: 'Choose model',
   }
-}
-
-function hostWorkspace(id: string) {
-  const remote = fromVirtual(id)
-  return remote === undefined ? { hostId: 'local', workspaceId: id }
-    : { hostId: remote.serverId, workspaceId: remote.id.replace(/^#\d+~/u, '') }
 }
 
 function matches(catalog: Catalog | null, selection: ModelSelection): boolean {
@@ -253,7 +255,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     if (completionCache?.generation !== state.generation || completionCache.workspaces !== workspaceSnapshot || completionCache.sessions !== sessionSnapshot) {
       completionCache = {
         generation: state.generation, workspaces: workspaceSnapshot, sessions: sessionSnapshot,
-        rows: draftCompletionSessions(state, workspaceSnapshot.items, sessionSnapshot.byId, workspaceSnapshot.archivedSessionIds),
+        rows: draftCompletionSessions(state, workspaceSnapshot.items, sessionSnapshot, workspaceSnapshot.archivedSessionIds),
       }
     }
     const workspaces: NewConversationView['workspaces'][number][] = workspaceSnapshot.items.flatMap(row => {
@@ -359,6 +361,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       directory.set({ phase: 'ready', hosts: rows.filter(row => row.hostId !== 'local').map(row => ({
         hostId: row.hostId, label: row.displayName,
         status: row.state === 'revoked' || row.state === 'unpaired' ? 'unpaired' : row.state === 'online' && row.supportsCreateDraft === true ? 'paired' : 'offline',
+        ...(row.supportsDraftSessionReferences === true ? { supportsDraftSessionReferences: true as const } : {}),
       })) })
       if (!wasOnline && rows.some(row => row.hostId === selectedHost && row.state === 'online')) {
         if (selectedHost === target.state.getSnapshot().hostId) {
@@ -621,6 +624,14 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
           return { ok: false as const, message }
         }
         if (existing === null && rejectedBeforeCreation.has(code)) releasePending()
+        if (code === 'draft-reference-not-shared' || code === 'not-shared') {
+          const message = existing === null && code === 'draft-reference-not-shared'
+            ? (zh ? '草稿引用了未共享的会话。请移除该引用后重试。'
+              : 'A referenced session is no longer shared. Remove that reference and try again.')
+            : (zh ? '上次提交引用的会话未共享。请在所选 Host 重新共享该会话后重试。'
+              : 'A session cited in the previous submission is no longer shared. Share it again on the selected Host before retrying.')
+          return { ok: false as const, message }
+        }
         if (code === 'draft-model-controls-rejected' && existing === null) {
           if (controlsSelection === stagedControls) controlsSelection = undefined
           loadModelControls(true)

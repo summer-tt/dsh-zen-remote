@@ -26,6 +26,11 @@ export declare const LOCAL_HOST = "local";
  * form's serverId half changes between connection periods.
  */
 export type WorkspaceId = string;
+/** Recover the Host and original workspace ID from a merged workspace row. */
+export declare function hostWorkspace(id: WorkspaceId): {
+    hostId: HostId;
+    workspaceId: WorkspaceId;
+};
 /** One paired Host and its current reachability, as the directory reports it. */
 export interface HostDirectoryEntry {
     readonly hostId: HostId;
@@ -39,6 +44,7 @@ export interface HostDirectoryEntry {
      * be explained.
      */
     readonly status: 'paired' | 'offline' | 'unpaired';
+    readonly supportsDraftSessionReferences?: true;
 }
 /** The directory's answer, or the reason it has none. */
 export type HostDirectorySnapshot = {

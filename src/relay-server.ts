@@ -296,7 +296,7 @@ export interface RelayHandlerOptions {
   getHistoryWindowService?: () => object | undefined
   /** Create and submit on behalf of an authenticated paired device. */
   describeDraftModelControls?: (address: DraftControlsAddress) => Promise<DraftModelControls>
-  createWithFirstMessage?: (device: string, request: unknown, authorize: () => void) => Promise<{ sessionId: string }>
+  createWithFirstMessage?: (device: string, request: unknown, authorize: (phase: 'admission' | 'share') => void) => Promise<{ sessionId: string }>
   /** List read-only Workspace paths on behalf of an authenticated paired device. */
   listDraftFileCandidates?: ListDraftFileCandidates
   listDraftSkillCandidates?: ListDraftSkillCandidates
@@ -1818,7 +1818,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         serverId: serverInfo.serverId,
         serverName: serverInfo.serverName(),
         dshVersion: serverInfo.dshVersion,
-        ...(options.createWithFirstMessage === undefined ? {} : { supportsCreateDraft: true, supportsCreateDraftImages: true }),
+        ...(options.createWithFirstMessage === undefined ? {} : { supportsCreateDraft: true, supportsCreateDraftImages: true, supportsDraftSessionReferences: true }),
         ...(options.describeDraftModelControls === undefined ? {} : { supportsDraftModelControls: true }),
         ...(options.supportsWorkspaceAdd?.() === true ? { supportsWorkspaceAdd: true } : {}),
         ...(deviceHeader !== '' && !deviceHeader.startsWith('peer:') && options.getHistoryWindowService?.() !== undefined
@@ -2094,12 +2094,14 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           const references = isPlainObject(request) && typeof request.text === 'string'
             ? referencedSessionIds('session', 'prompt', { request: { content: [{ type: 'text', text: request.text }] } })
             : []
-          const authorize = () => {
+          const authorize = (phase: 'admission' | 'share') => {
             if (hangUp.signal.aborted) throw new NewConversationError(409, 'submission-interrupted', 'The requesting connection closed')
-            if (references.some(id => !isAccessible(id))) throw new NewConversationError(403, 'not-shared', 'A referenced Session is no longer shared')
-            if (references.length > 0) throw new NewConversationError(409, 'references-require-session', 'Send Session references after creating the remote conversation')
+            if (references.some(id => !isAccessible(id))) {
+              throw new NewConversationError(403, phase === 'admission' ? 'draft-reference-not-shared' : 'not-shared',
+                'A referenced Session is no longer shared')
+            }
           }
-          authorize()
+          authorize('admission')
           const value = await options.createWithFirstMessage(device, request, authorize)
           responseJson(res, 200, { ok: true, value })
           return

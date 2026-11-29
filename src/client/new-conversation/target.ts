@@ -45,6 +45,13 @@ export const LOCAL_HOST = 'local'
  */
 export type WorkspaceId = string
 
+/** Recover the Host and original workspace ID from a merged workspace row. */
+export function hostWorkspace(id: WorkspaceId): { hostId: HostId; workspaceId: WorkspaceId } {
+  const remote = fromVirtual(id)
+  return remote === undefined ? { hostId: LOCAL_HOST, workspaceId: id }
+    : { hostId: remote.serverId, workspaceId: remote.id.replace(/^#\d+~/u, '') }
+}
+
 /** One paired Host and its current reachability, as the directory reports it. */
 export interface HostDirectoryEntry {
   readonly hostId: HostId
@@ -58,6 +65,7 @@ export interface HostDirectoryEntry {
    * be explained.
    */
   readonly status: 'paired' | 'offline' | 'unpaired'
+  readonly supportsDraftSessionReferences?: true
 }
 
 /** The directory's answer, or the reason it has none. */

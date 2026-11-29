@@ -44,6 +44,7 @@ export interface SessionHostSummary {
     state: RelayClient['state'];
     supportsCreateDraft?: true;
     supportsCreateDraftImages?: true;
+    supportsDraftSessionReferences?: true;
     supportsWorkspaceAdd?: true;
 }
 /** POST `{serverUrl, code, name}`: redeem a desktop pairing code. */

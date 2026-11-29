@@ -148,7 +148,7 @@ export interface RelayHandlerOptions {
     getHistoryWindowService?: () => object | undefined;
     /** Create and submit on behalf of an authenticated paired device. */
     describeDraftModelControls?: (address: DraftControlsAddress) => Promise<DraftModelControls>;
-    createWithFirstMessage?: (device: string, request: unknown, authorize: () => void) => Promise<{
+    createWithFirstMessage?: (device: string, request: unknown, authorize: (phase: 'admission' | 'share') => void) => Promise<{
         sessionId: string;
     }>;
     /** List read-only Workspace paths on behalf of an authenticated paired device. */

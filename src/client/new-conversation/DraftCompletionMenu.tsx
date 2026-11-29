@@ -9,6 +9,7 @@ import {
 } from './completion.ts'
 import type { NewConversationPanelActions, NewConversationView } from './NewConversationPanel.tsx'
 import type { DraftSkillCandidate } from '../../client-data/draft-skills.ts'
+import { draftSessionReferenceAvailability } from './completion-sessions.ts'
 import { LOCAL_HOST } from './target.ts'
 
 const copy = (zh: boolean) => zh ? {
@@ -17,8 +18,10 @@ const copy = (zh: boolean) => zh ? {
   chooseWorkspace: '选择工作区后即可搜索文件。', fileError: '无法搜索所选工作区的文件。', empty: '没有匹配的引用。',
   offline: '主机离线，恢复连接后可搜索文件。',
   remoteSessions: '发送首条消息后，可在远程会话中引用已共享的会话。',
+  remoteSessionsOffline: 'Host 恢复连接后可搜索已共享的会话。',
+  remoteReferencesOffline: 'Host 恢复连接后可搜索文件和已共享的会话。',
   add: '添加', openFiles: '文件', fileDescription: '选择 PNG、JPG、WebP 或 GIF',
-  noCommands: '没有匹配的指令。', noSessions: '没有匹配的本机会话。',
+  noCommands: '没有匹配的指令。', noSessions: '没有匹配的本机会话。', noSharedSessions: '没有匹配的共享会话。',
   conversationOnly: '打开会话后可用', skillsUnavailable: '无法读取所选 Host 的技能。',
   userSkills: '用户全局技能', projectSkills: '项目技能', skillLoading: '正在读取技能…',
 } : {
@@ -27,8 +30,10 @@ const copy = (zh: boolean) => zh ? {
   chooseWorkspace: 'Choose a workspace to search its files.', fileError: 'Could not search files in this workspace.', empty: 'No matching references.',
   offline: 'The host is offline. File search will resume when it reconnects.',
   remoteSessions: 'After sending the first message, you can cite shared sessions in the remote conversation.',
+  remoteSessionsOffline: 'Shared session search will resume when the host reconnects.',
+  remoteReferencesOffline: 'File and shared session search will resume when the host reconnects.',
   add: 'Add', openFiles: 'File', fileDescription: 'Choose PNG, JPG, WebP, or GIF',
-  noCommands: 'No matching commands.', noSessions: 'No matching local sessions.',
+  noCommands: 'No matching commands.', noSessions: 'No matching local sessions.', noSharedSessions: 'No matching shared sessions.',
   conversationOnly: 'Available in an open session', skillsUnavailable: 'Could not load skills for the selected Host.',
   userSkills: 'User Global skills', projectSkills: 'Project skills', skillLoading: 'Loading skills…',
 }
@@ -190,27 +195,29 @@ export function useDraftCompletion(
       if (rows.length === 0 && sessionCommands.length === 0) statuses.push(words.noCommands)
     }
   } else if (token?.trigger === '@') {
+    const availability = !token.quoted && !/[\\/]/u.test(query)
+      ? draftSessionReferenceAvailability(view.directory, target.hostId) : undefined
     if (target.workspaceId === undefined) statuses.push(words.chooseWorkspace)
-    else if (!online) statuses.push(words.offline)
+    else if (!online) statuses.push(availability === 'offline' ? words.remoteReferencesOffline : words.offline)
     else if (currentFiles === null) statuses.push(words.fileError)
     else if (currentFiles === undefined) statuses.push(words.loading)
     else rows.push(...fileRows(currentFiles, token))
 
-    if (!token.quoted && !/[\\/]/u.test(query)) {
-      if (target.hostId === LOCAL_HOST && (fileRequest === null || currentFiles !== undefined)) {
-        // Files rank before Sessions; wait for that section before exposing a
-        // default selection so a late response cannot change what Enter picks.
-        const matchingSessions = matchDraftCompletionSessions(view.completionSessions, query)
-        if (target.workspaceId === undefined && matchingSessions.length === 0) statuses.push(words.noSessions)
-        for (const session of matchingSessions) {
-          const age = sessionAge(session.updatedAt, zh)
-          const description = target.workspaceId === undefined && session.cwd !== undefined
-            ? [session.cwd, age].filter(Boolean).join(' · ') : age
-          rows.push({ id: `session:${session.id}`, section: 'sessions', kind: 'session', label: session.label,
-            ...(description === undefined ? {} : { description }), mention: formatDraftSessionMention(session) })
-        }
-      } else if (target.hostId !== LOCAL_HOST) {
-        statuses.push(words.remoteSessions)
+    if (availability === 'unsupported') statuses.push(words.remoteSessions)
+    if (availability === 'offline' && target.workspaceId === undefined) statuses.push(words.remoteSessionsOffline)
+    if (availability === 'available' && (fileRequest === null || currentFiles !== undefined)) {
+      // Files rank before Sessions; wait for that section before exposing a
+      // default selection so a late response cannot change what Enter picks.
+      const matchingSessions = matchDraftCompletionSessions(view.completionSessions, query)
+      if (target.workspaceId === undefined && matchingSessions.length === 0) {
+        statuses.push(target.hostId === LOCAL_HOST ? words.noSessions : words.noSharedSessions)
+      }
+      for (const session of matchingSessions) {
+        const age = sessionAge(session.updatedAt, zh)
+        const description = target.workspaceId === undefined && session.cwd !== undefined
+          ? [session.cwd, age].filter(Boolean).join(' · ') : age
+        rows.push({ id: `session:${session.id}`, section: 'sessions', kind: 'session', label: session.label,
+          ...(description === undefined ? {} : { description }), mention: formatDraftSessionMention(session) })
       }
     }
     if (rows.length === 0 && statuses.length === 0) statuses.push(words.empty)

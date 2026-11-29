@@ -337,7 +337,7 @@ test('requires a persistence acknowledgement before sharing or returning', async
 })
 
 test('relay creation authenticates the device, enforces reference access, and preserves revocation across a restart', async (t) => {
-  const { directory, log, newHost } = await fixture(t)
+  const { directory, log, newHost, workspace } = await fixture(t)
   const { NewConversationError, parseNewConversationRequest } = await modulePromise
   const secret = 'a'.repeat(64)
   const headers = {
@@ -373,11 +373,19 @@ test('relay creation authenticates the device, enforces reference access, and pr
   }
   assert.equal((await invoke(request, { ...headers, 'x-zen-remote-secret': 'wrong' })).status, 401)
   const linked = { ...request, text: `Link to ${encodeSessionReferenceUri('private-session')}` }
-  assert.deepEqual(await invoke(linked), { status: 403, body: { ok: false, error: { code: 'not-shared' } } })
-  store.share('private-session')
-  assert.deepEqual(await invoke(linked), { status: 409, body: { ok: false, error: { code: 'references-require-session' } } })
+  assert.deepEqual(await invoke(linked), { status: 403, body: { ok: false, error: { code: 'draft-reference-not-shared' } } })
   assert.equal(log.length, 0)
-  const payload = { ...request, images: [screenshot] }
+  store.share('private-session')
+  const attach = workspace.attachSession
+  workspace.attachSession = async (id) => {
+    await attach(id)
+    store.unshare('private-session', 'manual')
+  }
+  assert.deepEqual(await invoke(linked), { status: 403, body: { ok: false, error: { code: 'draft-reference-not-shared' } } })
+  assert.equal(log.some(([event]) => event === 'prompt'), false)
+  workspace.attachSession = attach
+  store.share('private-session')
+  const payload = { ...linked, images: [screenshot], creationRequestId: 'linked-with-image', requestId: 'linked-prompt' }
   const created = await invoke(payload)
   assert.equal(created.status, 200)
   assert.equal(store.isShared(created.body.value.sessionId), true)
@@ -389,7 +397,7 @@ test('relay creation authenticates the device, enforces reference access, and pr
   assert.equal((await invoke(payload)).status, 409)
   assert.equal(store.isShared(created.body.value.sessionId), false)
   assert.deepEqual(log.filter(([event]) => event === 'prompt').map(([, , prompt]) => prompt.content), [
-    [{ type: 'text', text: request.text }, screenshot],
+    [{ type: 'text', text: linked.text }, screenshot],
   ])
 })
 
@@ -401,7 +409,7 @@ test('draft HTTP requests send image bytes only to the selected Host and keep ol
     entryId: hostId,
     client: {
       state: 'online',
-      handshakeInfo: { serverId: hostId, supportsCreateDraft: true, ...(hostId === 'aaaaaaaa' ? { supportsCreateDraftImages: true } : {}) },
+      handshakeInfo: { serverId: hostId, supportsCreateDraft: true, ...(hostId === 'aaaaaaaa' ? { supportsCreateDraftImages: true, supportsDraftSessionReferences: true } : {}) },
       invoke: async (...args) => { relayCalls.push([hostId, ...args]); return { sessionId: 'remote-session' } },
     },
   }]))
@@ -428,6 +436,11 @@ test('draft HTTP requests send image bytes only to the selected Host and keep ol
   }
   assert.equal(log.length, 0)
   assert.equal(relayCalls.length, 0)
+  const legacyRef = encodeSessionReferenceUri(toVirtual('bbbbbbbb', 'shared-source'))
+  assert.deepEqual(await submit('bbbbbbbb', { ...request, text: `@[Session](${legacyRef})` }), {
+    status: 409, body: { ok: false, error: { code: 'references-require-session' } },
+  })
+  assert.equal(relayCalls.length, 0)
   const payload = { ...request, images: [screenshot] }
   assert.equal((await submit('local', payload)).status, 200)
   assert.deepEqual(log.find(([event]) => event === 'prompt')[2].content, [{ type: 'text', text: request.text }, screenshot])
@@ -442,6 +455,17 @@ test('draft HTTP requests send image bytes only to the selected Host and keep ol
     ['aaaaaaaa', 'session', 'createWithFirstMessage', { request: payload }],
     ['bbbbbbbb', 'session', 'createWithFirstMessage', { request }],
   ])
+  const mentioned = { ...request, text: `@[Session](${remoteRef})` }
+  relays.get('aaaaaaaa').identityPending = true
+  assert.deepEqual(await submit('aaaaaaaa', mentioned), {
+    status: 503, body: { ok: false, error: { code: 'remote-connecting' } },
+  })
+  assert.equal(relayCalls.length, 2)
+  relays.get('aaaaaaaa').identityPending = false
+  assert.equal((await submit('aaaaaaaa', mentioned)).status, 200)
+  assert.deepEqual(relayCalls.at(-1), ['aaaaaaaa', 'session', 'createWithFirstMessage', {
+    request: { ...request, text: `@[Session](${encodeSessionReferenceUri('shared-source')})` },
+  }])
   // A screenshot above the old text JSON cap must still reach the selected relay.
   const large = { ...payload, images: [{ ...screenshot, data: 'AAAA'.repeat(600_000) }] }
   assert.equal((await submit('aaaaaaaa', large)).status, 200)

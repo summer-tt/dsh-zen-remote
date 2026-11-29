@@ -1,3 +1,5 @@
+import { type HostDirectorySnapshot } from './target.ts';
+export declare function draftSessionReferenceAvailability(directory: HostDirectorySnapshot, hostId: string): 'available' | 'offline' | 'unsupported';
 interface SessionRow {
     readonly id: string;
     readonly displayTitle?: string | undefined;
@@ -7,14 +9,17 @@ interface SessionRow {
     readonly origin?: string | undefined;
     readonly updatedAt: number;
 }
-/** Local drafts cite visible sessions. A selected workspace narrows the menu. */
+/** List visible sessions on the draft's Host, narrowed to its workspace when selected. */
 export declare function draftCompletionSessions(target: {
     hostId: string;
     workspaceId: string | undefined;
 }, workspaces: readonly {
     workspaceId: string;
     sessionIds: readonly string[];
-}[], sessions: Readonly<Record<string, SessionRow | undefined>>, archivedIds: readonly string[]): {
+}[], sessions: {
+    readonly ids: readonly string[];
+    readonly byId: Readonly<Record<string, SessionRow | undefined>>;
+}, archivedIds: readonly string[]): {
     updatedAt: number;
     cwd?: string;
     id: string;

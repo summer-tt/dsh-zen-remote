@@ -232,6 +232,7 @@ export interface RelayHandshake {
   /** The target can create a Session and accept the initial message in one operation. */
   supportsCreateDraft?: true
   supportsCreateDraftImages?: true
+  supportsDraftSessionReferences?: true
   supportsDraftModelControls?: true
   supportsWorkspaceAdd?: true
   supportsVerifiedHistoryWindow?: true
@@ -1656,6 +1657,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         fingerprints: isRecord(payload.fingerprints) ? (payload.fingerprints as Record<string, string>) : {},
         ...(payload.supportsCreateDraft === true ? { supportsCreateDraft: true } : {}),
         ...(payload.supportsCreateDraftImages === true ? { supportsCreateDraftImages: true } : {}),
+        ...(payload.supportsDraftSessionReferences === true ? { supportsDraftSessionReferences: true } : {}),
         ...(payload.supportsDraftModelControls === true ? { supportsDraftModelControls: true } : {}),
         ...(payload.supportsWorkspaceAdd === true ? { supportsWorkspaceAdd: true } : {}),
         ...(payload.supportsVerifiedHistoryWindow === true ? { supportsVerifiedHistoryWindow: true } : {}),

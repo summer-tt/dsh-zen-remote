@@ -73,6 +73,7 @@ export interface SessionHostSummary {
   state: RelayClient['state']
   supportsCreateDraft?: true
   supportsCreateDraftImages?: true
+  supportsDraftSessionReferences?: true
   supportsWorkspaceAdd?: true
 }
 
@@ -1197,6 +1198,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
               state: awaitingHandshake ? 'connecting' : client.state,
               ...(client.handshakeInfo?.supportsCreateDraft === true ? { supportsCreateDraft: true } : {}),
               ...(client.handshakeInfo?.supportsCreateDraftImages === true ? { supportsCreateDraftImages: true } : {}),
+              ...(client.handshakeInfo?.supportsDraftSessionReferences === true ? { supportsDraftSessionReferences: true } : {}),
               ...(client.handshakeInfo?.supportsWorkspaceAdd === true ? { supportsWorkspaceAdd: true } : {}),
             })
           }

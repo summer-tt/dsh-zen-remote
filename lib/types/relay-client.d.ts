@@ -101,6 +101,7 @@ export interface RelayHandshake {
     /** The target can create a Session and accept the initial message in one operation. */
     supportsCreateDraft?: true;
     supportsCreateDraftImages?: true;
+    supportsDraftSessionReferences?: true;
     supportsDraftModelControls?: true;
     supportsWorkspaceAdd?: true;
     supportsVerifiedHistoryWindow?: true;

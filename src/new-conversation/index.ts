@@ -158,7 +158,7 @@ export type ShareState = 'initial' | 'recovering' | 'confirmed'
 
 export interface NewConversationOptions {
   /** Revalidate access to the selected Workspace using the request's authenticated origin. */
-  readonly authorize?: () => void | Promise<void>
+  readonly authorize?: (phase: 'admission' | 'share') => void | Promise<void>
   /** Persist the link to the Session, or validate a preceding share without reopening a revoked one. */
   readonly confirmShare?: (sessionId: string, state: ShareState) => void | Promise<void>
 }
@@ -225,7 +225,7 @@ export class NewConversationHost {
   }
 
   private async process(key: string, request: NewConversationRequest, options: NewConversationOptions): Promise<{ sessionId: string }> {
-    await options.authorize?.()
+    await options.authorize?.('admission')
     const workspace = this.workspace(request.workspaceId)
     const journal = new ConversationJournal(this.services.journalDirectory, key)
     // Preserve the fingerprint of text-only reservations made by earlier versions.
@@ -257,10 +257,10 @@ export class NewConversationHost {
       await this.admit(workspace, request, reservation, validatedModel, options.authorize, saved?.header)
       await journal.mark('prompt')
     }
-    await options.authorize?.()
     if (options.confirmShare !== undefined) {
       const shareState = await journal.has('shared') ? 'confirmed'
         : await journal.mark('sharing') ? 'initial' : 'recovering'
+      await options.authorize?.('share')
       await options.confirmShare(sessionId, shareState)
       if (shareState !== 'confirmed') await journal.mark('shared')
     }
@@ -310,7 +310,7 @@ export class NewConversationHost {
           if (!sameModel(unpublished.model.current(), model)) {
             throw new NewConversationError(409, 'model-conflict', 'The reserved session model changed during setup')
           }
-          await authorize?.()
+          await authorize?.('admission')
           this.applyDraftModelControls(model, request.modelControls, sessionId)
         }
       }
@@ -327,7 +327,7 @@ export class NewConversationHost {
     this.validateSession(agent.session.header, workspace, reservation)
     if (!workspace.sessionIds.includes(sessionId)) await workspace.attachSession(sessionId)
     if (!facts.accepted) {
-      await authorize?.()
+      await authorize?.('admission')
       if (!sameModel(agent.model.current(), model)) {
         throw new NewConversationError(409, 'model-conflict', 'The reserved session model changed before prompt submission')
       }

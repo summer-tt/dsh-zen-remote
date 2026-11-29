@@ -60,7 +60,9 @@ function translatedPrompt(text: string, hostId: string): string {
 
 async function submitRemote(options: Options, hostId: string, request: NewConversationRequest): Promise<{ sessionId: string }> {
   const pool = options.getPool()
-  if (request.modelControls !== undefined && pool?.getByServerId(hostId)?.identityPending === true) {
+  const text = translatedPrompt(request.text, hostId)
+  const hasReferences = text !== request.text
+  if ((request.modelControls !== undefined || hasReferences) && pool?.getByServerId(hostId)?.identityPending === true) {
     throw new ClientRouteError(503, 'remote-connecting', 'Waiting for the selected Host')
   }
   const relay = requireSessionHostRelay(pool, hostId)
@@ -73,8 +75,11 @@ async function submitRemote(options: Options, hostId: string, request: NewConver
   if (request.modelControls !== undefined && relay.handshakeInfo.supportsDraftModelControls !== true) {
     throw new NewConversationError(409, 'draft-model-controls-unsupported', 'The selected Host cannot apply draft model controls')
   }
+  if (hasReferences && relay.handshakeInfo.supportsDraftSessionReferences !== true) {
+    throw new NewConversationError(409, 'references-require-session', 'Send Session references after creating the remote conversation')
+  }
   const result = await relay.invoke('session', 'createWithFirstMessage', {
-    request: { ...request, text: translatedPrompt(request.text, hostId) },
+    request: { ...request, text },
   }) as { sessionId?: unknown } | null | undefined
   if (typeof result?.sessionId !== 'string' || !result.sessionId || fromVirtual(result.sessionId) !== undefined) {
     throw new NewConversationError(502, 'invalid-reply', 'The selected Host returned an invalid Session ID')

@@ -29,7 +29,7 @@ export declare function parseNewConversationRequest(input: unknown): NewConversa
 export type ShareState = 'initial' | 'recovering' | 'confirmed';
 export interface NewConversationOptions {
     /** Revalidate access to the selected Workspace using the request's authenticated origin. */
-    readonly authorize?: () => void | Promise<void>;
+    readonly authorize?: (phase: 'admission' | 'share') => void | Promise<void>;
     /** Persist the link to the Session, or validate a preceding share without reopening a revoked one. */
     readonly confirmShare?: (sessionId: string, state: ShareState) => void | Promise<void>;
 }
