@@ -87,7 +87,7 @@ DSH 桌面应用和桌面浏览器使用 DSH 原生侧栏和响应式顶栏，�
 
 ### 新建会话草稿的补全
 
-草稿里的 `/model` 打开当前 Host 的模型选择器。“文件”（`/file`）打开系统文件选择器，可附加 PNG、JPG、WebP 和 GIF。通过 `@` 引用 Workspace 内的文件时，文件查询由所选 Host 在选定的 Workspace 内执行。`/compact`、`/export`、`/rewind` 和 `/undo` 需要先打开会话。
+草稿里的 `/model` 打开当前 Host 的模型选择器。“文件”（`/file`）打开系统文件选择器，可附加 PNG、JPG、WebP 和 GIF。通过 `@` 引用 Workspace 内的文件时，文件查询由所选 Host 在选定的 Workspace 内执行。可以输入该 Workspace 内的相对路径或绝对路径，选中后插入相对于 Workspace 的文件引用。包含空格的路径可用 `@"` 开始输入。`/compact`、`/export`、`/rewind` 和 `/undo` 需要先打开会话。
 
 支持草稿技能预览的 Host 会按所选 Agent preset 提供用户可调用的全局技能，选择 Workspace 后也会列出该 Workspace 内的项目技能。同名项按 Host 的技能解析顺序显示胜出项。选中技能只在草稿中插入 `/技能名`，发送首条消息时由目标 Host 重新解析并加载。远程技能目录要求设备已完成桌面配对且目标 Host 至少有一个共享会话，响应只包含名称和来源类别。
 

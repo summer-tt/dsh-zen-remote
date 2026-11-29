@@ -282,6 +282,18 @@ test('draft completion uses native slash, URL, email and quoted reference bounda
   })
 })
 
+test('an @-prefixed absolute path picks a portable reference to a file in the selected Workspace', () => {
+  const plain = '/remote/workspace/src/co'
+  assert.notEqual(detectDraftCompletion(plain, plain.length)?.trigger, '@')
+  for (const [input, query, quoted] of [['@' + plain, plain, false], ['read @"/remote/work space/src/co', '/remote/work space/src/co', true]]) {
+    const token = detectDraftCompletion(input, input.length)
+    assert.equal(token.trigger, '@')
+    assert.equal(token.query, query)
+    const mention = formatDraftFileMention({ path: 'src/code.ts', kind: 'file' }, token.quoted)
+    assert.equal(replaceDraftCompletion(input, token, mention, true).text, quoted ? 'read @"src/code.ts" ' : '@src/code.ts ')
+  }
+})
+
 test('draft completion replaces only the trigger span with native path and Session reference text', () => {
   const text = 'see @fo later'
   const token = detectDraftCompletion(text, 7)

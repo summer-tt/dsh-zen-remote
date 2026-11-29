@@ -483,29 +483,38 @@ test('draft lookup uses the released native search with Workspace roots, limits,
     mkdir(join(workspace.path, 'src'), { recursive: true }),
     mkdir(join(workspace.path, 'node_modules'), { recursive: true }),
     mkdir(outside),
+    mkdir(`${workspace.path}-sibling`),
   ])
   await Promise.all([
     writeFile(join(workspace.path, 'src', 'hello.ts'), 'private file contents'),
     writeFile(join(workspace.path, 'node_modules', 'hidden-dependency'), ''),
     writeFile(join(workspace.path, '.hidden-file'), ''),
     writeFile(join(outside, 'outside-secret'), ''),
+    writeFile(join(workspace.path, 'hello at root.ts'), ''),
+    writeFile(join(`${workspace.path}-sibling`, 'sibling.txt'), ''),
     symlink(outside, join(workspace.path, 'external'), 'junction'),
     ...Array.from({ length: 24 }, (_, i) => writeFile(join(workspace.path, `pick-${i}.txt`), '')),
   ])
   const lookup = createDraftFileCandidates(() => services.workspaceRegistry, entrypoint)
   const query = (query, workspaceId = request.workspaceId, signal = new AbortController().signal) => lookup({ workspaceId, query }, signal)
   assert.deepEqual(await query('src/'), [{ path: 'src/hello.ts', kind: 'file' }])
-  assert.deepEqual(await query('hello'), [{ path: 'src/hello.ts', kind: 'file' }])
+  assert.deepEqual(await query('src/hello'), [{ path: 'src/hello.ts', kind: 'file' }])
+  assert.deepEqual(await query(`${workspace.path}/src/hel`), [{ path: 'src/hello.ts', kind: 'file' }])
+  assert.deepEqual(await query(`${workspace.path}/hello`), [{ path: 'hello at root.ts', kind: 'file' }])
+  assert.ok((await query(`${workspace.path}/`)).some(row => row.path === 'src'))
+  assert.deepEqual(await query(`${workspace.path}/.`), (await query('./.')).map(row => ({ ...row, path: row.path.slice(2) })))
+  assert.ok((await query(`${workspace.path}/.`)).some(row => row.path === '.hidden-file'))
+  assert.deepEqual(await query(`${workspace.path}/src/`), await query('src/'))
   assert.deepEqual((await query('src'))[0], { path: 'src', kind: 'directory' })
   assert.equal((await query('pick')).length, 20)
-  for (const input of ['../outside/', 'src/../../outside/', outside + '/', 'C:\\Windows\\', 'external/', 'hidden-dependency', 'outside-secret', 'hidden-file']) {
+  for (const input of ['../outside/', 'src/../../outside/', outside + '/', 'C:\\Windows\\', 'external/', 'hidden-dependency', 'outside-secret', 'hidden-file', `${workspace.path}-sibling/`, `${workspace.path}/src/../`, `${workspace.path}/external/`]) {
     assert.deepEqual(await query(input), [], input)
   }
   assert.deepEqual(await query('.hidden-file'), [{ path: '.hidden-file', kind: 'file' }])
   await assert.rejects(query('', outside), { code: 'workspace-not-found' })
   await assert.rejects(query('', request.workspaceId, AbortSignal.abort()), { name: 'AbortError' })
   await rm(join(workspace.path, 'src', 'hello.ts'))
-  assert.deepEqual(await query('hello'), [])
+  assert.deepEqual(await query(`${workspace.path}/src/hel`), [])
   workspace.path = join(workspace.path, 'external')
   await assert.rejects(query(''), { code: 'workspace-not-found' })
   assert.deepEqual(log, [])
@@ -629,7 +638,7 @@ test('draft candidate HTTP lookup enforces admission and targets only the select
   const relays = new Map(['aaaaaaaa', 'bbbbbbbb', 'cccccccc'].map(hostId => [hostId, {
     entryId: hostId,
     client: {
-      state: 'online', handshakeInfo: { serverId: hostId },
+      state: 'online', handshakeInfo: { serverId: hostId }, subscribe: () => () => {},
       async invoke(namespace, method, args, signal) {
         calls.push([hostId, namespace, method, args])
         if (hostId === 'bbbbbbbb') throw new RelayError('forbidden-method', undefined, 403)
@@ -673,6 +682,23 @@ test('draft candidate HTTP lookup enforces admission and targets only the select
     ['aaaaaaaa', 'session', 'draftFileCandidates', { request: draftLookup }],
     ['bbbbbbbb', 'session', 'draftFileCandidates', { request: draftLookup }],
   ])
+  const absolute = { ...draftLookup, query: '/target workspace/src/co' }
+  assert.equal((await post('aaaaaaaa', { fileCandidates: absolute })).status, 200)
+  assert.deepEqual(calls.at(-1), ['aaaaaaaa', 'session', 'draftFileCandidates', { request: absolute }])
+  relays.get('aaaaaaaa').identityPending = true
+  const beforePending = calls.length
+  assert.deepEqual(await post('aaaaaaaa', { fileCandidates: absolute }), { status: 503, body: { ok: false, error: { code: 'remote-connecting' } } })
+  assert.equal(calls.length, beforePending)
+  relays.get('aaaaaaaa').identityPending = false
+  const held = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  const oldRelay = relays.get('aaaaaaaa')
+  oldRelay.client.invoke = () => { started.resolve(); return held.promise }
+  const late = post('aaaaaaaa', { fileCandidates: absolute })
+  await started.promise
+  relays.set('aaaaaaaa', { ...oldRelay, client: { ...oldRelay.client } })
+  held.resolve(candidates)
+  assert.deepEqual(await late, { status: 503, body: { ok: false, error: { code: 'remote-binding-changed' } } })
   for (const [hostId, probe] of [['local', local], ['cccccccc', remote]]) {
     const controller = new AbortController()
     const result = assert.rejects(post(hostId, { fileCandidates: { ...draftLookup, query: 'cancel' } }, {}, controller.signal), { name: 'AbortError' })
