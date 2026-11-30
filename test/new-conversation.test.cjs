@@ -6,6 +6,7 @@ const { pathToFileURL } = require('node:url')
 const { test } = require('node:test')
 const { createServer } = require('node:http')
 const { createRelayHandler } = require('../lib/relay-server.js')
+const { installIntercept } = require('../lib/intercept.js')
 const { createNewConversationRoute, NEW_CONVERSATION_ROUTE } = require('../lib/new-conversation-routes.js')
 const { createDraftSkillCandidates } = require('../lib/new-conversation/draft-skill-candidates.js')
 const { createDraftFileCandidates } = require('../lib/new-conversation/draft-file-candidates.js')
@@ -13,6 +14,7 @@ const { RelayError } = require('../lib/relay-client.js')
 const { toVirtual } = require('../lib/virtual-id.js')
 const { createShareStore } = require('../lib/share-store.js')
 const { encodeSessionReferenceUri } = require('../lib/session-reference.js')
+const { SERVER_ID, READY, createControllableRelay, createMergeGateway, flushAsync, readSome, waitUntil } = require('./helpers/intercept-harness.cjs')
 
 const modulePromise = import('../lib/new-conversation/index.js')
 const selection = { provider: 'test', model: 'picked', reasoningEffort: 'high' }
@@ -400,6 +402,122 @@ test('relay creation authenticates the device, enforces reference access, and pr
     [{ type: 'text', text: linked.text }, screenshot],
   ])
 })
+
+for (const mode of ['single relay', 'relay pool']) {
+  test(`a new remote conversation survives an older complete list in ${mode}`, async (t) => {
+    const { directory, newHost, stored, log, workspace } = await fixture(t)
+    const host = newHost()
+    const shares = createShareStore({ file: join(directory, 'shares.json'), idleHours: 48 })
+    const controller = new AbortController()
+    const { gateway, localGate } = createMergeGateway(controller.signal)
+    const relay = createControllableRelay({ state: 'offline' })
+    relay.handshakeInfo.supportsCreateDraft = true
+    gateway.spec.rpc = { 'session/list': { ok: true, value: { items: [] } } }
+    const pendingLists = []
+    const text = 'DSH 桌面版支持会话内搜索吗'
+    relay.invoke = async (namespace, method, args) => {
+      if (namespace !== 'session') return {}
+      if (method === 'createWithFirstMessage') {
+        return host.submit('paired-device:fixture', args.request, {
+          confirmShare: id => assert.equal(shares.shareNewConversation(id), true),
+        })
+      }
+      assert.equal(method, 'list')
+      const items = [...stored.keys()].filter(id => shares.isShared(id)).map(sessionId => ({
+        sessionId, updatedAt: 1, running: false, blank: false, agentAvailable: true,
+        projections: { kind: 'cached', values: { title: text } },
+      }))
+      const response = Promise.withResolvers()
+      pendingLists.push(() => response.resolve({ items }))
+      return response.promise
+    }
+    const entry = { entryId: 'paired-host', serverId: SERVER_ID, displayName: 'Shared Host', client: relay }
+    const pool = {
+      entries: () => [entry],
+      getByServerId: id => id === SERVER_ID ? entry : undefined,
+      isVirtual: () => false,
+    }
+    const handle = installIntercept({ raw: gateway, prewarm: false,
+      ...(mode === 'relay pool' ? { pool } : { relay, getServerId: () => SERVER_ID }),
+    })
+    const events = await gateway.wireStream.open('$events', { args: {} }, undefined, gateway.operatorPeer(), controller.signal)
+    const iterator = events[Symbol.asyncIterator]()
+    t.after(async () => {
+      controller.abort()
+      handle.uninstall()
+      await iterator.return?.()
+    })
+    const base = await listenForDraftRequests(t, createNewConversationRoute({
+      admit: () => ({}), getPool: () => pool, getRecentHost: () => 'local', saveRecentHost: async () => {},
+      onRemoteCreated: id => handle.nudgeSummarySync([id]),
+    }))
+    localGate.push(READY)
+    assert.deepEqual(await readSome(iterator, 1), [READY])
+    relay.transition('online')
+    assert.equal((await readSome(iterator, 1))[0].event, 'llm/adapters-updated')
+    await waitUntil(() => pendingLists.length >= 2)
+    // Leave the pre-creation status list in flight. Complete the parallel
+    // summary list so the create notification can request a fresh one.
+    pendingLists[1]()
+    await flushAsync()
+
+    const result = await fetch(`${base}${NEW_CONVERSATION_ROUTE}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ hostId: SERVER_ID, request: { ...request, text } }),
+    })
+    assert.equal(result.status, 200)
+    const { value } = await result.json()
+    const [id] = workspace.sessionIds
+    const virtualId = toVirtual(SERVER_ID, id)
+    assert.equal(value.sessionId, virtualId)
+    assert.equal(shares.isShared(id), true)
+    assert.equal(stored.has(id), true)
+    assert.deepEqual(log.filter(([event]) => event === 'prompt').map(([, , prompt]) => prompt.content), [[{ type: 'text', text }]])
+
+    await waitUntil(() => pendingLists.length >= 3)
+    pendingLists[2]()
+    const [added] = await readSome(iterator, 1)
+    assert.equal(added.event, 'api-session/added')
+    const assertTitle = row => {
+      assert.equal(row?.sessionId, virtualId)
+      assert.equal(row.blank, false)
+      assert.equal(row.projections?.values?.title, text)
+    }
+    assertTitle(added.args[0])
+    const sentinel = { type: 'emit', event: 'test/sentinel', args: [] }
+    const assertNoRemoval = async () => {
+      await flushAsync()
+      localGate.push(sentinel)
+      assert.deepEqual(await readSome(iterator, 1), [sentinel])
+    }
+    pendingLists[0]()
+    await assertNoRemoval()
+
+    relay.transition('offline')
+    relay.transition('online')
+    assert.equal((await readSome(iterator, 1))[0].event, 'llm/adapters-updated')
+    await waitUntil(() => pendingLists.length >= 5)
+    pendingLists[3]()
+    pendingLists[4]()
+    await assertNoRemoval()
+    const merged = gateway.rpcBridge('session/list', { args: { _request: {} } }, controller.signal, gateway.operatorPeer())
+    await waitUntil(() => pendingLists.length >= 6)
+    pendingLists[5]()
+    const mergedResult = await merged
+    assertTitle(mergedResult.value.items.find(row => row.sessionId === virtualId))
+
+    assert.equal(shares.unshare(id, 'manual'), true)
+    relay.transition('offline')
+    relay.transition('online')
+    assert.equal((await readSome(iterator, 1))[0].event, 'llm/adapters-updated')
+    await waitUntil(() => pendingLists.length >= 8)
+    pendingLists[6]()
+    pendingLists[7]()
+    assert.deepEqual(await readSome(iterator, 1), [
+      { type: 'emit', event: 'api-session/removed', args: [virtualId] },
+    ])
+  })
+}
 
 test('draft HTTP requests send image bytes only to the selected Host and keep older text Hosts compatible', async (t) => {
   const { log, newHost } = await fixture(t)

@@ -2412,7 +2412,7 @@ function reconcileRemoteRunning(
   value: unknown, serverId: string, seq: number,
   snapshots: Map<string, RemoteRunningSnapshot>,
   delivered: Map<string, boolean>, live: Map<string, boolean>, liveSeq: Map<string, number>,
-  announced: Set<string>, push: (frame: unknown) => void,
+  announced: Map<string, number>, push: (frame: unknown) => void,
 ): void {
   if (!isPlainObject(value) || !Array.isArray(value.items)) return
   const running = new Map<string, boolean>()
@@ -2432,7 +2432,8 @@ function reconcileRemoteRunning(
   // A partial page cannot prove a session disappeared or was unshared.
   if (!complete) return
   for (const id of delivered.keys()) {
-    if (fromVirtual(id)?.serverId !== serverId || running.has(id) || (liveSeq.get(id) ?? 0) > seq) continue
+    if (fromVirtual(id)?.serverId !== serverId || running.has(id)
+      || (liveSeq.get(id) ?? 0) > seq || (announced.get(id) ?? 0) > seq) continue
     delivered.delete(id)
     live.delete(id)
     liveSeq.delete(id)
@@ -2491,13 +2492,11 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
    * marked on success, so a kept tombstone nudges exactly once instead of
    * re-pulling the whole list on every workspace frame.
    */
-  // Per-stream bookkeeping (T65): `announced` = the rows this stream has
-  // pushed; `asked` = the ids a completed sync of THIS stream covered. Both
-  // start empty — a new page's stream never inherits the previous page's
-  // knowledge.
+  // Track announced rows by their latest positive summary request sequence.
+  // A slower status pull must not remove a row confirmed by a newer request.
   let deferredSummarySync = false
   let summarySyncInFlight = false
-  const announced = new Set<string>()
+  const announced = new Map<string, number>()
   // T65-fix: the ask bookkeeping. `askAttempts` counts how many rounds have
   // ASKED about an id; an id the server keeps NOT returning is retried on a
   // growing backoff (2s, then 10s) up to `MAX_ASK_ATTEMPTS`, after which it
@@ -2594,12 +2593,13 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
           // period) must not re-push the row — see the T65 note above.
           if (rowId === undefined || !isPlainObject(row)) continue
           returned.add(rowId)
-          if (announced.has(rowId)) continue
           const newerSnapshot = snapshot !== undefined && snapshot.seq > summarySeq
             && (liveStatusSeq.get(rowId) ?? 0) <= snapshot.seq ? snapshot : undefined
           const newerRunning = newerSnapshot?.running.get(rowId)
           if (newerSnapshot?.complete === true && newerRunning === undefined) continue
-          announced.add(rowId)
+          const alreadyAnnounced = announced.has(rowId)
+          announced.set(rowId, summarySeq)
+          if (alreadyAnnounced) continue
           const running = newerRunning ?? latestLiveStatus.get(rowId)
           deliveredRunning.set(rowId, running ?? row.running === true)
           // Publish the reconciled flag in the summary itself. Announcing a
@@ -3904,7 +3904,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   // -- T63/T65/T75 bookkeeping: global maps over VIRTUAL ids (globally
   // unique across servers), per-slot fetch rounds. Same discipline as the
   // single-server stream — see mergedEventsStream for the full story.
-  const announced = new Set<string>()
+  const announced = new Map<string, number>()
   const askAttempts = new Map<string, number>()
   const askedForGood = new Set<string>()
   const retryAt = new Map<string, number>()
@@ -4017,12 +4017,13 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
           if (rowId === undefined || !isPlainObject(row)) continue
           noteSessionSeen(rowId)
           returned.add(rowId)
-          if (announced.has(rowId)) continue
           const newerSnapshot = snapshot !== undefined && snapshot.seq > summarySeq
             && (liveStatusSeq.get(rowId) ?? 0) <= snapshot.seq ? snapshot : undefined
           const newerRunning = newerSnapshot?.running.get(rowId)
           if (newerSnapshot?.complete === true && newerRunning === undefined) continue
-          announced.add(rowId)
+          const alreadyAnnounced = announced.has(rowId)
+          announced.set(rowId, summarySeq)
+          if (alreadyAnnounced) continue
           const running = newerRunning ?? latestLiveStatus.get(rowId)
           deliveredRunning.set(rowId, running ?? row.running === true)
           channel.push(running === undefined || running === row.running ? frame
@@ -4264,7 +4265,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     for (const id of extraVirtualIds) {
       if (belongsHere(id)) toRemove.add(id)
     }
-    for (const id of [...announced]) {
+    for (const id of announced.keys()) {
       if (belongsHere(id)) {
         toRemove.add(id)
         announced.delete(id)
