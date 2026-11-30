@@ -82,9 +82,10 @@ export interface SubmitInput {
     /** Absent on a resume (the frozen request carries its own text). */
     readonly text?: string | undefined;
 }
-/** A confirmed creation or an error to display alongside the retained draft. */
+/** A confirmed creation can carry a notice if opening the conversation fails. */
 export type SubmitResult = {
     readonly ok: true;
+    readonly navigationMessage?: string;
 } | {
     readonly ok: false;
     readonly message: string;

@@ -6,7 +6,7 @@ import { browserDraftStorage, createDraftStore } from './new-conversation/draft-
 import { draftCompletionSessions } from './new-conversation/completion-sessions.ts'
 import { bareSessionOnlyCommand, type DraftFileCandidate } from './new-conversation/completion.ts'
 import { createDraftImageStore, createPendingImageStorage, encodeDraftImage, type DraftImageFailure, type DraftImageFile } from './new-conversation/draft-images.ts'
-import { NativeDraftComposer, NativeDraftTarget, NewConversationPanel, type ModelSelection, type NewConversationView, type SubmitInput } from './new-conversation/NewConversationPanel.tsx'
+import { NativeDraftComposer, NativeDraftTarget, NewConversationPanel, type ModelSelection, type NewConversationView, type SubmitInput, type SubmitResult } from './new-conversation/NewConversationPanel.tsx'
 import type { RemoteDirectoryListing, RemoteWorkspaceActions } from './new-conversation/RemoteWorkspaceDialog.tsx'
 import type { WorkspaceHostOperation } from '../client-data/workspace-host.ts'
 import type { DraftSkillCandidate } from '../client-data/draft-skills.ts'
@@ -18,6 +18,7 @@ import { NEW_CONVERSATION_PANEL_ID, registerNewConversation, type NativeDraftNav
 const CREATE = '/_dsh/zen-remote/new-conversation'
 const HOSTS = '/_dsh/zen-remote/client/session-hosts'
 const HOST = '/_dsh/zen-remote/client/session-host'
+const SESSION_OPEN_TIMEOUT_MS = 15_000
 
 interface HostRow {
   hostId: string
@@ -163,6 +164,8 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
   const navigation = typeof workspace?.registerNewSessionDraft === 'function' && typeof workspace.openSessionDraft === 'function'
     ? workspace as NativeDraftNavigation : undefined
   let draftNavigation: AbortSignal | undefined
+  let panelGeneration = 0
+  const lifetime = new AbortController()
   const mainSession = () => mainSessionIdOf(ctx.sessions.list.getSnapshot().byId)
   const isOpen = () => navigation === undefined
     ? ctx.layout.panelInfo.getSnapshot().activePanelId === NEW_CONVERSATION_PANEL_ID
@@ -500,9 +503,63 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     }
   }
 
-  async function submit(input: SubmitInput) {
+  async function openCreatedSession(
+    id: SessionId, hostId: HostId, isCurrent: () => boolean, signal?: AbortSignal,
+  ): Promise<SubmitResult> {
+    const accepted = { ok: true } as const
+    if (!isCurrent()) return accepted
+    const zh = strings().title === '新会话'
+    const unavailable = { ...accepted, navigationMessage: zh
+      ? '首条消息已发送，暂时无法自动打开会话。会话出现在侧栏后，可从侧栏打开。'
+      : 'Your first message was sent. Open the conversation from the sidebar when it appears.' }
+    if ((fromVirtual(id)?.serverId ?? 'local') !== hostId || workspace === undefined) return unavailable
+    const { sessions, layout } = ctx
+    const isKnown = () => {
+      const binding = sessions.binding?.(id)
+      return binding === undefined ? Object.hasOwn(sessions.list.getSnapshot().byId, id)
+        : !binding.session.getSnapshot().removed
+    }
+    if (!isKnown()) {
+      let finish!: () => void
+      const ready = new Promise<void>(resolve => { finish = resolve })
+      const check = () => {
+        if (!isCurrent() || isKnown()) finish()
+      }
+      const stopList = sessions.list.subscribe(check)
+      const stopTarget = target.state.subscribe(check)
+      const stopPanel = signal === undefined ? layout.panelInfo.subscribe(check) : undefined
+      signal?.addEventListener('abort', finish, { once: true })
+      lifetime.signal.addEventListener('abort', finish, { once: true })
+      const timer = window.setTimeout(finish, SESSION_OPEN_TIMEOUT_MS)
+      try {
+        check()
+        // The receipt and list events travel separately. A read-only catalog
+        // refresh can supply the row while the event stream is catching up.
+        void Promise.resolve().then(() => {
+          if (isCurrent() && !isKnown()) return sessions.refresh?.()
+        }).catch(() => {})
+        await ready
+      } finally {
+        stopList()
+        stopTarget()
+        stopPanel?.()
+        signal?.removeEventListener('abort', finish)
+        lifetime.signal.removeEventListener('abort', finish)
+        window.clearTimeout(timer)
+      }
+    }
+    if (!isCurrent()) return accepted
+    if (!isKnown()) return unavailable
+    try { workspace.openSession(id) } catch { return unavailable }
+    return accepted
+  }
+
+  async function submit(input: SubmitInput): Promise<SubmitResult> {
     const current = target.state.getSnapshot()
     const submittedFrom = draftNavigation
+    const submittedPanel = panelGeneration
+    const isCurrent = () => !disposed && isOpen() && submittedFrom === draftNavigation && submittedPanel === panelGeneration
+      && input.generation === target.state.getSnapshot().generation
     const { hostId, workspaceId } = current
     const words = strings()
     const zh = words.title === '新会话'
@@ -609,10 +666,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       }
       releasePending()
       if (controlsSelection === stagedControls && frozen.modelControls !== undefined) controlsSelection = undefined
-      if (!disposed && input.generation === target.state.getSnapshot().generation && submittedFrom === draftNavigation && isOpen()) {
-        workspace?.openSession(result.sessionId)
-      }
-      return { ok: true as const }
+      return await openCreatedSession(result.sessionId, hostId, isCurrent, submittedFrom)
     } catch (error) {
       const code = error instanceof Error ? error.message : 'create-failed'
       if (error instanceof HostRequestError) {
@@ -819,7 +873,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     const stopWorkspaces = ctx.workspaces.list.subscribe(publish)
     const stopPanel = ctx.layout.panelInfo.subscribe(() => {
       if (navigation !== undefined) return
-      if (!isOpen()) { loadModelControls(); return }
+      if (!isOpen()) { panelGeneration++; loadModelControls(); return }
       restorePendingImages()
       void reloadHosts(); void loadCatalog(); void loadFavorites(); void loadPresets()
     })
@@ -830,6 +884,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     void reloadHosts()
     return () => {
       disposed = true
+      lifetime.abort()
       controlsRequest?.controller.abort()
       window.clearInterval(interval)
       stopTarget(); stopSessions(); stopWorkspaces(); stopPanel(); stopDirectory(); target.dispose(); draftImages.dispose()

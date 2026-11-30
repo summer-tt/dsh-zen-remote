@@ -1,0 +1,273 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import { runInNewContext } from 'node:vm'
+import { draftKey } from '../src/client/new-conversation/target.ts'
+
+const HOST = 'b9e78f8e'
+const OTHER = 'aabbccdd'
+const WORKSPACE = 'workspace'
+const ID = `zr~${HOST}~zen-conversation-created`
+const MODEL = { provider: 'provider', model: 'model' }
+const DRAFT = `dsh.zen.newConversation.${draftKey(HOST, WORKSPACE)}`
+const PENDING = `dsh.zen.newConversation.submit.${draftKey(HOST, WORKSPACE)}`
+const CREATE = '/_dsh/zen-remote/new-conversation'
+const tick = () => new Promise(resolve => setImmediate(resolve))
+
+function observable(initial) {
+  let value = initial
+  const listeners = new Set()
+  return {
+    getSnapshot: () => value,
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+    set(next) { value = next; for (const listener of [...listeners]) listener() },
+    count: () => listeners.size,
+  }
+}
+
+// Run the shipped wiring with a real draft and controlled Host responses. The
+// rest of the plugin's global UI effects are outside this fixture's scope.
+const wrapped = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+const entry = '__modules["client/index.js"](__localRequire, module, module.exports);'
+assert.ok(wrapped.includes(entry))
+const wiring = wrapped.replace(entry, 'module.exports = __localRequire("./client/new-conversation-wiring.js");')
+
+async function bench(t, { legacy = false } = {}) {
+  const posts = []
+  const opens = []
+  const storage = new Map()
+  const registrations = new Map()
+  const effects = []
+  const timers = new Map()
+  const list = observable({ ids: [], byId: {} })
+  const workspaces = observable({ items: [], archivedSessionIds: [] })
+  const panels = observable({ activePanelId: null })
+  const receipt = Promise.withResolvers()
+  const catalog = { default: MODEL, groups: [{ id: MODEL.provider, models: [{ id: MODEL.model }] }] }
+  let navigation
+  let refreshes = 0
+  let onRefresh
+  let binding
+  let openError
+  let api
+  const workspace = {
+    openSession(id) {
+      if (openError !== undefined) throw openError
+      if (list.getSnapshot().byId[id] === undefined && binding?.sessionId !== id) {
+        throw new Error(`sessions.retain: unknown session ${id}`)
+      }
+      opens.push(id)
+      navigation?.abort()
+      panels.set({ activePanelId: null })
+    },
+    ...legacy ? {} : {
+      registerNewSessionDraft: () => () => {},
+      openSessionDraft() {
+        navigation?.abort()
+        navigation = new AbortController()
+        return navigation.signal
+      },
+    },
+  }
+  const ctx = {
+    sessions: {
+      list,
+      binding: id => binding?.sessionId === id ? binding : undefined,
+      refresh: async () => { refreshes++; await onRefresh?.() },
+    },
+    workspaces: { list: workspaces },
+    layout: { panelInfo: panels, selectPanel: id => panels.set({ activePanelId: id }) },
+    slots: {
+      inject: (_name, register) => register(),
+      register(options) { registrations.set(options.name, options); return () => {} },
+    },
+    effect(register) { effects.push(register()) },
+    inject() {},
+    get: name => name === 'uiWorkspace' ? workspace : undefined,
+  }
+  let timerId = 0
+  const timeout = (callback) => { timers.set(++timerId, callback); return timerId }
+  const clear = id => { timers.delete(id) }
+  const browser = {
+    __ModuleLoader__: { load({ factory }) { api = factory(() => ({ createElement: () => null })) } },
+    setInterval: () => 1,
+    clearInterval() {},
+    setTimeout: timeout,
+    clearTimeout: clear,
+  }
+  const response = value => ({ json: async () => ({ ok: true, value }) })
+  runInNewContext(wiring, {
+    AbortController, crypto, URL, setTimeout: timeout, clearTimeout: clear,
+    window: browser,
+    document: { documentElement: { lang: 'en' }, createElement: () => ({ dataset: {}, remove() {} }), head: { appendChild() {} } },
+    localStorage: {
+      getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key),
+    },
+    async fetch(url, init) {
+      if (url.endsWith('/session-hosts')) return response([HOST, OTHER].map(hostId => ({ hostId, displayName: hostId, state: 'online', supportsCreateDraft: true })))
+      if (url === CREATE && init === undefined) return response({ lastHost: HOST })
+      const body = JSON.parse(init.body)
+      if (url === CREATE) {
+        posts.push(body)
+        return { json: () => receipt.promise }
+      }
+      if (body.operation === 'modelCatalog') return response(catalog)
+      if (body.operation === 'agentPresets') return response({ presets: [] })
+      throw new Error(`Unexpected fixture request: ${url}`)
+    },
+  })
+  const open = api.mountNewConversation(ctx, false)
+  t.after(() => { for (const dispose of effects.reverse()) dispose?.() })
+  await tick()
+  const openDraft = hostId => open(`zr~${hostId}~${WORKSPACE}`)
+  assert.equal(openDraft(HOST), true)
+  await tick()
+  const { actions, hooks: { view } } = registrations.get(legacy ? 'main' : 'conversation.hero.draftComposer').inject()
+  const generation = () => view.getSnapshot().target.generation
+  return {
+    list, workspaces, storage, posts, opens, panels, openDraft, view,
+    settle: () => receipt.resolve({ ok: true, value: { sessionId: ID, preferenceSaved: true } }),
+    reject: code => receipt.resolve({ ok: false, error: { code } }),
+    announce: (id = ID) => list.set({ ids: [id], byId: { [id]: { id, blank: false } } }),
+    submit() {
+      actions.onTextChange('first message')
+      return actions.onSubmit({ generation: generation(), hostId: HOST, workspaceId: WORKSPACE, selection: MODEL })
+    },
+    resume: () => actions.onSubmit({ generation: generation(), resume: true }),
+    cancel: () => navigation?.abort(),
+    useBinding: () => { binding = { sessionId: ID, session: { getSnapshot: () => ({ removed: false }) } } },
+    refreshes: () => refreshes,
+    onRefresh: fn => { onRefresh = fn },
+    failOpen: () => { openError = new Error('Fixture navigation failed') },
+    expire: () => { for (const run of [...timers.values()]) run() },
+    timerCount: () => timers.size,
+  }
+}
+
+test('a durable receipt waits for the exact virtual summary before opening the conversation', async t => {
+  const b = await bench(t)
+  const submit = b.submit()
+  b.settle()
+  await tick()
+  assert.deepEqual(b.opens, [])
+  assert.equal(b.storage.has(PENDING), false)
+  assert.equal(b.storage.has(DRAFT), false)
+  b.workspaces.set({ items: [{ workspaceId: `zr~${HOST}~${WORKSPACE}`, title: '', sessionIds: [ID] }], archivedSessionIds: [] })
+  b.announce(`zr~${OTHER}~zen-conversation-created`)
+  await tick()
+  assert.deepEqual(b.opens, [])
+  b.announce()
+  const accepted = await submit
+  assert.equal(accepted.ok, true, accepted.message)
+  assert.deepEqual(b.opens, [ID])
+  assert.equal(b.posts.length, 1)
+  assert.equal(b.timerCount(), 0)
+  assert.equal(b.list.count(), 1)
+})
+
+test('a catalog refresh can publish the missing summary', async t => {
+  const b = await bench(t)
+  b.onRefresh(() => b.announce())
+  const submit = b.submit()
+  b.settle()
+  assert.equal((await submit).ok, true)
+  assert.deepEqual(b.opens, [ID])
+  assert.equal(b.refreshes(), 1)
+  assert.equal(b.posts.length, 1)
+})
+
+for (const source of ['row', 'binding']) {
+  test(`an existing ${source} opens immediately without refreshing`, async t => {
+    const b = await bench(t)
+    if (source === 'row') b.announce()
+    else b.useBinding()
+    const submit = b.submit()
+    b.settle()
+    assert.equal((await submit).ok, true)
+    assert.deepEqual(b.opens, [ID])
+    assert.equal(b.refreshes(), 0)
+  })
+}
+
+for (const departure of ['switch Host', 'leave draft', 'close and reopen legacy draft']) {
+  test(`${departure} cancels only navigation after a durable receipt`, async t => {
+    const b = await bench(t, { legacy: departure === 'close and reopen legacy draft' })
+    const submit = b.submit()
+    b.settle()
+    await tick()
+    if (departure === 'switch Host') assert.equal(b.openDraft(OTHER), true)
+    else if (departure === 'leave draft') b.cancel()
+    else {
+      b.panels.set({ activePanelId: null })
+      assert.equal(b.openDraft(HOST), true)
+    }
+    assert.equal((await submit).ok, true)
+    b.announce()
+    assert.deepEqual(b.opens, [])
+    assert.equal(b.posts.length, 1)
+    assert.equal(b.storage.has(PENDING), false)
+    assert.equal(b.timerCount(), 0)
+    assert.equal(b.list.count(), 1)
+  })
+}
+
+test('archived workspace metadata does not prevent opening a listed session', async t => {
+  const b = await bench(t)
+  b.workspaces.set({ items: [], archivedSessionIds: [ID] })
+  b.announce()
+  const submit = b.submit()
+  b.settle()
+  assert.equal((await submit).ok, true)
+  assert.deepEqual(b.opens, [ID])
+})
+
+for (const reason of ['timeout', 'navigation error']) {
+  test(`${reason} reports accepted creation without permitting a send retry`, async t => {
+    const b = await bench(t)
+    const submit = b.submit()
+    b.settle()
+    await tick()
+    if (reason === 'timeout') b.expire()
+    else { b.failOpen(); b.announce() }
+    const result = await submit
+    assert.equal(result.ok, true)
+    assert.match(result.navigationMessage, /sent/i)
+    assert.deepEqual(b.opens, [])
+    assert.equal(b.storage.has(PENDING), false)
+    assert.equal(b.storage.has(DRAFT), false)
+    assert.equal((await b.resume()).ok, false)
+    assert.equal(b.posts.length, 1)
+    assert.equal(b.timerCount(), 0)
+  })
+}
+
+test('a definite create rejection reports failure without waiting for navigation', async t => {
+  const b = await bench(t)
+  const submit = b.submit()
+  b.reject('workspace-not-found')
+  const result = await submit
+  assert.equal(result.ok, false)
+  assert.equal(b.storage.has(PENDING), false)
+  assert.equal(b.storage.has(DRAFT), true)
+  assert.equal(b.posts.length, 1)
+  assert.equal(b.refreshes(), 0)
+  assert.equal(b.timerCount(), 0)
+  b.announce()
+  assert.deepEqual(b.opens, [])
+})
+
+test('an uncertain create failure still retains the frozen submission identity', async t => {
+  const b = await bench(t)
+  const submit = b.submit()
+  b.reject('offline')
+  assert.equal((await submit).ok, false)
+  const frozen = JSON.parse(b.storage.get(PENDING))
+  assert.equal((await b.resume()).ok, false)
+  assert.equal(b.posts.length, 2)
+  assert.equal(b.posts[0].request.creationRequestId, frozen.creationRequestId)
+  assert.equal(b.posts[1].request.creationRequestId, frozen.creationRequestId)
+  assert.equal(b.posts[1].request.requestId, frozen.requestId)
+  assert.equal(b.refreshes(), 0)
+})

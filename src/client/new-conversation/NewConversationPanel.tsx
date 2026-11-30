@@ -101,8 +101,8 @@ export interface SubmitInput {
   readonly text?: string | undefined
 }
 
-/** A confirmed creation or an error to display alongside the retained draft. */
-export type SubmitResult = { readonly ok: true } | { readonly ok: false; readonly message: string }
+/** A confirmed creation can carry a notice if opening the conversation fails. */
+export type SubmitResult = { readonly ok: true; readonly navigationMessage?: string } | { readonly ok: false; readonly message: string }
 
 /** Every product-visible string the panel renders. */
 export interface NewConversationCopy {
@@ -733,16 +733,10 @@ export function NewConversationComposer({ useView, actions, legacy = false }: Ne
    * wiring is still encoding images: its local flag started over at rest.
    */
   const submitting = starting || view.submitting === true
-  /**
-   * The failure of the last submit, shown until the next submit or an edit.
-   * It is filed under the generation it was reported for: a refusal is about
-   * one request to one target, and the Host and Workspace pickers stay usable
-   * during a submit, so a late answer for a draft the user has left must not
-   * surface on the draft they moved to.
-   */
-  const [failure, setFailure] = useState<{ readonly generation: number; readonly message: string } | null>(null)
-  /** The failure, only while the target it belongs to is still the one on screen. */
-  const shownFailure = failure !== null && failure.generation === target.generation ? failure.message : null
+  // Host and Workspace can change during submission. Show feedback only for
+  // the draft generation that submitted the request.
+  const [feedback, setFeedback] = useState<{ readonly generation: number; readonly message: string; readonly sent: boolean } | null>(null)
+  const shownFeedback = feedback?.generation === target.generation ? feedback : null
   const hintId = useId()
   const editor = useRef<HTMLTextAreaElement>(null)
   const imagePicker = useRef<HTMLInputElement>(null)
@@ -829,7 +823,7 @@ export function NewConversationComposer({ useView, actions, legacy = false }: Ne
   const send = (input: SubmitInput): void => {
     if (submitting) return
     setStarting(true)
-    setFailure(null)
+    setFeedback(null)
     // The generation is read here, not in the callback: the answer belongs to
     // the target the request was made from, whichever draft is on screen when
     // it arrives (a resume names the draft the user resumed from, which is the
@@ -837,11 +831,10 @@ export function NewConversationComposer({ useView, actions, legacy = false }: Ne
     const generation = input.generation
     void actions.onSubmit(input).then((result) => {
       setStarting(false)
-      // The wiring owns everything after a success (clearing the submitted
-      // draft and navigating), so the panel reports only a refusal. A refusal
-      // is always filed: it is about the request the user still has, and it is
-      // shown while that request's target is the one on screen.
-      if (!result.ok) setFailure({ generation, message: result.message })
+      if (!result.ok) setFeedback({ generation, message: result.message, sent: false })
+      else if (result.navigationMessage !== undefined) {
+        setFeedback({ generation, message: result.navigationMessage, sent: true })
+      }
     })
   }
 
@@ -879,7 +872,7 @@ export function NewConversationComposer({ useView, actions, legacy = false }: Ne
             images={images}
             copy={copy}
             locked={imagesLocked}
-            onRemove={id => { setFailure(null); actions.onRemoveImage(target.generation, id) }}
+            onRemove={id => { setFeedback(null); actions.onRemoveImage(target.generation, id) }}
           />
         )}
         {imageFailure !== undefined && (
@@ -906,7 +899,7 @@ export function NewConversationComposer({ useView, actions, legacy = false }: Ne
           onCompositionStart={completion.onCompositionStart}
           onCompositionEnd={event => { completion.onCompositionEnd(event.currentTarget) }}
           onChange={(event) => {
-            setFailure(null)
+            setFeedback(null)
             actions.onTextChange(event.currentTarget.value)
             completion.readCaret(event.currentTarget)
           }}
@@ -931,7 +924,7 @@ export function NewConversationComposer({ useView, actions, legacy = false }: Ne
             // caret, as the native composer keeps both. So the default is
             // prevented only when there is no text for it to insert.
             if (!hasText) event.preventDefault()
-            setFailure(null)
+            setFeedback(null)
             actions.onPasteImages(target.generation, files)
           }}
           onKeyDown={(event) => {
@@ -955,7 +948,7 @@ export function NewConversationComposer({ useView, actions, legacy = false }: Ne
             const files = Array.from(input.files ?? [])
             input.value = ''
             if (imagePickerTarget.current !== target.generation || pasteLocked || view.imageSubmitUnavailable === true || files.length === 0) return
-            setFailure(null)
+            setFeedback(null)
             actions.onPasteImages(target.generation, files)
           }} />
 
@@ -979,8 +972,10 @@ export function NewConversationComposer({ useView, actions, legacy = false }: Ne
               </button>
             )}
           </div>
-          {shownFailure !== null && (
-            <p className="zr-newc-failure" role="alert">{shownFailure}</p>
+          {shownFeedback !== null && (
+            <p className={shownFeedback.sent ? 'zr-newc-status' : 'zr-newc-failure'} role={shownFeedback.sent ? 'status' : 'alert'}>
+              {shownFeedback.message}
+            </p>
           )}
           <button
             type="button"
