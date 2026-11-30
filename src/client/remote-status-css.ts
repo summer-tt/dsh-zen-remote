@@ -13,35 +13,27 @@
  */
 
 export const REMOTE_STATUS_CSS = `
-button.zr-remote-status[data-zen-remote="remote-status"] {
+.zr-remote-status[data-zen-remote="remote-status"] {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 28px;
   height: 28px;
   flex-shrink: 0;
-  padding: 0;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
   color: var(--dsw-alias-label-tertiary);
-  cursor: pointer;
 }
-button.zr-remote-status[data-zen-remote="remote-status"]:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
-}
-button.zr-remote-status[data-zen-remote="remote-status"][data-state="online"] {
+.zr-remote-status[data-zen-remote="remote-status"][data-state="online"] {
   color: var(--dsw-alias-state-business-primary, #4f6ef7);
 }
 /* offline / revoked / unpaired: the default grey is the state, dimmed a
    little so a dead or unpaired link reads instantly */
-button.zr-remote-status[data-zen-remote="remote-status"][data-state="offline"],
-button.zr-remote-status[data-zen-remote="remote-status"][data-state="revoked"],
-button.zr-remote-status[data-zen-remote="remote-status"][data-state="unpaired"] {
+.zr-remote-status[data-zen-remote="remote-status"][data-state="offline"],
+.zr-remote-status[data-zen-remote="remote-status"][data-state="revoked"],
+.zr-remote-status[data-zen-remote="remote-status"][data-state="unpaired"] {
   color: var(--dsw-alias-label-tertiary);
   opacity: 0.75;
 }
-button.zr-remote-status[data-zen-remote="remote-status"][data-state="mismatch"] {
+.zr-remote-status[data-zen-remote="remote-status"][data-state="mismatch"] {
   color: var(--dsw-alias-state-warning-primary, #d97706);
 }
 

@@ -404,10 +404,6 @@ export declare const zh: {
     readonly remoteBannerClosedIdle: "远程已关闭：闲置超过设定时间，已自动休眠";
     readonly remoteBannerClosedManual: "远程已关闭：服务端已关闭此会话的远程";
     readonly remoteBannerClosedClient: "远程已关闭：已在本机关闭远程";
-    readonly remoteStatusUnshareConfirm: "关闭远程后，此会话将从本机的远程分组中移除，服务端上的会话不受影响。确定关闭？";
-    readonly remoteStatusOfflineClick: "服务端离线，无法操作";
-    readonly remoteStatusUnshareFail: "关闭远程失败，请稍后再试";
-    readonly remoteStatusUnshareFailCode: "关闭远程失败（{code}），请稍后再试";
     readonly remoteBridgeUnbridgedNote: "better-sidebar 未在远程会话桥接（服务端未装同版本或未允许），文件与改动请以会话内消息为准";
     readonly remoteGroupOffline: "（离线）";
     readonly remoteGroupRevoked: "（令牌已吊销）";

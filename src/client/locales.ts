@@ -422,10 +422,6 @@ export const zh = {
   'remoteBannerClosedIdle': '远程已关闭：闲置超过设定时间，已自动休眠',
   'remoteBannerClosedManual': '远程已关闭：服务端已关闭此会话的远程',
   'remoteBannerClosedClient': '远程已关闭：已在本机关闭远程',
-  'remoteStatusUnshareConfirm': '关闭远程后，此会话将从本机的远程分组中移除，服务端上的会话不受影响。确定关闭？',
-  'remoteStatusOfflineClick': '服务端离线，无法操作',
-  'remoteStatusUnshareFail': '关闭远程失败，请稍后再试',
-  'remoteStatusUnshareFailCode': '关闭远程失败（{code}），请稍后再试',
   // --- PB-14: the unbridged better-sidebar note (a CSS variable the
   // remote-session stylesheet spends as the empty tab's ::before copy) ---
   'remoteBridgeUnbridgedNote': 'better-sidebar 未在远程会话桥接（服务端未装同版本或未允许），文件与改动请以会话内消息为准',
@@ -1218,10 +1214,6 @@ export const en: Record<MobileNavKey, string> = {
   'remoteBannerClosedIdle': 'Remote closed: idle past the configured time, the session went to sleep',
   'remoteBannerClosedManual': 'Remote closed: the server withdrew this session\u2019s remote access',
   'remoteBannerClosedClient': 'Remote closed: remote access was turned off on this machine',
-  'remoteStatusUnshareConfirm': 'Closing the remote removes this session from this machine\u2019s remote group; the session on the server is untouched. Close it?',
-  'remoteStatusOfflineClick': 'The server is offline — nothing to do',
-  'remoteStatusUnshareFail': 'Closing the remote failed — try again later',
-  'remoteStatusUnshareFailCode': 'Closing the remote failed ({code}) — try again later',
   'remoteBridgeUnbridgedNote': 'better-sidebar is not bridged for this remote session (the server lacks the same version or has not allowed it) — treat files and changes as session messages only',
   // Remote group title suffixes (the background merger cannot know the UI
   // language and always uses the Chinese forms); the English equivalents

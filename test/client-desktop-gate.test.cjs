@@ -329,6 +329,9 @@ test('T34: desktop shell — the status icon and composer banner register and re
     assert.ok(source.includes('subscribeIfVirtual(status, sessionId'))
     assert.ok(source.includes('return null'))
   }
+  const icon = readFileSync(join(ROOT, 'src', 'client', 'RemoteStatusIcon.tsx'), 'utf8')
+  assert.match(icon, /<span\b[^>]*\brole="img"[^>]*\baria-label=/s)
+  assert.doesNotMatch(icon, /<button\b|\b(?:tabIndex|onClick|onKeyDown|onKeyUp)\s*=|\.unshare\(/)
   const banner = readFileSync(join(ROOT, 'src', 'client', 'RemoteComposerBanner.tsx'), 'utf8')
   assert.ok(banner.includes('setComposerBlock(text)'))
   assert.ok(banner.includes('setComposerBlock(undefined)'))
