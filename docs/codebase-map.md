@@ -23,7 +23,7 @@
 | `src/upload-limits.ts` | 单一载荷上限真相源：`MAX_UPLOAD_BYTES`（500 MiB）、`DEFAULT_MAX_UPLOAD_BYTES`（20 MiB，手机端附件默认上限）、`MAX_INVOKE_BODY_BYTES`（72 MiB，容纳 50 MiB base64 内联图片）、`MAX_FILE_MEDIA_BYTES`（20 MiB，单次转发媒体上限） |
 | `src/relay-filter.ts` | 全局流与列表的输出过滤（`workspace/follow` / `session/control` / `session/list` / @ 引用候选行） |
 | `src/session-reference.ts` | 两端共用 `dsh-session:` 引用编解码与「可注入文本」扫描规则（prompt content、排队 edit、`commands/execute` 字符串）：服务端照它校验、子客户端照它改写，同一份规则防漂移 |
-| `src/session-history-cache.ts` | 纯内存远程会话历史缓存（不落盘）：四级预算（全进程 `64 MiB` / 单设备 `24 MiB` & `32` 会话 / 单快照 `8 MiB` / `session/page` `16 MiB` & `128` 页）、双层 LRU（`prewarmed` 先于 `visited` 淘汰）、`600` 条整轮裁头、`peekSnapshotMeta` 只读轻量元信息查询、`30 min` 离线回收与 `2,000 ms` 一次性交接槽 |
+| `src/session-history-cache.ts` | 纯内存远程会话历史缓存（不落盘）：四级预算（全进程 `64 MiB` / 单设备 `24 MiB` & `32` 会话 / 单快照 `8 MiB` / `session/page` `16 MiB` & `128` 页）、双层 LRU（`prewarmed` 先于 `visited` 淘汰）、`600` 条整轮裁头、`peekSnapshotMeta` 只读轻量元信息查询、`2,000 ms` 一次性交接槽 |
 | `src/session-prewarm.ts` | 冷安全后台自动预热调度器：按 `updatedAt` 降序、每在线设备 `concurrency = 1` 预热 Top `16` 根会话（跳过 `subagent`），前沿请求即刻 `abort()`、空闲 `300 ms` 后恢复，联动 `workspace/follow` 移出、`session/control` 水印、`api-session/status` 及 `404`/`403` 降级 |
 | `src/relay-client.ts` | 子客户端中继客户端：握手、接口指纹比对、退避重连、吊销识别、`O(N)` `Uint8Array` 流式行切分（`64 MiB` 上限）、协商式 `gzip` 解压与 `64 MiB` 防炸弹、`/v1/session-snapshot` 与 `knownCursor` 流参数；全调用路径（含 `connect` / `postEventResult` / `unshare` / `http` / `pluginRequest` / `pluginTunnelOpen` / `pluginTunnelSend` / `streamLines` 上行等）统一叠加 `peerRecoveryMarginMs` 恢复裕量，仅 `probeHealth` 保持 `<= 8s` 封顶防阻塞连接池巡检 |
 | `src/relay-pool.ts` | 多服务端连接池（最多 8 台）：同 `serverId` 去重（保留最新配对）、重名显示名派生 `-1`/`-2`（`deriveDisplayServerNames`）、按 entryId/serverId 定位、单台/全部重连与改名广播 |

@@ -19,7 +19,6 @@ const {
   DEFAULT_MAX_PAGES,
   DEFAULT_MAX_SESSIONS_PER_SERVER,
   DEFAULT_MAX_RECORDS_PER_SESSION,
-  DEFAULT_OFFLINE_TTL_MS,
   DEFAULT_HANDOFF_TTL_MS,
 } = require('../lib/session-history-cache.js')
 const { createSessionPrewarmScheduler } = require('../lib/session-prewarm.js')
@@ -102,7 +101,6 @@ test('defaults and address normalization handle root sessions and subagent modes
   assert.equal(DEFAULT_MAX_PAGES, 128)
   assert.equal(DEFAULT_MAX_SESSIONS_PER_SERVER, 32)
   assert.equal(DEFAULT_MAX_RECORDS_PER_SESSION, 600)
-  assert.equal(DEFAULT_OFFLINE_TTL_MS, 30 * 60 * 1000)
   assert.equal(DEFAULT_HANDOFF_TTL_MS, 2000)
 
   const rootStr = normalizeSessionAddress('s-1')
@@ -305,27 +303,6 @@ test('session/page cache ignores throughSeq in key and enforces independent maxP
   assert.equal(cache.getPage('srv-1', 's-1', { beforeSeq: 30, maxMessages: 20, minMessages: 5, minTurns: 1 }), undefined)
   assert.deepEqual(cache.getPage('srv-1', 's-1', { beforeSeq: 50, maxMessages: 20, minMessages: 5, minTurns: 1 }), p1)
   assert.equal(cache.stats().pageCount, 2)
-})
-
-test('offline TTL evicts server after 30 min and markServerOnline cancels the pending wipe', () => {
-  const clock = fakeClock()
-  const cache = createSessionHistoryCache({ clock, offlineTtlMs: 30 * 60 * 1000 })
-  cache.putSnapshot('srv-1', 's-1', makeSnapshot(1, [makeRecord(1)]), 'visited')
-  cache.putPage('srv-1', 's-1', { beforeSeq: 10 }, { items: [] })
-
-  cache.markServerOffline('srv-1')
-  clock.advance(29 * 60 * 1000)
-  assert.ok(cache.getSnapshot('srv-1', 's-1'), 'still cached before TTL expires')
-
-  cache.markServerOnline('srv-1')
-  clock.advance(10 * 60 * 1000)
-  assert.ok(cache.getSnapshot('srv-1', 's-1'), 'online cancelled offline wipe')
-
-  cache.markServerOffline('srv-1')
-  clock.advance(30 * 60 * 1000)
-  assert.equal(cache.getSnapshot('srv-1', 's-1'), undefined)
-  assert.equal(cache.getPage('srv-1', 's-1', { beforeSeq: 10 }), undefined)
-  assert.equal(cache.stats().totalBytes, 0)
 })
 
 test('parkHandoff / takeHandoff cleans up unconsumed slots on TTL expiry and skips cleanup when taken', () => {

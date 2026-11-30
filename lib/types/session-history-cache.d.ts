@@ -12,7 +12,7 @@
  *   snapshots; a `visited` session refreshed by prewarm never downgrades.
  * - Contiguous live-stream appending with turn- and `sourceEventSeqs`-safe
  *   prefix trimming at `maxRecordsPerSession` (`600`).
- * - Injectable clock for offline server TTL (`30 min`) and one-shot handoff
+ * - Injectable clock for one-shot handoff
  *   slots (`2,000 ms`) that auto-close unconsumed upstream iterators.
  */
 export declare const DEFAULT_MAX_TOTAL_BYTES: number;
@@ -23,7 +23,6 @@ export declare const DEFAULT_MAX_SINGLE_PAGE_BYTES: number;
 export declare const DEFAULT_MAX_PAGES = 128;
 export declare const DEFAULT_MAX_SESSIONS_PER_SERVER = 32;
 export declare const DEFAULT_MAX_RECORDS_PER_SESSION = 600;
-export declare const DEFAULT_OFFLINE_TTL_MS: number;
 export declare const DEFAULT_HANDOFF_TTL_MS = 2000;
 export type CacheTier = 'visited' | 'prewarmed';
 export interface CacheClock {
@@ -116,7 +115,6 @@ export interface SessionHistoryCacheOptions {
     maxPages?: number;
     maxSessionsPerServer?: number;
     maxRecordsPerSession?: number;
-    offlineTtlMs?: number;
     handoffTtlMs?: number;
     clock?: CacheClock;
 }
@@ -136,8 +134,6 @@ export interface SessionHistoryCache {
     markStale(serverId: string, address: SessionAddressInput): void;
     getPage(serverId: string, address: SessionAddressInput, params: PageCacheKeyParams): unknown | undefined;
     putPage(serverId: string, address: SessionAddressInput, params: PageCacheKeyParams, value: unknown): boolean;
-    markServerOffline(serverId: string): void;
-    markServerOnline(serverId: string): void;
     deleteSessionFamily(serverId: string, rootOrChildId: string, childrenOf?: (id: string) => Iterable<string> | undefined): void;
     deleteServer(serverId: string): void;
     clearAll(): void;

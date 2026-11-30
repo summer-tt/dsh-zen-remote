@@ -12,7 +12,7 @@
  *   snapshots; a `visited` session refreshed by prewarm never downgrades.
  * - Contiguous live-stream appending with turn- and `sourceEventSeqs`-safe
  *   prefix trimming at `maxRecordsPerSession` (`600`).
- * - Injectable clock for offline server TTL (`30 min`) and one-shot handoff
+ * - Injectable clock for one-shot handoff
  *   slots (`2,000 ms`) that auto-close unconsumed upstream iterators.
  */
 
@@ -24,7 +24,6 @@ export const DEFAULT_MAX_SINGLE_PAGE_BYTES = 4 * 1024 * 1024
 export const DEFAULT_MAX_PAGES = 128
 export const DEFAULT_MAX_SESSIONS_PER_SERVER = 32
 export const DEFAULT_MAX_RECORDS_PER_SESSION = 600
-export const DEFAULT_OFFLINE_TTL_MS = 30 * 60 * 1000
 export const DEFAULT_HANDOFF_TTL_MS = 2_000
 
 export type CacheTier = 'visited' | 'prewarmed'
@@ -134,7 +133,6 @@ export interface SessionHistoryCacheOptions {
   maxPages?: number
   maxSessionsPerServer?: number
   maxRecordsPerSession?: number
-  offlineTtlMs?: number
   handoffTtlMs?: number
   clock?: CacheClock
 }
@@ -156,8 +154,6 @@ export interface SessionHistoryCache {
   markStale(serverId: string, address: SessionAddressInput): void
   getPage(serverId: string, address: SessionAddressInput, params: PageCacheKeyParams): unknown | undefined
   putPage(serverId: string, address: SessionAddressInput, params: PageCacheKeyParams, value: unknown): boolean
-  markServerOffline(serverId: string): void
-  markServerOnline(serverId: string): void
   deleteSessionFamily(
     serverId: string,
     rootOrChildId: string,
@@ -414,7 +410,6 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
   const maxPages = options.maxPages ?? DEFAULT_MAX_PAGES
   const maxSessionsPerServer = options.maxSessionsPerServer ?? DEFAULT_MAX_SESSIONS_PER_SERVER
   const maxRecordsPerSession = options.maxRecordsPerSession ?? DEFAULT_MAX_RECORDS_PER_SESSION
-  const offlineTtlMs = options.offlineTtlMs ?? DEFAULT_OFFLINE_TTL_MS
   const handoffTtlMs = options.handoffTtlMs ?? DEFAULT_HANDOFF_TTL_MS
   const clock = options.clock ?? defaultClock
 
@@ -424,7 +419,6 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
   const serverBytes = new Map<string, number>()
   const pages = new Map<string, InternalPageEntry>()
   const handoffs = new Map<string, InternalHandoffSlot>()
-  const offlineTimers = new Map<string, unknown>()
 
   let snapshotBytesTotal = 0
   let pageBytesTotal = 0
@@ -892,29 +886,6 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
     return true
   }
 
-  function clearOfflineTimer(serverId: string): void {
-    const existing = offlineTimers.get(serverId)
-    if (existing !== undefined) {
-      clock.clearTimeout(existing)
-      offlineTimers.delete(serverId)
-    }
-  }
-
-  function markServerOffline(serverId: string): void {
-    if (typeof serverId !== 'string' || serverId === '') return
-    clearOfflineTimer(serverId)
-    const timer = clock.setTimeout(() => {
-      offlineTimers.delete(serverId)
-      deleteServer(serverId)
-    }, offlineTtlMs)
-    unrefTimer(timer)
-    offlineTimers.set(serverId, timer)
-  }
-
-  function markServerOnline(serverId: string): void {
-    clearOfflineTimer(serverId)
-  }
-
   function removeHandoffSlot(slot: InternalHandoffSlot, cleanup: boolean): void {
     if (!handoffs.delete(slot.key)) return
     clock.clearTimeout(slot.timer)
@@ -1000,7 +971,6 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
   }
 
   function deleteServer(serverId: string): void {
-    clearOfflineTimer(serverId)
     const srvMap = serverSnapshotMaps.get(serverId)
     if (srvMap !== undefined) {
       for (const entry of [...srvMap.values()]) {
@@ -1016,9 +986,6 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
   }
 
   function clearAll(): void {
-    for (const serverId of [...offlineTimers.keys()]) {
-      clearOfflineTimer(serverId)
-    }
     for (const slot of [...handoffs.values()]) {
       removeHandoffSlot(slot, true)
     }
@@ -1056,8 +1023,6 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
     markStale,
     getPage,
     putPage,
-    markServerOffline,
-    markServerOnline,
     deleteSessionFamily,
     deleteServer,
     clearAll,

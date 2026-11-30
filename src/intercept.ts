@@ -5311,7 +5311,6 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         }
         if (state === 'offline') {
           if (sid !== undefined) {
-            historyCache?.markServerOffline(sid)
             prewarmScheduler?.onServerOffline(sid)
           }
           return
@@ -5319,7 +5318,6 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         if (state !== 'online') return
         if (sid !== undefined) {
           lastSingleServerId = sid
-          historyCache?.markServerOnline(sid)
           prewarmScheduler?.onServerOnline(sid)
         }
         const identity = relayIdentityOf(singleRelay)
@@ -5387,12 +5385,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             return
           }
           if (state === 'offline') {
-            historyCache?.markServerOffline(serverId)
             prewarmScheduler?.onServerOffline(serverId)
             return
           }
           if (state !== 'online') return
-          historyCache?.markServerOnline(serverId)
           prewarmScheduler?.onServerOnline(serverId)
           const current = live ?? entry
           if (current.serverId !== undefined) {
@@ -7144,7 +7140,6 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
                   // same continuity resumes. Every other close wipes the
                   // server exactly as before (unshare, re-pair, revoke…).
                   if (suspended !== true) historyCache?.deleteServer(route.serverId)
-                  else historyCache?.markServerOffline(route.serverId)
                 }
               },
             } } : {}),

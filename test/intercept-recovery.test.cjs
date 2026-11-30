@@ -1693,7 +1693,7 @@ test('T4 SWR Case C (handoff): signal decoupling survives Gen 1 abort, Gen 2 tak
   handle.uninstall()
 })
 
-test('T4 session/page cache + full-path invalidation (unshared, not-shared, offline TTL, revoked, uninstall)', async () => {
+test('T4 session/page cache + full-path invalidation (unshared, not-shared, long offline periods, revoked, uninstall)', async () => {
   const relay = attachStreamSpy(createControllableRelay())
   const gateway = new FakeTypertGateway()
   const clock = fakeClock()
@@ -1702,7 +1702,6 @@ test('T4 session/page cache + full-path invalidation (unshared, not-shared, offl
     relay,
     getServerId: () => H_SERVER_ID,
     clock,
-    historyCache: { offlineTtlMs: 30 * 60 * 1000 },
   })
   relay.invokes.length = 0 // discard proactive install-time modelCatalog probe
 
@@ -1780,30 +1779,21 @@ test('T4 session/page cache + full-path invalidation (unshared, not-shared, offl
   clock.advance(15 * 60 * 1000)
   relay.transition('online')
   clock.advance(20 * 60 * 1000)
-  assert.equal(handle.historyCacheStats().snapshotCount, 1, 'online cancelled offline TTL wipe')
+  assert.equal(handle.historyCacheStats().snapshotCount, 1, 'snapshot still cached after reconnect')
 
   relay.transition('offline')
-  clock.advance(30 * 60 * 1000)
-  assert.equal(handle.historyCacheStats().totalBytes, 0, 'offline TTL cleared server cache')
-
-  // Repopulate and verify revoked + uninstall clear
-  const genB = consumeStream(gateway, 'session/follow', { request: { address: { kind: 'session', sessionId: VIRTUAL_ID } } })
-  await waitForStream(relay, 4)
-  relay.streams[3].gate.push(makeFollowSnapshot(11, [makeFollowEvent(11)]))
-  await waitUntil(() => genB.seen.length === 1)
-  relay.streams[3].gate.finish()
-  await genB.outcome
-  assert.equal(handle.historyCacheStats().snapshotCount, 1)
+  clock.advance(24 * 60 * 60 * 1000)
+  assert.equal(handle.historyCacheStats().snapshotCount, 1, 'a long outage leaves the snapshot cached')
 
   relay.transition('revoked')
   assert.equal(handle.historyCacheStats().totalBytes, 0, 'revoked cleared server cache')
 
   relay.transition('online')
   const genC = consumeStream(gateway, 'session/follow', { request: { address: { kind: 'session', sessionId: VIRTUAL_ID } } })
-  await waitForStream(relay, 5)
-  relay.streams[4].gate.push(makeFollowSnapshot(12, [makeFollowEvent(12)]))
+  await waitForStream(relay, 4)
+  relay.streams[3].gate.push(makeFollowSnapshot(12, [makeFollowEvent(12)]))
   await waitUntil(() => genC.seen.length === 1)
-  relay.streams[4].gate.finish()
+  relay.streams[3].gate.finish()
   await genC.outcome
   assert.equal(handle.historyCacheStats().snapshotCount, 1)
 
