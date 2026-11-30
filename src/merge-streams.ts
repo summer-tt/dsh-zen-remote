@@ -162,18 +162,18 @@ export interface MergerIdentity {
 export type MergerAnnotation = 'none' | 'offline' | 'revoked' | 'unpaired' | 'mismatch'
 export type MergerLang = 'zh' | 'en'
 
-const ANNOTATION_SUFFIX_BY_LANG: Record<MergerLang, Record<Exclude<MergerAnnotation, 'none'>, string>> = {
+const ANNOTATION_LABEL_BY_LANG: Record<MergerLang, Record<Exclude<MergerAnnotation, 'none'>, string>> = {
   zh: {
-    offline: '（离线）',
-    revoked: '（令牌已吊销）',
-    unpaired: '（已解除配对）',
-    mismatch: '（版本有差异）',
+    offline: '离线',
+    revoked: '令牌已吊销',
+    unpaired: '已解除配对',
+    mismatch: '版本有差异',
   },
   en: {
-    offline: ' (offline)',
-    revoked: ' (token revoked)',
-    unpaired: ' (unpaired)',
-    mismatch: ' (version mismatch)',
+    offline: 'offline',
+    revoked: 'token revoked',
+    unpaired: 'unpaired',
+    mismatch: 'version mismatch',
   },
 }
 
@@ -219,8 +219,13 @@ export function virtualizeWorkspace(
   const out: Record<string, unknown> = { ...record }
   if (typeof record.workspaceId === 'string') out.workspaceId = virtualizeWs(record.workspaceId)
   if (typeof record.title === 'string') {
-    const suffix = annotation === 'none' ? '' : ANNOTATION_SUFFIX_BY_LANG[lang][annotation]
+    const statusLabel = annotation === 'none' ? undefined : ANNOTATION_LABEL_BY_LANG[lang][annotation]
+    const suffix = statusLabel === undefined ? '' : lang === 'en' ? ` (${statusLabel})` : `（${statusLabel}）`
     out.title = `${identity.serverName} · ${record.title}${suffix}`
+    // New clients can render the original name and keep connection status separate.
+    out.originalTitle = record.title
+    if (statusLabel === undefined) delete out.statusLabel
+    else out.statusLabel = statusLabel
   }
   if (Array.isArray(record.sessionIds)) {
     out.sessionIds = record.sessionIds.map((id) => (typeof id === 'string' ? virtualize(id) : id))

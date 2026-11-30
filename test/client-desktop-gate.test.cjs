@@ -149,7 +149,7 @@ test('apply order guard: registerSettingsPage, registerRemoteShareUi, registerRe
   assert.ok(gateAt !== -1)
   for (const call of [
     'registerSettingsPage(ctx, SettingsSection, hostAppearance)',
-    'registerSessionHostIcons(ctx, hostAppearance, SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover)',
+    'registerSessionHostIcons(ctx, hostAppearance, SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover, WorkspaceHostIdentity)',
     'registerRemoteShareUi(ctx, RemoteHeaderIcon, RemoteShareMenuItem)',
     'registerRemoteStatusUi(ctx, RemoteStatusIcon, RemoteComposerBanner)',
     'installRemoteSessionGuard(ctx)',
@@ -171,12 +171,20 @@ test('session ownership uses the native sidebar trailing and hover slots', async
   const sidebar = () => null
   const header = () => null
   const hover = () => null
-  registerSessionHostIcons(ctx, appearance, sidebar, header, hover)
+  const workspace = () => null
+  registerSessionHostIcons(ctx, appearance, sidebar, header, hover, workspace)
   const byName = new Map(calls.slotsRegistered.map(entry => [entry.options.name, entry]))
   assert.deepEqual([...byName.keys()], [
-    'sidebar.session.row.trailing', 'sidebar.session.row.hover', 'conversation.session.header.actions',
+    'sidebar.workspace.row.identity', 'sidebar.session.row.trailing', 'sidebar.session.row.hover', 'conversation.session.header.actions',
   ])
+  assert.equal(byName.get('sidebar.workspace.row.identity').component, workspace)
   assert.equal(byName.get('sidebar.session.row.trailing').component, sidebar)
+  const occupancy = byName.get('sidebar.session.row.trailing').options.inject().workspaceIdentityActive
+  assert.equal(occupancy.getSnapshot(), false, 'old Clients have no workspace seat')
+  ctx.slots.entriesOfSlot = key => [byName.get(key)]
+  assert.equal(occupancy.getSnapshot(), true)
+  ctx.slots.entriesOfSlot = () => [{ component: () => null }]
+  assert.equal(occupancy.getSnapshot(), false, 'another winning provider leaves the session glyph visible')
   assert.equal(byName.get('sidebar.session.row.hover').component, hover)
   assert.equal(byName.get('conversation.session.header.actions').component, header)
   for (const { options } of byName.values()) {

@@ -4,7 +4,7 @@ import { HOST_GLYPHS } from '../src/client-data/host-glyphs.ts'
 import { parseRemoteStatusBody } from '../src/client-data/remote-status.ts'
 import {
   allocateHostColor, COMMON_HOST_ICONS, HOST_COLORS, HOST_ICONS, hostColorHex,
-  hostDisplayName, normalizeHostHexColor, parseHostAppearance, resolveHostStyle,
+  hostDisplayName, normalizeHostHexColor, parseHostAppearance, resolveHostStyle, workspaceBadgeHost,
 } from '../src/client-data/session-host-appearance.ts'
 
 test('the picker offers 33 glyphs with monitors in the common set', () => {
@@ -93,4 +93,17 @@ test('monitor allocation produces deterministic, unused canonical HEX when the p
     taken.add(assigned)
     used.push({ icon: 'monitor', color: assigned })
   }
+})
+
+
+test('workspace badges respect sidebar settings and decode the actual owning host', () => {
+  const defaults = parseHostAppearance(undefined)
+  assert.equal(workspaceBadgeHost(defaults, undefined), undefined)
+  assert.equal(workspaceBadgeHost(defaults, ''), undefined)
+  assert.equal(workspaceBadgeHost(defaults, 'local-workspace'), 'local')
+  assert.equal(workspaceBadgeHost(defaults, 'zr~aaaa1111~#3~work'), 'aaaa1111')
+  assert.equal(workspaceBadgeHost(defaults, 'zr~bbbb2222~'), undefined)
+  assert.equal(workspaceBadgeHost(defaults, 'zr~invalid~work'), undefined)
+  assert.equal(workspaceBadgeHost(parseHostAppearance({ sidebar: false }), 'local-workspace'), undefined)
+  assert.equal(workspaceBadgeHost(parseHostAppearance({ enabled: false }), 'zr~aaaa1111~work'), undefined)
 })

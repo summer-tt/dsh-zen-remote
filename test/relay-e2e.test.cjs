@@ -511,8 +511,8 @@ test('e2e T23b-2: the interceptor merges the global workspace stream — local g
     // w-2 forwards with an empty sessionIds list (unshared session-c stripped)
     // so new sessions can still target any workspace on connected nodes;
     // titles carry the server name; and the UI never sees a second baseline.
-    assert.deepEqual(remote[0].workspace, { ...SERVER_W1, workspaceId: V('w-1'), title: `${SERVER_NAME} · 服务端一`, sessionIds: [V('session-a')] })
-    assert.deepEqual(remote[1].workspace, { ...SERVER_W2, workspaceId: V('w-2'), title: `${SERVER_NAME} · 服务端二`, sessionIds: [] })
+    assert.deepEqual(remote[0].workspace, { ...SERVER_W1, workspaceId: V('w-1'), title: `${SERVER_NAME} · 服务端一`, originalTitle: '服务端一', sessionIds: [V('session-a')] })
+    assert.deepEqual(remote[1].workspace, { ...SERVER_W2, workspaceId: V('w-2'), title: `${SERVER_NAME} · 服务端二`, originalTitle: '服务端二', sessionIds: [] })
     assert.deepEqual(remote[2], { type: 'order', workspaceIds: ['ws-local', V('w-1'), V('w-2')] })
     assert.ok(remote.every((frame) => frame.type !== 'baseline'))
 
@@ -522,7 +522,7 @@ test('e2e T23b-2: the interceptor merges the global workspace stream — local g
     env.store.share('session-b')
     const shared = await collectFrames(iterator, 1)
     assert.deepEqual(shared, [
-      { type: 'upsert', workspace: { ...SERVER_W1, workspaceId: V('w-1'), title: `${SERVER_NAME} · 服务端一`, sessionIds: [V('session-a'), V('session-b')] } },
+      { type: 'upsert', workspace: { ...SERVER_W1, workspaceId: V('w-1'), title: `${SERVER_NAME} · 服务端一`, originalTitle: '服务端一', sessionIds: [V('session-a'), V('session-b')] } },
     ])
 
     // External abort: the merged iteration ends and the server-side stream
@@ -1921,7 +1921,7 @@ test('e2e MS-9: two main servers pair into one sub-client — the sidebar merges
       workspace: {
         workspaceId: V1('w-1'),
         path: '/srv/first',
-        title: `${MS9_NAME}-1 · 甲工作区`,
+        title: `${MS9_NAME}-1 · 甲工作区`, originalTitle: '甲工作区',
         sessionIds: [V1('s1a')],
         createdAt: '2026-01-01T00:00:00.000Z',
         updatedAt: '2026-01-01T00:00:00.000Z',
@@ -1996,7 +1996,7 @@ test('e2e MS-9: two main servers pair into one sub-client — the sidebar merges
         workspace: {
           workspaceId: V2('w-2'),
           path: '/srv/second',
-          title: `${MS9_NAME} · 乙工作区`,
+          title: `${MS9_NAME} · 乙工作区`, originalTitle: '乙工作区',
           sessionIds: [V2('s2a')],
           createdAt: '2026-01-02T00:00:00.000Z',
           updatedAt: '2026-01-02T00:00:00.000Z',

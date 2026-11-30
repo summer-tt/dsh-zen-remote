@@ -76,8 +76,8 @@ test('workspace/follow merges the two legs: local first, remote upserts + merged
   relay.streams[0].gate.push(REMOTE_BASELINE)
   const mergedRemote = await readSome(iterator, 5)
   assert.deepEqual(mergedRemote, [
-    { type: 'upsert', workspace: { ...REMOTE_BASELINE.value.items[0], workspaceId: toVirtual(SERVER_ID, 'w-1'), title: `主服务器 · 远端一`, sessionIds: [toVirtual(SERVER_ID, 'session-a'), toVirtual(SERVER_ID, 'session-b')] } },
-    { type: 'upsert', workspace: { ...REMOTE_BASELINE.value.items[1], workspaceId: toVirtual(SERVER_ID, 'w-2'), title: `主服务器 · 远端二`, sessionIds: [toVirtual(SERVER_ID, 'session-c')] } },
+    { type: 'upsert', workspace: { ...REMOTE_BASELINE.value.items[0], workspaceId: toVirtual(SERVER_ID, 'w-1'), title: `主服务器 · 远端一`, originalTitle: '远端一', sessionIds: [toVirtual(SERVER_ID, 'session-a'), toVirtual(SERVER_ID, 'session-b')] } },
+    { type: 'upsert', workspace: { ...REMOTE_BASELINE.value.items[1], workspaceId: toVirtual(SERVER_ID, 'w-2'), title: `主服务器 · 远端二`, originalTitle: '远端二', sessionIds: [toVirtual(SERVER_ID, 'session-c')] } },
     { type: 'order', workspaceIds: ['ws-local', toVirtual(SERVER_ID, 'w-1'), toVirtual(SERVER_ID, 'w-2')] },
     { type: 'archived', archivedSessionIds: [toVirtual(SERVER_ID, 'session-b')] },
     { type: 'pinned', pinnedSessionIds: [] },
@@ -338,8 +338,8 @@ test('a server RENAME (same serverId) re-upserts under the new title without reo
   relay.transition('online')
   const renamed = await readSome(iterator, 2)
   assert.deepEqual(renamed, [
-    { type: 'upsert', workspace: { ...REMOTE_BASELINE.value.items[0], workspaceId: toVirtual(SERVER_ID, 'w-1'), title: '改名的服务器 · 远端一', sessionIds: [toVirtual(SERVER_ID, 'session-a'), toVirtual(SERVER_ID, 'session-b')] } },
-    { type: 'upsert', workspace: { ...REMOTE_BASELINE.value.items[1], workspaceId: toVirtual(SERVER_ID, 'w-2'), title: '改名的服务器 · 远端二', sessionIds: [toVirtual(SERVER_ID, 'session-c')] } },
+    { type: 'upsert', workspace: { ...REMOTE_BASELINE.value.items[0], workspaceId: toVirtual(SERVER_ID, 'w-1'), title: '改名的服务器 · 远端一', originalTitle: '远端一', sessionIds: [toVirtual(SERVER_ID, 'session-a'), toVirtual(SERVER_ID, 'session-b')] } },
+    { type: 'upsert', workspace: { ...REMOTE_BASELINE.value.items[1], workspaceId: toVirtual(SERVER_ID, 'w-2'), title: '改名的服务器 · 远端二', originalTitle: '远端二', sessionIds: [toVirtual(SERVER_ID, 'session-c')] } },
   ])
   assert.equal(relay.streams.length, 1, 'no reopen for a rename')
   await flushAsync()

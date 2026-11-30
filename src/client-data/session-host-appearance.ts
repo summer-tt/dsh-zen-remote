@@ -1,4 +1,4 @@
-import { fromVirtual } from '../virtual-id.ts'
+import { fromVirtual, VIRTUAL_ID_PREFIX } from '../virtual-id.ts'
 import type { RemoteStatusView } from './remote-status.ts'
 import type { SettingsFormScope } from './settings-form.ts'
 
@@ -118,6 +118,14 @@ export function parseHostAppearance(value: unknown): HostAppearance {
   }
   const customColors = Array.isArray(config.customColors) ? parseCustomColors(config.customColors) : []
   return { enabled: config.enabled !== false, sidebar: config.sidebar !== false, header: config.header !== false, hosts, customColors }
+}
+
+/** Share the heading and Session row's decision about which Host is represented. */
+export function workspaceBadgeHost(config: HostAppearance, workspaceId: string | undefined): string | undefined {
+  if (!config.enabled || !config.sidebar || !workspaceId) return undefined
+  const remote = fromVirtual(workspaceId)
+  if (remote !== undefined) return remote.id ? remote.serverId : undefined
+  return workspaceId.startsWith(VIRTUAL_ID_PREFIX) ? undefined : 'local'
 }
 
 export function visibleSessionHostId(

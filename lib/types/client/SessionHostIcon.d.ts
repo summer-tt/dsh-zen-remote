@@ -4,15 +4,25 @@ import { NS } from './locales.ts';
 export declare function HostGlyph({ icon, color, size, label, surface }: {
     icon: HostIcon;
     color: HostColor;
-    size: 14 | 16;
-    label: string;
+    size: 8 | 14 | 16;
+    label?: string;
     surface?: 'sidebar' | 'header';
 }): import("react").JSX.Element;
 export type SessionHostIconProps = PropsLocale<typeof NS> & {
     appearance: HostAppearanceStore;
     sessionId: string;
 };
-export declare function SidebarSessionHostIcon(props: SessionHostIconProps): import("react").JSX.Element;
+export type SidebarSessionHostIconProps = SessionHostIconProps & PropsRuntime<'sidebar.session.row.trailing'> & {
+    workspaceIdentityActive?: {
+        subscribe(listener: () => void): () => void;
+        getSnapshot(): boolean;
+    };
+};
+export declare function SidebarSessionHostIcon({ workspaceGroupId, workspaceIdentityActive, appearance, sessionId, t }: SidebarSessionHostIconProps): import("react").JSX.Element | null;
+export type WorkspaceHostIdentityProps = PropsLocale<typeof NS> & PropsRuntime<'sidebar.workspace.row.identity'> & {
+    appearance: HostAppearanceStore;
+};
+export declare function WorkspaceHostIdentity({ appearance, workspaceId, title, originalTitle, statusLabel, t }: WorkspaceHostIdentityProps): import("react").JSX.Element | null;
 export declare function HeaderSessionHostIcon(props: SessionHostIconProps): import("react").JSX.Element;
 export type SidebarSessionHostHoverProps = SessionHostIconProps & PropsRuntime<'sidebar.session.row.hover'>;
 export declare function SidebarSessionHostHover({ appearance, sessionId, useSessions, t }: SidebarSessionHostHoverProps): import("react").JSX.Element | null;

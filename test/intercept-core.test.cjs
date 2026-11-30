@@ -2209,7 +2209,20 @@ test('API-6: workspace/insertSessionBefore rejects mixed local/remote ids and vi
   })
   assert.equal(ok.value.workspace.workspaceId, wsVirtual)
   assert.equal(ok.value.workspace.title, '测试服务器 · 工作区')
+  assert.equal(ok.value.workspace.originalTitle, '工作区')
+  assert.equal(ok.value.workspace.statusLabel, undefined)
   assert.deepEqual(ok.value.workspace.sessionIds, [toVirtual(SERVER_ID, 's-1'), beforeVirtual])
+
+  relay.compat = { different: ['workspace'] }
+  const mismatched = await gateway.rpcBridge(
+    'workspace/insertSessionBefore',
+    { args: { request: { workspaceId: wsVirtual, sessionId: VIRTUAL_ID, beforeSessionId: beforeVirtual } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(mismatched.ok, true)
+  assert.equal(mismatched.value.workspace.title, '测试服务器 · 工作区（版本有差异）')
+  assert.equal(mismatched.value.workspace.statusLabel, '版本有差异')
   handle.uninstall()
 })
 

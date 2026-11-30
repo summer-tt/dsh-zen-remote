@@ -122,6 +122,13 @@ import {
 export { virtualizeProjectionValues }
 import type { ControlMerger, MergerAnnotation, MergerIdentity, MergerLang, RemoteWorkspaceContribution, WorkspaceMerger } from './merge-streams.js'
 
+function workspaceAnnotation(client: RelayClient, state = client.state): MergerAnnotation {
+  if (state === 'revoked') return 'revoked'
+  if (state === 'unpaired') return 'unpaired'
+  if (state !== 'online') return 'offline'
+  return (client.compat?.different?.length ?? 0) > 0 ? 'mismatch' : 'none'
+}
+
 /** The session-locating argument fields, as registered per method. Identical
  * in name and meaning to relay-access.ts's `SessionField`; a field named
  * without a dot is TOP-LEVEL. `request.workspaceId` locates a remote create
@@ -1894,14 +1901,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
    * workspace/follow stream stays open; back online nothing reopens and no
    * baseline would ever restore the titles).
    */
-  const annotationOf = (state: RelayState): MergerAnnotation => {
-    if (state === 'revoked') return 'revoked'
-    if (state === 'unpaired') return 'unpaired'
-    if (state !== 'online') return 'offline'
-    const different = relay.compat?.different
-    return different !== undefined && different.length > 0 ? 'mismatch' : 'none'
-  }
-  let currentAnnotation: MergerAnnotation = annotationOf(relay.state)
+  let currentAnnotation: MergerAnnotation = workspaceAnnotation(relay)
   merger.setStatus(currentAnnotation)
   /** Apply a new annotation and emit its title upserts (workspace merger
    * only — the control merger ignores annotations). CLEARING emits too
@@ -2010,7 +2010,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
         } else {
           informCurrentSession()
         }
-        applyAnnotation(annotationOf(state))
+        applyAnnotation(workspaceAnnotation(relay, state))
         merger.onRemoteDown()
         ensureSessionPoll()
         currentController?.abort()
@@ -2020,7 +2020,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
         // Offline / connecting / incompatible (T34): the group stays, its
         // title says 离线. No leg to cut — the pump only runs under
         // `online` and is already parked on waitOnline().
-        applyAnnotation(annotationOf(state))
+        applyAnnotation(workspaceAnnotation(relay, state))
         return
       }
       const next = relayIdentityOf(relay)
@@ -2047,7 +2047,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
       // state flap), so the reopened baseline cannot be relied on to restore
       // anything. When the leg DOES reopen, its baseline's upserts are a
       // harmless refresh. A rename still rides its own path below.
-      applyAnnotation(annotationOf(state))
+      applyAnnotation(workspaceAnnotation(relay, state))
       if (next.serverName !== merger.serverName) {
         // Rename: same server, new display name — no reopen, no removals;
         // every shown workspace is re-upserted under the new title and the
@@ -2158,7 +2158,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
           // with the identity (a stale suffix must not outlive its server).
           for (const frame of merger.onRemoteGone()) channel.push(frame)
           merger.retarget(identity)
-          currentAnnotation = annotationOf(relay.state)
+          currentAnnotation = workspaceAnnotation(relay)
           merger.setStatus(currentAnnotation)
         }
         const controller = new AbortController()
@@ -3085,14 +3085,6 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
   let localBaselineFrame: unknown = undefined
   let localLists = { orderIds: [], archivedIds: [], pinnedIds: [] } as { orderIds: string[]; archivedIds: string[]; pinnedIds: string[] }
 
-  const annotationOf = (client: RelayClient): MergerAnnotation => {
-    const state = client.state
-    if (state === 'revoked') return 'revoked'
-    if (state === 'unpaired') return 'unpaired'
-    if (state !== 'online') return 'offline'
-    const different = client.compat?.different
-    return different !== undefined && different.length > 0 ? 'mismatch' : 'none'
-  }
   const workspaceMergerOf = (slot: PoolGlobalSlot): WorkspaceMerger | undefined =>
     slot.kind === 'workspace' ? (slot.merger as WorkspaceMerger) : undefined
 
@@ -3324,7 +3316,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
         viewName: entry.displayName,
         controller: undefined,
         offState: () => {},
-        annotation: annotationOf(entry.client),
+        annotation: workspaceAnnotation(entry.client),
         reopenDelayMs: REMOTE_REOPEN_FIRST_MS,
         removed: false,
         inventory,
@@ -3336,12 +3328,12 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
           // serverId, a rename moved the display name) — re-scan first.
           scanSlots()
           if (state === 'unpaired' || state === 'revoked') {
-            applySlotAnnotation(slot, annotationOf(slot.client))
+            applySlotAnnotation(slot, workspaceAnnotation(slot.client))
             slot.merger.onRemoteDown()
             slot.controller?.abort()
             return
           }
-          applySlotAnnotation(slot, annotationOf(slot.client))
+          applySlotAnnotation(slot, workspaceAnnotation(slot.client))
           if (state === 'online') refreshViewNames()
         } catch (error) {
           log?.('client multi merge slot state handler failed on %s: %s', serverId, messageOf(error))
@@ -5405,7 +5397,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         const ws = virtualizeWorkspace(
           restored.workspace,
           { serverId, serverName: serverDisplayNameOf(serverId) ?? serverId },
-          'none',
+          workspaceAnnotation(client),
           resolveInterceptLang(options.lang),
           workspaceEpochs.get(serverId) ?? 0,
         )

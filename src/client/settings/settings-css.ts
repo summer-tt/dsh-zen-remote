@@ -17,6 +17,76 @@ export const SETTINGS_CSS = `
 [data-ds-dark-theme] .zr-session-host-glyph {
   color: var(--zr-host-dark);
 }
+.zr-workspace-host-identity {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  line-height: 20px;
+  font-size: 14px;
+}
+.zr-workspace-host-title, .zr-workspace-host-status {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.zr-workspace-host-status {
+  flex: 0 0 auto;
+  max-inline-size: 70%;
+  padding-inline: 4px;
+  border-radius: 3px;
+  background: var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-module-platform));
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+}
+.zr-workspace-host-corner {
+  position: absolute;
+  z-index: 1;
+  inset-inline-start: calc(-1 * var(--dsh-sidebar-label-gap) - 6px);
+  inset-block-start: 12px;
+  display: grid;
+  place-items: center;
+  inline-size: 10px;
+  block-size: 10px;
+  border-radius: 3px;
+  background: var(--dsw-alias-bg-module-platform);
+  box-shadow: 0 0 0 1px var(--dsw-alias-bg-module-platform);
+}
+.zr-workspace-host-accessible {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.zr-workspace-host-tooltip {
+  display: none;
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  inline-size: max-content;
+  max-inline-size: min(240px, calc(100vw - 8px));
+  overflow-wrap: anywhere;
+  padding: 3px 6px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 4px;
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-module-platform));
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  line-height: 16px;
+  pointer-events: none;
+}
+.zr-workspace-host-tooltip:popover-open { display: block; }
+@supports not selector(:popover-open) {
+  [data-workspace-row-identity]:focus-visible .zr-workspace-host-tooltip {
+    display: block;
+    position: absolute;
+    inset: auto auto 100% 0;
+    max-inline-size: 100%;
+    z-index: 3;
+  }
+}
 .zr-session-host-hover {
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;

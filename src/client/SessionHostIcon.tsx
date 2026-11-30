@@ -1,9 +1,9 @@
-import { useMemo, useSyncExternalStore, type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, useSyncExternalStore, type CSSProperties } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { getRemoteStatusStore } from '../client-data/remote-status.ts'
 import { HOST_GLYPHS } from '../client-data/host-glyphs.ts'
 import {
-  hostColorHex, hostDisplayName, isHostPresetColor, visibleSessionHostId, resolveHostStyle,
+  hostColorHex, hostDisplayName, isHostPresetColor, visibleSessionHostId, resolveHostStyle, workspaceBadgeHost,
   type HostAppearance, type HostAppearanceStore, type HostColor, type HostIcon, type HostPresetColor,
 } from '../client-data/session-host-appearance.ts'
 import { NS } from './locales.ts'
@@ -22,8 +22,8 @@ const DARK_COLORS: Record<HostPresetColor, string> = {
 export function HostGlyph({ icon, color, size, label, surface }: {
   icon: HostIcon
   color: HostColor
-  size: 14 | 16
-  label: string
+  size: 8 | 14 | 16
+  label?: string
   surface?: 'sidebar' | 'header'
 }) {
   const light = hostColorHex(color)
@@ -31,8 +31,9 @@ export function HostGlyph({ icon, color, size, label, surface }: {
   return (
     <span
       data-zr-session-host={surface}
-      role="img"
+      role={label ? 'img' : undefined}
       aria-label={label}
+      aria-hidden={label === undefined ? true : undefined}
       title={label}
       className="zr-session-host-glyph"
       style={{ '--zr-host-light': light, '--zr-host-dark': dark } as CSSProperties}
@@ -76,8 +77,115 @@ function SessionHostIcon({ appearance, sessionId, surface, t }: SessionHostIconP
   return <NamedHostGlyph hostId={hostId} config={config} surface={surface} t={t} />
 }
 
-export function SidebarSessionHostIcon(props: SessionHostIconProps) {
-  return <SessionHostIcon {...props} surface="sidebar" />
+export type SidebarSessionHostIconProps = SessionHostIconProps & PropsRuntime<'sidebar.session.row.trailing'> & {
+  workspaceIdentityActive?: { subscribe(listener: () => void): () => void; getSnapshot(): boolean }
+}
+
+const inactiveWorkspaceIdentity = { subscribe: () => () => {}, getSnapshot: () => false }
+
+export function SidebarSessionHostIcon({ workspaceGroupId, workspaceIdentityActive = inactiveWorkspaceIdentity, appearance, sessionId, t }: SidebarSessionHostIconProps) {
+  const active = useSyncExternalStore(workspaceIdentityActive.subscribe, workspaceIdentityActive.getSnapshot)
+  const config = useSyncExternalStore(appearance.subscribe, appearance.getSnapshot)
+  const hostId = visibleSessionHostId(config, sessionId, 'sidebar')
+  if (hostId === undefined) return null
+  if (active && workspaceBadgeHost(config, workspaceGroupId) === hostId && workspaceBadgeHost(config, sessionId) === hostId) return null
+  return <NamedHostGlyph hostId={hostId} config={config} surface="sidebar" t={t} />
+}
+
+export type WorkspaceHostIdentityProps = PropsLocale<typeof NS> & PropsRuntime<'sidebar.workspace.row.identity'> & {
+  appearance: HostAppearanceStore
+}
+
+export function WorkspaceHostIdentity({ appearance, workspaceId, title, originalTitle, statusLabel, t }: WorkspaceHostIdentityProps) {
+  const config = useSyncExternalStore(appearance.subscribe, appearance.getSnapshot)
+  const hostId = workspaceBadgeHost(config, workspaceId)
+  if (hostId === undefined) return null
+  return <WorkspaceHostLabel config={config} hostId={hostId} title={originalTitle ?? title} statusLabel={statusLabel} t={t} />
+}
+
+function WorkspaceHostLabel({ config, hostId, title, statusLabel, t }: {
+  config: HostAppearance; hostId: string; title: string; statusLabel?: string | undefined; t: SessionHostIconProps['t']
+}) {
+  const name = useHostName(hostId, config, t)
+  const host = t('hostAppearance.hostLabel', { host: name })
+  const anchor = useRef<HTMLSpanElement>(null)
+  const tooltip = useRef<HTMLSpanElement>(null)
+  useEffect(() => {
+    const target = anchor.current
+    const tip = tooltip.current
+    const row = target?.closest<HTMLElement>('[data-workspace-row-identity]')
+    if (!target || !tip || !row || !tip.showPopover) return
+    let hovered = false
+    let focused = row.matches(':focus-visible')
+    let dismissed = false
+    const position = () => {
+      if (!tip.matches(':popover-open')) return
+      const area = target.getBoundingClientRect()
+      const { width, height } = tip.getBoundingClientRect()
+      const viewport = document.documentElement
+      tip.style.left = `${Math.max(4, Math.min(area.left, viewport.clientWidth - width - 4))}px`
+      tip.style.top = `${area.bottom + height + 8 <= viewport.clientHeight ? area.bottom + 4 : Math.max(4, area.top - height - 4)}px`
+    }
+    const close = () => {
+      window.removeEventListener('scroll', position, true)
+      window.removeEventListener('resize', position)
+      if (tip.matches(':popover-open')) tip.hidePopover()
+    }
+    const update = () => {
+      if ((!hovered && !focused) || dismissed) {
+        close()
+        return
+      }
+      if (!tip.matches(':popover-open')) {
+        tip.showPopover()
+        window.addEventListener('scroll', position, true)
+        window.addEventListener('resize', position)
+      }
+      position()
+    }
+    const enter = (event: PointerEvent) => {
+      if (event.pointerType === 'touch') return
+      hovered = true
+      dismissed = false
+      update()
+    }
+    const leave = () => { hovered = false; update() }
+    const focus = () => { focused = row.matches(':focus-visible'); dismissed = false; update() }
+    const blur = () => { focused = false; update() }
+    const dismiss = () => { dismissed = true; update() }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' || event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) dismiss()
+    }
+    target.addEventListener('pointerenter', enter)
+    target.addEventListener('pointerleave', leave)
+    row.addEventListener('focus', focus)
+    row.addEventListener('blur', blur)
+    row.addEventListener('keydown', onKeyDown)
+    row.addEventListener('contextmenu', dismiss, true)
+    row.addEventListener('pointerdown', dismiss, true)
+    update()
+    return () => {
+      target.removeEventListener('pointerenter', enter)
+      target.removeEventListener('pointerleave', leave)
+      row.removeEventListener('focus', focus)
+      row.removeEventListener('blur', blur)
+      row.removeEventListener('keydown', onKeyDown)
+      row.removeEventListener('contextmenu', dismiss, true)
+      row.removeEventListener('pointerdown', dismiss, true)
+      close()
+    }
+  }, [host, statusLabel])
+  return (
+    <span ref={anchor} className="zr-workspace-host-identity" data-workspace-row-custom-identity="" title={typeof HTMLElement === 'undefined' || !HTMLElement.prototype.showPopover ? host : undefined}>
+      <span className="zr-workspace-host-corner" aria-hidden="true"><HostGlyph {...resolveHostStyle(config, hostId)} size={8} /></span>
+      <span className="zr-workspace-host-title">{title}</span>
+      {statusLabel && <span className="zr-workspace-host-status">{statusLabel}</span>}
+      <span className="zr-workspace-host-accessible">{host}</span>
+      <span ref={tooltip} className="zr-workspace-host-tooltip" {...{ popover: 'manual' }} aria-hidden="true">
+        {statusLabel ? `${host} · ${statusLabel}` : host}
+      </span>
+    </span>
+  )
 }
 
 export function HeaderSessionHostIcon(props: SessionHostIconProps) {

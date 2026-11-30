@@ -40,7 +40,7 @@ import { RemoteShareMenuItem } from './RemoteShareMenu.tsx'
 import { getSharesStore } from '../client-data/shares.ts'
 import { registerRemoteShareUi } from './remote-share-register.ts'
 import { RemoteStatusIcon } from './RemoteStatusIcon.tsx'
-import { SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover } from './SessionHostIcon.tsx'
+import { SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover, WorkspaceHostIdentity } from './SessionHostIcon.tsx'
 import { RemoteComposerBanner } from './RemoteComposerBanner.tsx'
 import { registerRemoteStatusUi } from './remote-status-register.ts'
 import { mountCurrentSessionReporter } from './current-session-report.ts'
@@ -130,7 +130,7 @@ export function apply(ctx: ClientContext): void {
   // 数组，否则没有该服务的环境整个界面半边都加载不了）。
   const hostAppearance = createHostAppearanceStore()
   registerSettingsPage(ctx, SettingsSection, hostAppearance)
-  registerSessionHostIcons(ctx, hostAppearance, SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover)
+  registerSessionHostIcons(ctx, hostAppearance, SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover, WorkspaceHostIdentity)
 
   // GW-10 网关配置引导「让手机连上来」：同样在桌面门之前注册——桌面端 App
   // 正是主服务端，wizard 恰好是它最有用的入口。部件自身三重门控：subject

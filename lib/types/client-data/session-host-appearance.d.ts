@@ -28,6 +28,8 @@ export declare function hostColorHex(color: HostColor): HostHexColor;
 export declare function allocateHostColor(icon: HostIcon, used: Iterable<HostStyle>, customColors?: readonly HostHexColor[], random?: () => number): HostColor;
 export declare function isSessionHostId(id: string): boolean;
 export declare function parseHostAppearance(value: unknown): HostAppearance;
+/** Share the heading and Session row's decision about which Host is represented. */
+export declare function workspaceBadgeHost(config: HostAppearance, workspaceId: string | undefined): string | undefined;
 export declare function visibleSessionHostId(config: HostAppearance, sessionId: string, surface: 'sidebar' | 'header', blank?: boolean): string | undefined;
 export declare function resolveHostStyle(config: HostAppearance, hostId: string): Required<Pick<HostStyle, 'color' | 'icon'>>;
 export declare function hostDisplayName(hostId: string, status: RemoteStatusView | undefined, localName: string, config?: HostAppearance): string;
