@@ -1506,6 +1506,35 @@ test('T75: first serving period hydrates rows silently, reconnect delivers real 
   await iterator.return?.(undefined)
 })
 
+test('T75: reconnect repairs missed activity and leaves unchanged or older timestamps alone', async () => {
+  const relay = offlineRelayWithRows()
+  const { iterator, localGate } = await openMergedEvents(relay)
+  localGate.push(READY)
+  await readSome(iterator, 1)
+  relay.transition('online')
+  await readSome(iterator, 3)
+
+  const id = toVirtual(SERVER_ID, 'session-shared')
+  const reconnect = async (updatedAt, count) => {
+    relay.transition('offline')
+    relay.invokeValues['session/list'] = { items: [{ ...T75_ROWS[0], updatedAt }, T75_ROWS[1]] }
+    relay.transition('online')
+    return readSome(iterator, count)
+  }
+  assert.deepEqual(await reconnect(20, 2), [
+    { type: 'emit', event: 'llm/adapters-updated', args: [] },
+    { type: 'emit', event: 'api-session/activity', args: [id, 20] },
+  ])
+  for (const time of [20, 5]) {
+    const [refresh] = await reconnect(time, 1)
+    assert.equal(refresh.event, 'llm/adapters-updated')
+    await new Promise(resolve => setImmediate(resolve))
+    localGate.push({ type: 'emit', event: 'test/sentinel', args: [] })
+    assert.equal((await readSome(iterator, 1))[0].event, 'test/sentinel')
+  }
+  await iterator.return?.(undefined)
+})
+
 test('T75: a session absent from a complete reconnect list gets a fresh baseline when shared again', async () => {
   const relay = offlineRelayWithRows()
   const { iterator, localGate } = await openMergedEvents(relay)

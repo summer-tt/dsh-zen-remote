@@ -2412,11 +2412,17 @@ interface RemoteRunningSnapshot {
   readonly complete: boolean
 }
 
+function rememberRemoteActivity(activity: Map<string, number>, id: string, updatedAt: unknown): boolean {
+  if (typeof updatedAt !== 'number' || !Number.isFinite(updatedAt) || updatedAt <= (activity.get(id) ?? 0)) return false
+  activity.set(id, updatedAt)
+  return true
+}
+
 function reconcileRemoteRunning(
   value: unknown, serverId: string, seq: number,
   snapshots: Map<string, RemoteRunningSnapshot>,
   delivered: Map<string, boolean>, live: Map<string, boolean>, liveSeq: Map<string, number>,
-  announced: Map<string, number>, push: (frame: unknown) => void,
+  announced: Map<string, number>, activity: Map<string, number>, push: (frame: unknown) => void,
 ): void {
   if (!isPlainObject(value) || !Array.isArray(value.items)) return
   const running = new Map<string, boolean>()
@@ -2424,6 +2430,9 @@ function reconcileRemoteRunning(
     if (!isPlainObject(row) || typeof row.sessionId !== 'string' || row.sessionId === '') continue
     const id = toVirtual(serverId, row.sessionId)
     running.set(id, row.running === true)
+    if (rememberRemoteActivity(activity, id, row.updatedAt) && announced.has(id)) {
+      push({ type: 'emit', event: 'api-session/activity', args: [id, row.updatedAt] })
+    }
     if ((liveSeq.get(id) ?? 0) > seq) continue
     const previous = delivered.get(id)
     const next = row.running === true
@@ -2441,6 +2450,7 @@ function reconcileRemoteRunning(
     delivered.delete(id)
     live.delete(id)
     liveSeq.delete(id)
+    activity.delete(id)
     if (announced.delete(id)) push({ type: 'emit', event: 'api-session/removed', args: [id] })
   }
 }
@@ -2536,6 +2546,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
   // The DSH client treats an idle status event before roster hydration as a
   // completion. Only announce a snapshot's idle flag after known running.
   const deliveredRunning = new Map<string, boolean>()
+  const activity = new Map<string, number>()
   // A later status pull can finish before an older summary pull. Keep its
   // flags for the initial added frames as well as already delivered rows.
   const statusSnapshots = new Map<string, RemoteRunningSnapshot>()
@@ -2604,12 +2615,17 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
           const alreadyAnnounced = announced.has(rowId)
           announced.set(rowId, summarySeq)
           if (alreadyAnnounced) continue
+          rememberRemoteActivity(activity, rowId, row.updatedAt)
+          const updatedAt = activity.get(rowId) ?? row.updatedAt
           const running = newerRunning ?? latestLiveStatus.get(rowId)
           deliveredRunning.set(rowId, running ?? row.running === true)
           // Publish the reconciled flag in the summary itself. Announcing a
           // stale flag and correcting it afterwards can fake a completion.
-          channel.push(running === undefined || running === row.running ? frame
-            : { type: 'emit', event: 'api-session/added', args: [{ ...row, running }] })
+          channel.push({ type: 'emit', event: 'api-session/added', args: [{
+            ...row,
+            ...(running === undefined ? {} : { running }),
+            ...(updatedAt === undefined ? {} : { updatedAt }),
+          }] })
         }
         // T65-fix ask bookkeeping: a returned id is announced and done; an
         // id the server did NOT return either exhausts its attempts or
@@ -2691,7 +2707,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         if (!alive) return
         if (relay.state === 'online' && relayIdentityOf(relay)?.serverId === identity.serverId && !pendingStatusSync) {
           reconcileRemoteRunning(value, identity.serverId, startSeq, statusSnapshots, deliveredRunning,
-            latestLiveStatus, liveStatusSeq, announced, channel.push)
+            latestLiveStatus, liveStatusSeq, announced, activity, channel.push)
         }
         // The serving period that queued mid-fetch is still unserved by THIS
         // round (its snapshot predates it) — its own round runs now.
@@ -2760,6 +2776,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         // A new pairing must establish its own status baseline.
         announced.clear()
         deliveredRunning.clear()
+        activity.clear()
         latestLiveStatus.clear()
         liveStatusSeq.clear()
         statusSnapshots.clear()
@@ -2916,6 +2933,13 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
                 latestLiveStatus.set(virtualId, running)
                 deliveredRunning.set(virtualId, running)
                 if (!announced.has(virtualId)) handleForwardedBatch([virtualId])
+              }
+            }
+            if (isPlainObject(rewritten) && rewritten.type === 'emit' && Array.isArray(rewritten.args)) {
+              const [id, updatedAt] = rewritten.args
+              if (typeof id === 'string') {
+                if (rewritten.event === 'api-session/activity') rememberRemoteActivity(activity, id, updatedAt)
+                else if (rewritten.event === 'api-session/removed') activity.delete(id)
               }
             }
             // The orphan-close bookkeeping rides the two id-carrying frame
@@ -4003,6 +4027,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   // The DSH client treats an idle status event before roster hydration as a
   // completion. Only announce a snapshot's idle flag after known running.
   const deliveredRunning = new Map<string, boolean>()
+  const activity = new Map<string, number>()
   // A later status pull can finish before an older summary pull. Keep its
   // flags for the initial added frames as well as already delivered rows.
   const statusSnapshots = new Map<string, RemoteRunningSnapshot>()
@@ -4107,10 +4132,15 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
           const alreadyAnnounced = announced.has(rowId)
           announced.set(rowId, summarySeq)
           if (alreadyAnnounced) continue
+          rememberRemoteActivity(activity, rowId, row.updatedAt)
+          const updatedAt = activity.get(rowId) ?? row.updatedAt
           const running = newerRunning ?? latestLiveStatus.get(rowId)
           deliveredRunning.set(rowId, running ?? row.running === true)
-          channel.push(running === undefined || running === row.running ? frame
-            : { type: 'emit', event: 'api-session/added', args: [{ ...row, running }] })
+          channel.push({ type: 'emit', event: 'api-session/added', args: [{
+            ...row,
+            ...(running === undefined ? {} : { running }),
+            ...(updatedAt === undefined ? {} : { updatedAt }),
+          }] })
         }
         for (const id of result.round.ids) {
           if (returned.has(id)) {
@@ -4155,7 +4185,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         if (!alive || slot.removed || slots.get(slot.serverId) !== slot) return
         if (slot.client.state === 'online' && !slot.statusPending) {
           reconcileRemoteRunning(value, slot.serverId, startSeq, statusSnapshots, deliveredRunning,
-            latestLiveStatus, liveStatusSeq, announced, channel.push)
+            latestLiveStatus, liveStatusSeq, announced, activity, channel.push)
           for (const id of statusSnapshots.get(slot.serverId)?.running.keys() ?? []) noteSessionSeen(id)
         }
         if (slot.statusPending) {
@@ -4472,6 +4502,13 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
                 if (!announced.has(virtualId)) handleForwardedBatch([virtualId])
               }
             }
+            if (isPlainObject(rewritten) && rewritten.type === 'emit' && Array.isArray(rewritten.args)) {
+              const [id, updatedAt] = rewritten.args
+              if (typeof id === 'string') {
+                if (rewritten.event === 'api-session/activity') rememberRemoteActivity(activity, id, updatedAt)
+                else if (rewritten.event === 'api-session/removed') activity.delete(id)
+              }
+            }
             const eventId =
               isPlainObject(rewritten) && typeof rewritten.eventId === 'string' ? rewritten.eventId : undefined
             if (eventId !== undefined) {
@@ -4575,6 +4612,9 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     }
     for (const id of deliveredRunning.keys()) {
       if (belongsHere(id)) deliveredRunning.delete(id)
+    }
+    for (const id of activity.keys()) {
+      if (belongsHere(id)) activity.delete(id)
     }
     for (const id of liveStatusSeq.keys()) {
       if (belongsHere(id)) liveStatusSeq.delete(id)
