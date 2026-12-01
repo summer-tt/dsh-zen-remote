@@ -866,6 +866,77 @@ test('the specialized relay lookup checks device authentication and cancels on d
   assert.deepEqual(await invoke(), { status: 200, body: { ok: true, value: candidates } })
 })
 
+test('draft external references cross the authenticated routes with the selected Host workspace', async (t) => {
+  if (!process.env.DSH_AT_ENHANCEMENT_ENTRY || !process.env.DSH_INSTALL_DIR) return t.skip('requires the built enhancement plugin and DSH installation')
+  const plugin = await import(pathToFileURL(process.env.DSH_AT_ENHANCEMENT_ENTRY).href)
+  const { Context } = await import('@deepseek-ai/cordis')
+  const { directory, workspace, services } = await fixture(t)
+  const root = await realpath(directory)
+  workspace.path = join(root, 'data workspace')
+  const outside = join(root, 'outside')
+  await mkdir(workspace.path)
+  await mkdir(outside)
+  await mkdir(join(workspace.path, 'node_modules'))
+  await writeFile(join(workspace.path, 'node_modules', 'ignored.txt'), '')
+  await writeFile(join(workspace.path, 'inside.txt'), '')
+  await writeFile(join(outside, 'private.txt'), '')
+  const ctx = new Context()
+  const controls = new Map()
+  const previousHome = process.env.HOME
+  process.env.HOME = root
+  t.after(() => { if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome })
+  ctx.provide('webServer', { register(route) { controls.set(route.path, route.handler); return () => {} } })
+  ctx.provide('profileContext', { dir: root })
+  ctx.plugin({ ...plugin, inject: ['webServer', 'profileContext'] }, { enabled: true })
+  const getExternal = () => ctx.reflect.get('draftExternalFileReferences')
+  await waitUntil(() => getExternal() !== undefined)
+  const entrypoint = join(process.env.DSH_INSTALL_DIR, 'lib/bin.js')
+  const lookup = remote => createDraftFileCandidates(() => services.workspaceRegistry, entrypoint, getExternal, remote)
+  const secret = 'd'.repeat(64)
+  const headers = { 'x-zen-remote-secret': secret, 'x-zen-remote-via': 'gateway',
+    'x-zen-remote-role': 'desktop-client', 'x-zen-remote-device': 'paired-device' }
+  const origin = await listenForDraftRequests(t, createRelayHandler({ secret,
+    store: createShareStore({ file: join(root, 'shares.json'), idleHours: 48 }),
+    serverInfo: { serverId: 'aaaaaaaa', serverName: () => 'isolated', dshVersion: 'test' },
+    gateway: { invoke() { assert.fail('used an Agent-scoped endpoint') } },
+    listDraftFileCandidates: lookup(true),
+  }))
+  const relay = { state: 'online', handshakeInfo: { serverId: 'aaaaaaaa' }, subscribe: () => () => {},
+    async invoke(namespace, method, args, signal) {
+      const { body } = await postDraftLookup(origin + '/_dsh/zen-remote/relay/v1/invoke', { namespace, method, args }, headers, signal)
+      if (!body.ok) throw new RelayError(body.error.code)
+      return body.value
+    },
+  }
+  const frontend = await listenForDraftRequests(t, createNewConversationRoute({
+    admit: req => req.headers['x-test-denied'] ? { rejection: 403 } : { peer: {} },
+    getPool: () => ({ getByServerId: () => ({ client: relay }), isVirtual: () => false }),
+    getRecentHost: () => 'local', saveRecentHost: () => assert.fail('saved preference'),
+    submitLocal: () => assert.fail('created a session'), onRemoteCreated: () => assert.fail('published a session'),
+    listLocalDraftFileCandidates: lookup(false),
+  }))
+  const post = (hostId, query, auth) => postDraftLookup(frontend + NEW_CONVERSATION_ROUTE,
+    { hostId, fileCandidates: { workspaceId: request.workspaceId, query } }, auth)
+  const local = (query, auth) => post('local', query, auth)
+  const remote = query => post('aaaaaaaa', query)
+  const value = async promise => {
+    const { body } = await promise
+    assert.equal(body.ok, true, JSON.stringify(body))
+    return body.value
+  }
+  assert.equal((await local(outside + '/', { 'x-test-denied': 'true' })).status, 403)
+  assert.deepEqual(await value(local(outside + '/')), [{ path: join(outside, 'private.txt'), kind: 'file', external: true }])
+  assert.deepEqual(await value(remote(outside + '/')), [])
+  assert.deepEqual(await value(remote('~/')), [{ path: workspace.path, kind: 'directory', external: true, browseOnly: true }])
+  assert.deepEqual(await value(remote(root + '/data')), [{ path: workspace.path, kind: 'directory', external: true, browseOnly: true }])
+  assert.deepEqual(await value(remote(workspace.path + '/')), [{ path: join(workspace.path, 'inside.txt'), kind: 'file', external: true }])
+  const config = await listenForDraftRequests(t, async (req, res) => controls.get('/_dsh/at-enhancement/config')(req, res))
+  assert.equal((await postDraftLookup(config, { enabled: false })).status, 200)
+  assert.deepEqual(await value(local(outside + '/')), [])
+  assert.deepEqual(await value(remote('~/')), [])
+  assert.deepEqual(await value(remote(workspace.path + '/')), [{ path: 'inside.txt', kind: 'file' }])
+})
+
 test('draft skills use the trusted Core catalog and return only names and scopes', async () => {
   const rows = [
     { name: 'global-skill', scope: 'user', path: '/private', description: 'private description', content: 'private skill' },

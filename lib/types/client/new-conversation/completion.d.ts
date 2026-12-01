@@ -7,6 +7,7 @@ export interface DraftCompletionSession {
 export interface DraftFileCandidate {
     readonly path: string;
     readonly kind: 'file' | 'directory';
+    readonly browseOnly?: true;
 }
 export interface DraftCompletionToken {
     readonly trigger: '@' | '/';

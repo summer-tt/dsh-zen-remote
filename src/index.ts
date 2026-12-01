@@ -890,9 +890,10 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     get: getHostService,
     journalDirectory: join(home, 'zen-remote-new-conversations'),
   })
-  const listDraftFileCandidates = createDraftFileCandidates(
-    () => getHostService('workspaceRegistry') as ReturnType<Parameters<typeof createDraftFileCandidates>[0]>,
-  )
+  const getWorkspaceRegistry = () => getHostService('workspaceRegistry') as ReturnType<Parameters<typeof createDraftFileCandidates>[0]>
+  const getDraftExternalFiles = () => getHostService('draftExternalFileReferences')
+  const listLocalDraftFileCandidates = createDraftFileCandidates(getWorkspaceRegistry, undefined, getDraftExternalFiles)
+  const listDraftFileCandidates = createDraftFileCandidates(getWorkspaceRegistry, undefined, getDraftExternalFiles, true)
   const listDraftSkillCandidates = createDraftSkillCandidates(() => getHostService('sessionSkillCatalog'))
   let publishNewRemoteSession = (_sessionId: string): void => {}
   let submitLocalConversation: Parameters<typeof createNewConversationRoute>[0]['submitLocal'] =
@@ -915,7 +916,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         },
         saveRecentHost: hostId => saveRecentConversationHost(ctx as unknown as Parameters<typeof saveRecentConversationHost>[0], hostId),
         submitLocal: request => submitLocalConversation(request),
-        listLocalDraftFileCandidates: listDraftFileCandidates,
+        listLocalDraftFileCandidates,
         listLocalDraftSkillCandidates: listDraftSkillCandidates,
         describeLocalModelControls: address => newConversation.describeModelControls(address),
         onRemoteCreated: sessionId => publishNewRemoteSession(sessionId),

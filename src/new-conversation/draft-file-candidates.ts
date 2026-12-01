@@ -18,9 +18,19 @@ export interface DraftFileCandidatesRequest {
 export interface DraftFileCandidate {
   readonly path: string
   readonly kind: 'file' | 'directory'
+  readonly external?: true
+  readonly browseOnly?: true
 }
 
 export type ListDraftFileCandidates = (request: DraftFileCandidatesRequest, signal: AbortSignal) => Promise<readonly DraftFileCandidate[]>
+
+interface DraftExternalFileReferences {
+  list(query: string, signal: AbortSignal, workspace?: { readonly root: string; readonly excludedDirectories: readonly string[] }): Promise<readonly DraftFileCandidate[] | undefined>
+}
+
+function isExternalQuery(query: string): boolean {
+  return query === '~' || query.startsWith('~/') || query.startsWith('/')
+}
 
 interface WorkspaceRegistry {
   get(id: string): { readonly path: string } | undefined
@@ -59,7 +69,7 @@ export function parseDraftFileCandidatesRequest(input: unknown): DraftFileCandid
   return { workspaceId: input.workspaceId, query: input.query }
 }
 
-export function draftFileCandidateRows(input: unknown): readonly DraftFileCandidate[] {
+export function draftFileCandidateRows(input: unknown, query = ''): readonly DraftFileCandidate[] {
   if (!Array.isArray(input)) throw new NewConversationError(502, 'invalid-reply', 'The selected Host returned invalid draft file candidates')
   const rows: DraftFileCandidate[] = []
   for (const row of input as readonly unknown[]) {
@@ -67,15 +77,19 @@ export function draftFileCandidateRows(input: unknown): readonly DraftFileCandid
       throw new NewConversationError(502, 'invalid-reply', 'The selected Host returned an invalid draft file candidate')
     }
     if (row.path === '' || Buffer.byteLength(row.path, 'utf8') > MAX_PATH_BYTES
-      || UNINSERTABLE_MENTION_CHARACTERS.test(row.path) || !isWorkspaceRelative(row.path)) continue
-    rows.push({ path: row.path, kind: row.kind })
+      || UNINSERTABLE_MENTION_CHARACTERS.test(row.path)) continue
+    const absolute = row.path.startsWith('/') && !row.path.startsWith('//') && !row.path.endsWith('/') && !row.path.includes('\\')
+      && !row.path.split('/').some(segment => segment === '.' || segment === '..')
+    if (!isWorkspaceRelative(row.path) && !(absolute && row.external === true && isExternalQuery(query))) continue
+    if (row.browseOnly === true && (!absolute || row.kind !== 'directory')) continue
+    rows.push({ path: row.path, kind: row.kind, ...(absolute ? { external: true } : {}), ...(row.browseOnly === true ? { browseOnly: true } : {}) })
     if (rows.length === MAX_RESULTS) break
   }
   return rows
 }
 
 /** Resolve the public search exports from the launched DSH, as for model selection. */
-async function loadWorkspaceFileSearch(entrypoint: string | undefined): Promise<(root: string) => FileSearch> {
+async function loadWorkspaceFileSearch(entrypoint: string | undefined): Promise<{ makeSearch(root: string): FileSearch; excludedDirectories: readonly string[] }> {
   try {
     if (!entrypoint) throw new Error('DSH entry point is unavailable')
     const anchor = createRequire(pathToFileURL(await realpath(entrypoint)))
@@ -104,7 +118,7 @@ async function loadWorkspaceFileSearch(entrypoint: string | undefined): Promise<
       || !Array.isArray(excludedDirectories) || excludedDirectories.some(name => typeof name !== 'string')) {
       throw new Error('The active DSH does not expose the workspace file search API')
     }
-    return root => new WorkspaceFileSearch(root, { maxResults, maxEntries, excludedDirectories })
+    return { makeSearch: root => new WorkspaceFileSearch(root, { maxResults, maxEntries, excludedDirectories }), excludedDirectories }
   } catch (cause) {
     throw draftFileCandidatesUnsupported(cause)
   }
@@ -113,6 +127,8 @@ async function loadWorkspaceFileSearch(entrypoint: string | undefined): Promise<
 export function createDraftFileCandidates(
   getRegistry: () => WorkspaceRegistry | undefined,
   entrypoint = process.argv[1],
+  getExternal?: () => unknown,
+  remote = false,
 ): ListDraftFileCandidates {
   let implementation: ReturnType<typeof loadWorkspaceFileSearch> | undefined
   return async ({ workspaceId, query }, signal) => {
@@ -125,6 +141,24 @@ export function createDraftFileCandidates(
     const stillRegistered = async () => {
       // WorkspaceRegistry stores fs.realpath's canonical spelling, including on macOS.
       return await realpath(root).catch(() => undefined) === root && getRegistry()?.get(workspaceId)?.path === root
+    }
+    const external = isExternalQuery(query) ? getExternal?.() as DraftExternalFileReferences | undefined : undefined
+    if (typeof external?.list === 'function') {
+      const workspace = remote ? { root, excludedDirectories: (await (implementation ??= loadWorkspaceFileSearch(entrypoint))).excludedDirectories } : undefined
+      if (!await stillRegistered()) throw missing()
+      signal.throwIfAborted()
+      const rows = await external.list(query, signal, workspace)
+      signal.throwIfAborted()
+      if (!await stillRegistered()) throw missing()
+      signal.throwIfAborted()
+      if (rows?.length) {
+        const candidates = draftFileCandidateRows(rows.map(row => ({ ...row, external: true })), query)
+        if (!remote) return candidates
+        const displayRoot = root.replaceAll('\\', '/')
+        return candidates.filter(row => row.browseOnly === true
+          ? displayRoot === row.path || displayRoot.startsWith(`${row.path}/`)
+          : isAbsolute(row.path) && isWorkspaceRelative(relative(root, row.path)))
+      }
     }
     const normalized = query.replaceAll('\\', '/')
     const absolute = isAbsolute(normalized)
@@ -140,7 +174,7 @@ export function createDraftFileCandidates(
         : within === '' ? '' : normalized.endsWith('/') ? prefix : `./${within}`
     } else if (!isWorkspaceRelative(query)) return []
 
-    const makeSearch = await (implementation ??= loadWorkspaceFileSearch(entrypoint))
+    const { makeSearch } = await (implementation ??= loadWorkspaceFileSearch(entrypoint))
     signal.throwIfAborted()
     if (!await stillRegistered()) throw missing()
     signal.throwIfAborted()

@@ -17,6 +17,7 @@ const copy = (zh: boolean) => zh ? {
   model: '模型', modelDescription: '选择新会话使用的模型', commands: '命令', suggestions: '补全建议',
   files: '文件与文件夹', sessions: '会话', drill: '进入文件夹', loading: '正在搜索文件…',
   chooseWorkspace: '选择工作区后即可搜索文件。', fileError: '无法搜索所选工作区的文件。', empty: '没有匹配的引用。',
+  remotePathEmpty: '没有匹配的路径。远端草稿只可浏览所选工作区。',
   offline: '主机离线，恢复连接后可搜索文件。',
   remoteSessions: '发送首条消息后，可在远程会话中引用已共享的会话。',
   remoteSessionsOffline: 'Host 恢复连接后可搜索已共享的会话。',
@@ -29,6 +30,7 @@ const copy = (zh: boolean) => zh ? {
   model: 'Model', modelDescription: 'Choose a model for the new session', commands: 'Commands', suggestions: 'Completion suggestions',
   files: 'Files & folders', sessions: 'Sessions', drill: 'Open folder', loading: 'Searching files…',
   chooseWorkspace: 'Choose a workspace to search its files.', fileError: 'Could not search files in this workspace.', empty: 'No matching references.',
+  remotePathEmpty: 'No matching paths. Remote drafts can browse only the selected workspace.',
   offline: 'The host is offline. File search will resume when it reconnects.',
   remoteSessions: 'After sending the first message, you can cite shared sessions in the remote conversation.',
   remoteSessionsOffline: 'Shared session search will resume when the host reconnects.',
@@ -50,7 +52,7 @@ type Row = {
   | { readonly kind: 'model' }
   | { readonly kind: 'attach' }
   | { readonly kind: 'skill'; readonly name: string }
-  | { readonly kind: 'file' | 'folder' | 'session'; readonly mention: string; readonly drill?: string }
+  | { readonly kind: 'file' | 'folder' | 'session'; readonly mention: string; readonly drill?: string; readonly browseOnly?: true }
 )
 
 interface EditorSnapshot {
@@ -84,6 +86,7 @@ function fileRows(rows: readonly DraftFileCandidate[], token: DraftCompletionTok
       label: candidate.path.slice(slash + 1) + (directory ? '/' : ''),
       ...(slash < 0 ? {} : { description: candidate.path.slice(0, slash) }), mention,
       ...(drill === undefined ? {} : { drill }),
+      ...(candidate.browseOnly === true ? { browseOnly: true } : {}),
     }]
   })
 }
@@ -197,7 +200,7 @@ export function useDraftCompletion(
       if (rows.length === 0 && sessionCommands.length === 0) statuses.push(words.noCommands)
     }
   } else if (token?.trigger === '@') {
-    const availability = !token.quoted && !/[\\/]/u.test(query)
+    const availability = !token.quoted && query !== '~' && !/[\\/]/u.test(query)
       ? draftSessionReferenceAvailability(view.directory, target.hostId) : undefined
     if (target.workspaceId === undefined) statuses.push(words.chooseWorkspace)
     else if (!online) statuses.push(availability === 'offline' ? words.remoteReferencesOffline : words.offline)
@@ -222,7 +225,10 @@ export function useDraftCompletion(
           ...(description === undefined ? {} : { description }), mention: formatDraftSessionMention(session) })
       }
     }
-    if (rows.length === 0 && statuses.length === 0) statuses.push(words.empty)
+    if (rows.length === 0 && statuses.length === 0) {
+      const remotePath = target.hostId !== LOCAL_HOST && (query.startsWith('/') || query === '~' || query.startsWith('~/'))
+      statuses.push(remotePath ? words.remotePathEmpty : words.empty)
+    }
   }
 
   const exactQuery = query.toLowerCase()
@@ -243,7 +249,7 @@ export function useDraftCompletion(
     const live = editor.current?.read()
     if (active === null || token === null || composing.current || live?.focused !== true
       || live.text !== active.text || live.start !== active.caret || live.end !== active.caret) return false
-    const descent = drill && row.kind === 'folder' ? row.drill : undefined
+    const descent = row.kind === 'folder' && (drill || row.browseOnly === true) ? row.drill : undefined
     const action = row.kind === 'attach' || row.kind === 'model'
     const next = row.kind === 'skill'
       ? replaceDraftSkill(active.text, token, row.name)

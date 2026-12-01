@@ -7,6 +7,8 @@ export interface DraftFileCandidatesRequest {
 export interface DraftFileCandidate {
     readonly path: string;
     readonly kind: 'file' | 'directory';
+    readonly external?: true;
+    readonly browseOnly?: true;
 }
 export type ListDraftFileCandidates = (request: DraftFileCandidatesRequest, signal: AbortSignal) => Promise<readonly DraftFileCandidate[]>;
 interface WorkspaceRegistry {
@@ -16,7 +18,7 @@ interface WorkspaceRegistry {
 }
 export declare function draftFileCandidatesUnsupported(cause?: unknown): NewConversationError;
 export declare function parseDraftFileCandidatesRequest(input: unknown): DraftFileCandidatesRequest;
-export declare function draftFileCandidateRows(input: unknown): readonly DraftFileCandidate[];
-export declare function createDraftFileCandidates(getRegistry: () => WorkspaceRegistry | undefined, entrypoint?: string): ListDraftFileCandidates;
+export declare function draftFileCandidateRows(input: unknown, query?: string): readonly DraftFileCandidate[];
+export declare function createDraftFileCandidates(getRegistry: () => WorkspaceRegistry | undefined, entrypoint?: string, getExternal?: () => unknown, remote?: boolean): ListDraftFileCandidates;
 export {};
 //# sourceMappingURL=draft-file-candidates.d.ts.map

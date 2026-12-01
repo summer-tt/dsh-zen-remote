@@ -314,6 +314,22 @@ test('an @-prefixed absolute path picks a portable reference to a file in the se
   }
 })
 
+test('absolute and home candidates serialize next to a Session reference', () => {
+  const reference = formatDraftSessionMention({ id: 'zr~aaaaaaaa~remote', label: '另一条会话' })
+  for (const query of ['@/data', '@~/']) {
+    for (const [before, after] of [[`${reference} `, ''], ['', ` ${reference}`]]) {
+      const text = before + query + after
+      const token = detectDraftCompletion(text, before.length + query.length)
+      const path = { path: '/data/space name', kind: 'directory' }
+      const drilled = replaceDraftCompletion(text, token, formatDraftFileMention(path, token.quoted, true))
+      assert.equal(drilled.text, `${before}@"/data/space name/${after}`)
+      assert.equal(detectDraftCompletion(drilled.text, drilled.caret).query, '/data/space name/')
+      const complete = replaceDraftCompletion(text, token, formatDraftFileMention({ path: '/data/file.txt', kind: 'file' }, token.quoted), true)
+      assert.equal(complete.text, `${before}@/data/file.txt${after || ' '}`)
+    }
+  }
+})
+
 test('draft completion replaces only the trigger span with native path and Session reference text', () => {
   const text = 'see @fo later'
   const token = detectDraftCompletion(text, 7)
