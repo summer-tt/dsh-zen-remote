@@ -234,6 +234,7 @@ export interface RelayHandshake {
   supportsCreateDraftImages?: true
   supportsDraftSessionReferences?: true
   supportsDraftModelControls?: true
+  supportsDraftPermissions?: true
   supportsWorkspaceAdd?: true
   supportsVerifiedHistoryWindow?: true
   supportsExpectedPromptTurn?: true
@@ -1663,6 +1664,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         ...(payload.supportsCreateDraft === true ? { supportsCreateDraft: true } : {}),
         ...(payload.supportsCreateDraftImages === true ? { supportsCreateDraftImages: true } : {}),
         ...(payload.supportsDraftSessionReferences === true ? { supportsDraftSessionReferences: true } : {}),
+        ...(payload.supportsDraftPermissions === true ? { supportsDraftPermissions: true } : {}),
         ...(payload.supportsDraftModelControls === true ? { supportsDraftModelControls: true } : {}),
         ...(payload.supportsWorkspaceAdd === true ? { supportsWorkspaceAdd: true } : {}),
         ...(payload.supportsVerifiedHistoryWindow === true ? { supportsVerifiedHistoryWindow: true } : {}),

@@ -14,6 +14,7 @@ import type { DraftSkillCandidate } from '../client-data/draft-skills.ts'
 import type { DraftImagePart } from '../client-data/draft-images.ts'
 import { parseDraftControlSelection, parseDraftModelControls, type DraftControlSelection, type DraftModelControls } from '../new-conversation/model-controls.ts'
 import { NewConversationTrigger } from './new-conversation/NewConversationTrigger.tsx'
+import type { DraftPermissionOption } from './new-conversation/DraftPermissionPicker.tsx'
 import { NEW_CONVERSATION_PANEL_ID, registerNewConversation, type NativeDraftNavigation } from './new-conversation/register.ts'
 
 const CREATE = '/_dsh/zen-remote/new-conversation'
@@ -37,6 +38,7 @@ interface StoredSubmission {
   modelControls?: DraftControlSelection
   clientTimeZone: string
   agentPreset?: string
+  permissionPreset?: string
   creationRequestId: string
   requestId: string
   imageIds?: readonly string[]
@@ -49,6 +51,11 @@ const modeNames: Record<string, readonly [string, string]> = {
 }
 interface Catalog { default: ModelSelection | null; groups: readonly { id: string; name: string; models: readonly { id: string; name?: string }[] }[]; routableProviders?: readonly string[] }
 interface ControlsRequest { key: string; controller: AbortController; value?: DraftModelControls }
+interface PermissionCatalogRequest {
+  generation: number
+  controller: AbortController
+  options?: readonly DraftPermissionOption[]
+}
 interface PickerProps {
   hostId: string; catalog: Catalog | null; selection: ModelSelection | null
   onSelect(model: ModelSelection): void; openerRef: { current: (() => void) | null }
@@ -75,6 +82,7 @@ const rejectedBeforeCreation = new Set([
   'bad-request', 'body-too-large', 'origin-rejected', 'remote-mismatch', 'remote-unsupported',
   'references-require-session', 'draft-reference-not-shared', 'workspace-not-found', 'model-unavailable', 'draft-images-unsupported',
   'draft-model-controls-rejected', 'draft-model-controls-unsupported', 'preset-unavailable',
+  'draft-permissions-unsupported',
 ])
 
 async function call<T>(url: string, input?: unknown, signal?: AbortSignal): Promise<T> {
@@ -184,6 +192,11 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
   let presetRows: readonly Preset[] = []
   let chosenPreset: string | undefined
   let presetHost: string | undefined
+  let permissionCatalog: PermissionCatalogRequest | undefined
+  let permissionPreset: string | undefined
+  let fileTargetGeneration = target.state.getSnapshot().generation
+  let fileCandidatesRevision = 0
+  let fileCandidatesScope = new AbortController()
   let favorites: Favorite[] = []
   let selection: ModelSelection | null = null
   let controlsRequest: ControlsRequest | undefined
@@ -235,6 +248,51 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       request.value = value
       publish()
     }).catch(() => { /* Older Hosts and missing capabilities leave native model selection available. */ })
+  }
+
+  function invalidateFileCandidates(): void {
+    fileCandidatesScope.abort()
+    fileCandidatesScope = new AbortController()
+    fileCandidatesRevision++
+  }
+
+  function selectPermission(value: string | undefined): void {
+    if (permissionPreset === value) return
+    permissionPreset = value
+    invalidateFileCandidates()
+  }
+
+  function loadPermissionCatalog(force = false): void {
+    const { hostId, workspaceId, generation } = target.state.getSnapshot()
+    const available = !disposed && isOpen() && hostId !== 'local' && workspaceId !== undefined
+      && directory.getSnapshot().phase === 'ready'
+      && hosts.some(host => host.hostId === hostId && host.state === 'online' && host.supportsCreateDraft === true)
+    if (available && !force && permissionCatalog?.generation === generation) return
+    permissionCatalog?.controller.abort()
+    permissionCatalog = undefined
+    if (!available) return
+    const controller = new AbortController()
+    const request: PermissionCatalogRequest = { generation, controller }
+    permissionCatalog = request
+    void call<{ options: readonly DraftPermissionOption[] }>(CREATE, {
+      hostId, permissionCatalog: { workspaceId },
+    }, controller.signal).then(result => {
+      if (permissionCatalog !== request) return
+      request.options = Array.isArray(result?.options) ? result.options : []
+      publish()
+    }, () => {
+      if (permissionCatalog !== request) return
+      // Older Hosts and configurations with no grant keep the compatibility path.
+      request.options = []
+      publish()
+    })
+  }
+
+  function closeDraftRequests(): void {
+    loadModelControls()
+    loadPermissionCatalog()
+    permissionPreset = undefined
+    invalidateFileCandidates()
   }
 
   let completionCache: {
@@ -335,6 +393,10 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       mainSessionId: mainSession(), images, completionSessions: completionCache.rows,
       ...(imageFailure === undefined ? {} : { imageFailure }),
       imageSubmitUnavailable: state.hostId !== 'local' && host?.state === 'online' && host.supportsCreateDraftImages !== true,
+      permissionOptions: permissionCatalog?.options,
+      permissionLoading: permissionCatalog !== undefined && permissionCatalog.options === undefined,
+      permissionPreset: pending === null ? permissionPreset : pending.permissionPreset,
+      fileCandidatesRevision,
       pendingSubmission: pending !== null,
       pendingImages: pending?.imageIds !== undefined,
       submitting: inFlight.has(key) }
@@ -342,6 +404,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
   const publish = () => {
     if (disposed) return
     loadModelControls()
+    loadPermissionCatalog()
     const current = snap()
     view.set(current)
     label.set(current.copy.title)
@@ -459,6 +522,11 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
 
   function targetChanged() {
     const state = target.state.getSnapshot()
+    if (state.generation !== fileTargetGeneration) {
+      fileTargetGeneration = state.generation
+      permissionPreset = undefined
+      invalidateFileCandidates()
+    }
     if (state.hostId !== presetHost) {
       presetHost = state.hostId
       presetRows = []
@@ -605,6 +673,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       workspaceId, text, model: staged,
       clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       ...(preset === undefined ? {} : { agentPreset: preset }),
+      ...(permissionPreset === undefined ? {} : { permissionPreset }),
       ...(modelControls === undefined ? {} : { modelControls }),
       ...(currentImages.length === 0 ? {} : { imageIds: currentImages.map(image => image.id) }),
       creationRequestId: crypto.randomUUID(), requestId: crypto.randomUUID(),
@@ -679,6 +748,20 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
           return { ok: false as const, message }
         }
         if (existing === null && rejectedBeforeCreation.has(code)) releasePending()
+        if (code === 'draft-permission-denied' || code === 'draft-permissions-unsupported') {
+          const rejected = existing === null && code === 'draft-permissions-unsupported'
+          if (isCurrent()) {
+            if (rejected) selectPermission(undefined)
+            loadPermissionCatalog(true)
+          }
+          const message = rejected
+            ? (zh ? '所选 Host 无法应用该权限。请核对 Host 授权后再发送。' : 'This Host could not apply the selected permission. Review the Host grants before sending again.')
+            : (zh ? '上次提交的权限当前不可用。请在所选 Host 恢复该权限后重试。' : 'Restore the permission from the previous submission on this Host, then retry.')
+          return { ok: false as const, message }
+        }
+        if (code === 'draft-permission-changed') return { ok: false as const, message: zh
+          ? '保留会话的权限已变更。请在所选 Host 恢复上次提交的权限后重试。'
+          : 'The reserved session’s permission changed. Restore the permission from the previous submission on this Host, then retry.' }
         if (code === 'draft-reference-not-shared' || code === 'not-shared') {
           const message = existing === null && code === 'draft-reference-not-shared'
             ? (zh ? '草稿引用了未共享的会话。请移除该引用后重试。'
@@ -728,7 +811,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     else {
       const signal = navigation.openSessionDraft()
       draftNavigation = signal
-      signal.addEventListener('abort', () => { active.set(false); loadModelControls() }, { once: true })
+      signal.addEventListener('abort', () => { active.set(false); closeDraftRequests() }, { once: true })
       active.set(true)
       restorePendingImages()
       publish()
@@ -774,11 +857,20 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       chosenPreset = id
       publish()
     },
-    onTextChange: (text, expectedGeneration, expectedText, fileReferences) => {
+    onSelectPermission: (value, generation) => {
+      const current = target.state.getSnapshot()
+      if (disposed || !isOpen() || current.generation !== generation || permissionCatalog?.generation !== generation
+        || (value !== undefined && !permissionCatalog.options?.some(option => option.value === value))
+        || inFlight.has(draftKey(current.hostId, current.workspaceId)) || readPending(current.hostId, current.workspaceId) !== null) return
+      selectPermission(value)
+      publish()
+    },
+    onTextChange: (text, expectedGeneration, expectedText, fileReferences, expectedFileCandidatesRevision) => {
       const current = target.state.getSnapshot()
       const previous = drafts.readRecord(current.hostId, current.workspaceId)
       if (disposed || (expectedGeneration !== undefined && (!isOpen() || current.generation !== expectedGeneration))
-        || (expectedText !== undefined && previous.text !== expectedText)) return false
+        || (expectedText !== undefined && previous.text !== expectedText)
+        || (expectedFileCandidatesRevision !== undefined && expectedFileCandidatesRevision !== fileCandidatesRevision)) return false
       const key = draftKey(current.hostId, current.workspaceId)
       textRevision.set(key, (textRevision.get(key) ?? 0) + 1)
       drafts.write(current.hostId, current.workspaceId, text, fileReferences ?? updateDraftFileReferences(previous.fileReferences, previous.text, text))
@@ -804,17 +896,18 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       signal.throwIfAborted()
       return isCurrent() ? candidates : []
     },
-    async loadFileCandidates(generation, query, signal) {
+    async loadFileCandidates(generation, query, signal, expectedRevision) {
       const requested = target.state.getSnapshot()
-      const navigationAtRequest = draftNavigation
-      const isCurrent = () => !disposed && isOpen() && draftNavigation === navigationAtRequest
-        && target.state.getSnapshot().generation === generation
-      if (!isCurrent() || requested.workspaceId === undefined) return []
+      if (disposed || !isOpen() || requested.generation !== generation || requested.workspaceId === undefined
+        || (expectedRevision !== undefined && expectedRevision !== fileCandidatesRevision)) return []
+      const requestSignal = AbortSignal.any([signal, fileCandidatesScope.signal])
+      requestSignal.throwIfAborted()
       const candidates = await call<readonly DraftFileCandidate[]>(CREATE, {
-        hostId: requested.hostId, fileCandidates: { workspaceId: requested.workspaceId, query },
-      }, signal)
-      signal.throwIfAborted()
-      return isCurrent() ? candidates : []
+        hostId: requested.hostId,
+        fileCandidates: { workspaceId: requested.workspaceId, query, ...(permissionPreset === undefined ? {} : { permissionPreset }) },
+      }, requestSignal)
+      requestSignal.throwIfAborted()
+      return candidates
     },
     onPasteImages: (generation, files) => {
       const current = target.state.getSnapshot()
@@ -835,7 +928,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       imageFailures.delete(key)
       publish()
     },
-    onRetryDirectory: () => { void reloadHosts(); void loadCatalog(); void loadFavorites(); void loadPresets() },
+    onRetryDirectory: () => { loadPermissionCatalog(true); void reloadHosts(); void loadCatalog(); void loadFavorites(); void loadPresets() },
     onOpenModelPicker: () => {
       if (openerRef.current !== null) openerRef.current()
       else if (nativePicker !== null) {
@@ -875,8 +968,9 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     const stopWorkspaces = ctx.workspaces.list.subscribe(publish)
     const stopPanel = ctx.layout.panelInfo.subscribe(() => {
       if (navigation !== undefined) return
-      if (!isOpen()) { panelGeneration++; loadModelControls(); return }
+      if (!isOpen()) { panelGeneration++; closeDraftRequests(); return }
       restorePendingImages()
+      publish()
       void reloadHosts(); void loadCatalog(); void loadFavorites(); void loadPresets()
     })
     const interval = window.setInterval(() => {
@@ -888,6 +982,9 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       disposed = true
       lifetime.abort()
       controlsRequest?.controller.abort()
+      permissionCatalog?.controller.abort()
+      permissionCatalog = undefined
+      fileCandidatesScope.abort()
       window.clearInterval(interval)
       stopTarget(); stopSessions(); stopWorkspaces(); stopPanel(); stopDirectory(); target.dispose(); draftImages.dispose()
     }

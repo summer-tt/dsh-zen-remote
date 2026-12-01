@@ -202,6 +202,49 @@ test('loads the public model-selection listener from the launched DSH package an
   await assert.rejects(loadHostModelSelection(new AgentRegistry(), ''), /entry point is unavailable/)
 })
 
+test('an explicit permission is validated and applied before the first prompt, including retries', async (t) => {
+  const { directory, services, newHost, log } = await fixture(t)
+  const { createDraftPermissionPolicy } = require('../lib/new-conversation/draft-permissions.js')
+  const policyFile = join(directory, 'permissions.json')
+  const presets = new WeakMap()
+  const known = ['read-only', 'workspace-write', 'danger-full-access']
+  const hostPresets = {
+    catalog: () => ({ options: known.map(value => ({ value, name: value })) }),
+    resolve: value => ({ sandbox: value, approval: value === 'danger-full-access' ? 'never' : 'ask' }),
+    set(session, preset) { presets.set(session, preset); log.push(['permission', preset]) },
+    current: session => presets.get(session) ?? 'danger-full-access',
+  }
+  const policy = createDraftPermissionPolicy(policyFile, () => hostPresets, id => services.workspaceRegistry.get(id) !== undefined)
+  const mode = 'read-only'
+  const input = { ...request, permissionPreset: mode }
+  const host = newHost()
+  const opts = { resolvePermission: (workspaceId, preset) => policy.resolve('device-1', workspaceId, preset) }
+  await assert.rejects(host.submit('device-1', input, opts), { code: 'draft-permission-denied' })
+  assert.deepEqual(log, [])
+  await writeFile(policyFile, JSON.stringify([{ device: 'device-1', workspaceId: request.workspaceId, presets: [mode] }]), { mode: 0o600 })
+  assert.deepEqual(await policy.catalog('device-1', request.workspaceId), { options: [{ value: mode, name: mode }] })
+  assert.deepEqual(await policy.catalog('device-2', request.workspaceId), { options: [] })
+  assert.deepEqual(await policy.catalog('device-1', 'other-workspace'), { options: [] })
+  await assert.rejects(host.submit('device-1', { ...input, permissionPreset: 'danger-full-access' }, opts), { code: 'draft-permission-denied' })
+  const prompt = services.sessionController.prompt
+  services.sessionController.prompt = req => {
+    assert.equal(hostPresets.current(services.agents.get(req.sessionId).session), mode)
+    return prompt(req)
+  }
+  const result = await host.submit('device-1', input, opts)
+  assert.deepEqual(await host.submit('device-1', input, opts), result)
+  assert.ok(log.findIndex(([op]) => op === 'permission') < log.findIndex(([op]) => op === 'publish'))
+  assert.equal(log.filter(([op]) => op === 'prompt').length, 1)
+  assert.equal(log.filter(([op]) => op === 'permission').length, 1)
+  await assert.rejects(host.submit('device-1', request, opts), { code: 'creation-conflict' })
+  services.sessionController.prompt = req => {
+    assert.equal(hostPresets.current(services.agents.get(req.sessionId).session), 'danger-full-access')
+    return prompt(req)
+  }
+  await host.submit('device-1', { ...request, creationRequestId: 'legacy' }, opts)
+  assert.equal(log.filter(([op]) => op === 'permission').length, 1)
+})
+
 test('validates wire fields, including non-empty text and no caller-selected Session ID', async () => {
   const { parseNewConversationRequest, isManagedConversation } = await modulePromise
   assert.deepEqual(parseNewConversationRequest(request), request)

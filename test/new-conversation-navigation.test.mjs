@@ -32,8 +32,9 @@ const entry = '__modules["client/index.js"](__localRequire, module, module.expor
 assert.ok(wrapped.includes(entry))
 const wiring = wrapped.replace(entry, 'module.exports = __localRequire("./client/new-conversation-wiring.js");')
 
-async function bench(t, { legacy = false } = {}) {
+async function bench(t, { legacy = false, permissionOptions = [] } = {}) {
   const posts = []
+  const lookups = []
   const opens = []
   const storage = new Map()
   const registrations = new Map()
@@ -97,7 +98,7 @@ async function bench(t, { legacy = false } = {}) {
   }
   const response = value => ({ json: async () => ({ ok: true, value }) })
   runInNewContext(wiring, {
-    AbortController, crypto, URL, setTimeout: timeout, clearTimeout: clear,
+    AbortController, AbortSignal, crypto, URL, setTimeout: timeout, clearTimeout: clear,
     window: browser,
     document: { documentElement: { lang: 'en' }, createElement: () => ({ dataset: {}, remove() {} }), head: { appendChild() {} } },
     localStorage: {
@@ -110,6 +111,12 @@ async function bench(t, { legacy = false } = {}) {
       if (url === CREATE && init === undefined) return response({ lastHost: HOST })
       const body = JSON.parse(init.body)
       if (url === CREATE) {
+        if (body.permissionCatalog) return response({ options: body.hostId === HOST ? permissionOptions : [] })
+        if (body.fileCandidates) {
+          const reply = Promise.withResolvers()
+          lookups.push({ body, signal: init.signal, reply })
+          return response(await reply.promise)
+        }
         posts.push(body)
         return { json: () => receipt.promise }
       }
@@ -127,7 +134,7 @@ async function bench(t, { legacy = false } = {}) {
   const { actions, hooks: { view } } = registrations.get(legacy ? 'main' : 'conversation.hero.draftComposer').inject()
   const generation = () => view.getSnapshot().target.generation
   return {
-    list, workspaces, storage, posts, opens, panels, openDraft, view,
+    list, workspaces, storage, posts, opens, panels, openDraft, view, actions, generation, lookups,
     settle: () => receipt.resolve({ ok: true, value: { sessionId: ID, preferenceSaved: true } }),
     reject: code => receipt.resolve({ ok: false, error: { code } }),
     announce: (id = ID) => list.set({ ids: [id], byId: { [id]: { id, blank: false } } }),
@@ -145,6 +152,34 @@ async function bench(t, { legacy = false } = {}) {
     timerCount: () => timers.size,
   }
 }
+
+test('draft permission changes abort old lookups and are frozen into first-send retries', async t => {
+  const full = 'danger-full-access'
+  const b = await bench(t, { permissionOptions: [{ value: full, name: 'Full access' }] })
+  assert.equal(b.view.getSnapshot().permissionOptions[0].value, full)
+  const revision = () => b.view.getSnapshot().fileCandidatesRevision
+  const previous = revision()
+  const old = b.actions.loadFileCandidates(b.generation(), '/outside/', new AbortController().signal, previous)
+  b.actions.onSelectPermission(full, b.generation())
+  assert.notEqual(revision(), previous)
+  assert.equal(b.lookups[0].signal.aborted, true)
+  b.lookups[0].reply.resolve([])
+  await assert.rejects(old, { name: 'AbortError' })
+  const latest = b.actions.loadFileCandidates(b.generation(), '/outside/', new AbortController().signal, revision())
+  assert.equal(b.lookups[1].body.fileCandidates.permissionPreset, full)
+  b.lookups[1].reply.resolve([])
+  await latest
+  const sending = b.submit()
+  b.reject('draft-permission-denied')
+  assert.equal((await sending).ok, false)
+  assert.equal(b.posts[0].request.permissionPreset, full)
+  await b.resume()
+  assert.deepEqual(b.posts[1], b.posts[0])
+  b.openDraft(OTHER)
+  await tick()
+  assert.equal(b.view.getSnapshot().permissionPreset, undefined)
+  assert.equal(b.view.getSnapshot().permissionOptions.length, 0)
+})
 
 test('a durable receipt waits for the exact virtual summary before opening the conversation', async t => {
   const b = await bench(t)

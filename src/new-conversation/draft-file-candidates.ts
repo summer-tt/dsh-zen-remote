@@ -1,3 +1,4 @@
+import { isDraftPermissionName, type DraftPermissionPolicy } from './draft-permissions.js'
 import { lstat, realpath } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { isAbsolute, relative } from 'node:path'
@@ -13,6 +14,7 @@ const UNINSERTABLE_MENTION_CHARACTERS = /[\u0000-\u001f\u007f-\u009f"]/u
 export interface DraftFileCandidatesRequest {
   readonly workspaceId: string
   readonly query: string
+  readonly permissionPreset?: string
 }
 
 export interface DraftFileCandidate {
@@ -61,12 +63,13 @@ function isWorkspaceRelative(path: string): boolean {
 }
 
 export function parseDraftFileCandidatesRequest(input: unknown): DraftFileCandidatesRequest {
-  if (!isRecord(input) || Object.keys(input).some(key => key !== 'workspaceId' && key !== 'query')
+  if (!isRecord(input) || Object.keys(input).some(key => key !== 'workspaceId' && key !== 'query' && key !== 'permissionPreset')
     || typeof input.workspaceId !== 'string' || input.workspaceId.trim() === '' || input.workspaceId.length > 256
+    || (input.permissionPreset !== undefined && !isDraftPermissionName(input.permissionPreset))
     || typeof input.query !== 'string' || Buffer.byteLength(input.query, 'utf8') > 4096 || input.query.includes('\0')) {
     throw new NewConversationError(400, 'bad-request', 'Invalid draft file candidate request')
   }
-  return { workspaceId: input.workspaceId, query: input.query }
+  return { workspaceId: input.workspaceId, query: input.query, ...(input.permissionPreset === undefined ? {} : { permissionPreset: input.permissionPreset }) }
 }
 
 export function draftFileCandidateRows(input: unknown, query = ''): readonly DraftFileCandidate[] {
@@ -140,9 +143,10 @@ export function createDraftFileCandidates(
   getExternal?: () => unknown,
   remote = false,
   getGrantedRoots?: (device: string, workspaceId: string) => Promise<readonly string[]>,
+  resolvePermission?: DraftPermissionPolicy['resolve'],
 ): ListDraftFileCandidates {
   let implementation: ReturnType<typeof loadWorkspaceFileSearch> | undefined
-  return async ({ workspaceId, query }, signal, device) => {
+  return async ({ workspaceId, query, permissionPreset }, signal, device) => {
     signal.throwIfAborted()
     const registry = getRegistry()
     if (typeof registry?.get !== 'function') throw draftFileCandidatesUnsupported()
@@ -153,15 +157,25 @@ export function createDraftFileCandidates(
       // WorkspaceRegistry stores fs.realpath's canonical spelling, including on macOS.
       return await realpath(root).catch(() => undefined) === root && getRegistry()?.get(workspaceId)?.path === root
     }
+    const resolveSelected = permissionPreset === undefined ? undefined : async () => {
+      if (!device || resolvePermission === undefined) throw new NewConversationError(403, 'draft-permission-denied', 'Explicit draft permission is unavailable')
+      return resolvePermission(device, workspaceId, permissionPreset)
+    }
+    const selected = await resolveSelected?.()
     const external = isExternalQuery(query) ? getExternal?.() as DraftExternalFileReferences | undefined : undefined
     if (typeof external?.list === 'function') {
       const workspace = remote ? { root, excludedDirectories: (await (implementation ??= loadWorkspaceFileSearch(entrypoint))).excludedDirectories } : undefined
       if (!await stillRegistered()) throw missing()
       signal.throwIfAborted()
-      const rows = await external.list(query, signal, workspace)
+      const rows = await external.list(query, signal, selected?.fullAccess === true ? undefined : workspace)
       signal.throwIfAborted()
       if (!await stillRegistered()) throw missing()
       const candidates = (found: NonNullable<typeof rows>) => draftFileCandidateRows(found.map(row => ({ ...row, external: true })), query)
+      if (selected?.fullAccess === true && rows?.length) {
+        if ((await resolveSelected?.())?.fullAccess !== true) throw new NewConversationError(403, 'draft-permission-denied', 'Full access is no longer available on the selected Host')
+        signal.throwIfAborted()
+        return candidates(rows)
+      }
       if (workspace === undefined) {
         if (rows?.length) return candidates(rows)
       } else if (rows !== undefined) {

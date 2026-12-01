@@ -369,6 +369,12 @@ export const NEW_CONVERSATION_CSS = `
   gap: 12px;
   padding: 2px 8px 6px;
 }
+.zr-newc-picker.zr-newc-permission[data-picker="permission"] {
+  max-width: min(44vw, 220px);
+  color: var(--dsw-alias-label-secondary);
+}
+.zr-newc-picker.zr-newc-permission:disabled { color: var(--dsw-alias-label-tertiary); }
+.zr-newc-permissionStatus { color: var(--dsw-alias-label-secondary); font-size: 12px; }
 .zr-newc-model {
   display: inline-flex;
   align-items: center;

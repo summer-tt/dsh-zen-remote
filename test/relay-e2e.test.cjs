@@ -2012,6 +2012,8 @@ async function bootStack(opts = {}) {
     store,
     gateway,
     listDraftFileCandidates: opts.listDraftFileCandidates,
+    describeDraftPermissions: opts.describeDraftPermissions,
+    createWithFirstMessage: opts.createWithFirstMessage,
     serverInfo: {
       serverId: loadServerId(home),
       serverName: () => serverName,
@@ -2166,23 +2168,71 @@ test('draft path grants follow the gateway-authenticated device and the selected
   const { readDraftPathGrants } = require('../lib/new-conversation/draft-path-grants.js')
   if (!process.env.DSH_AT_ENHANCEMENT_ENTRY || !process.env.DSH_INSTALL_DIR) return t.skip('requires the enhancement plugin and DSH installation')
   const plugin = await import(require('node:url').pathToFileURL(process.env.DSH_AT_ENHANCEMENT_ENTRY).href)
-  const { Context } = await import('@deepseek-ai/cordis')
+  const coreRequire = require('node:module').createRequire(path.join(process.env.DSH_INSTALL_DIR, 'lib/bin.js'))
+  const loadCore = name => import(require('node:url').pathToFileURL(coreRequire.resolve(name)).href)
+  const { Context } = await loadCore('@deepseek-ai/cordis')
+  const { mountAgentLoopTestDependencies } = await loadCore('@deepseek-ai/dsh-agent-loop-testkit')
+  const { default: ApprovalService } = await loadCore('@deepseek-ai/dsh-user-approval')
+  const { default: PermissionService } = await loadCore('@deepseek-ai/dsh-permission-presets')
   const root = fs.realpathSync(fs.mkdtempSync(path.join(ROOT, 'draft-paths-')))
   const registered = path.join(root, 'registered')
   const code = path.join(root, 'data', 'code')
   const policy = path.join(root, 'policy.json')
+  const permissionFile = path.join(root, 'permission.json')
+  const { createDraftPermissionPolicy } = require('../lib/new-conversation/draft-permissions.js')
+  const full = 'danger-full-access'
   fs.mkdirSync(registered)
   fs.mkdirSync(code, { recursive: true })
   fs.writeFileSync(path.join(code, 'read me.md'), '')
   const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+  await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
+  await ctx.plugin(ApprovalService, { policy: 'ask' })
+  ctx.provide('shell', { sandboxMode: 'workspace-write' })
+  await ctx.plugin(PermissionService, { defaultPreset: full })
+  const permission = createDraftPermissionPolicy(permissionFile, () => ctx.permissionPresets, id => id === 'workspace')
   ctx.provide('webServer', { register: () => () => {} })
   ctx.provide('profileContext', { dir: root })
   ctx.plugin({ ...plugin, inject: ['webServer', 'profileContext'] }, { enabled: true })
   await waitUntil(() => ctx.reflect.get('draftExternalFileReferences') !== undefined)
   const lookup = file => createDraftFileCandidates(() => ({ get: id => id === 'workspace' ? { path: registered } : undefined }),
     path.join(process.env.DSH_INSTALL_DIR, 'lib/bin.js'), () => ctx.reflect.get('draftExternalFileReferences'), true,
-    (device, workspaceId) => readDraftPathGrants(file, device, workspaceId))
-  const first = await bootStack({ listDraftFileCandidates: lookup(policy) })
+    (device, workspaceId) => readDraftPathGrants(file, device, workspaceId), permission.resolve)
+  const { NewConversationHost, parseNewConversationRequest } = require('../lib/new-conversation/index.js')
+  const workspace = { path: registered, sessionIds: [], attachSession: async id => { workspace.sessionIds.push(id) } }
+  const agents = new Map()
+  const model = { provider: 'test', model: 'test' }
+  const prompted = []
+  const services = {
+    workspaceRegistry: { get: id => id === 'workspace' ? workspace : undefined, archivedSessionIds: [] },
+    agents: {
+      get: id => agents.get(id),
+      resume: () => assert.fail('unexpected resume'),
+      async create({ sessionId, meta, setup }) {
+        const session = ctx.sessions.create(sessionId, { meta })
+        const agent = { id: sessionId, session, model: { select() {}, current: () => model } }
+        await setup({}, agent)
+        // Agent creation pins the configured default when setup added no permission facts.
+        if (session.snapshotEvents().length === 0) ctx.permissionPresets.set(session, ctx.permissionPresets.defaultPreset)
+        agents.set(sessionId, agent)
+        return { agent }
+      },
+    },
+    sessions: { flush: async () => true },
+    sessionPersistence: { stat: async () => undefined },
+    llm: { listModels: async () => [{ id: model.model }], resolveCallConfig: async () => ({}) },
+    sessionController: { prompt: async req => {
+      const { session } = agents.get(req.sessionId)
+      prompted.push({ preset: ctx.permissionPresets.current(session), events: session.snapshotEvents().map(item => item.type), content: req.content })
+      return { accepted: true }
+    } },
+  }
+  const host = new NewConversationHost({ get: name => services[name], journalDirectory: path.join(root, 'journal'), installModelSelection() {} })
+  const first = await bootStack({ listDraftFileCandidates: lookup(policy), describeDraftPermissions: permission.catalog,
+    createWithFirstMessage: (device, incoming, authorize) => host.submit(device, parseNewConversationRequest(incoming), {
+      authorize, resolvePermission: (workspaceId, preset) => permission.resolve(device, workspaceId, preset),
+    }),
+  })
   t.after(first.stop)
   const second = await bootStack({ listDraftFileCandidates: lookup(path.join(root, 'second-policy.json')) })
   t.after(second.stop)
@@ -2196,13 +2246,29 @@ test('draft path grants follow the gateway-authenticated device and the selected
   await waitFor(() => [first, second].every(env => pool.getByServerId(env.serverId)?.client.state === 'online'))
   fs.writeFileSync(policy, JSON.stringify([{ device: first.deviceId, workspaceId: 'workspace', root: code }]))
   const { createNewConversationRoute, NEW_CONVERSATION_ROUTE } = require('../lib/new-conversation-routes.js')
-  const handler = createNewConversationRoute({ admit: () => ({}), getPool: () => pool })
+  const handler = createNewConversationRoute({ admit: () => ({}), getPool: () => pool, onRemoteCreated() {}, saveRecentHost: async () => {} })
   const server = http.createServer((req, res) => { void handler(req, res) })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve) }))
-  const query = async (hostId, query) => (await postRoute(server.address().port, NEW_CONVERSATION_ROUTE, {
-    hostId, fileCandidates: { query, workspaceId: 'workspace' },
-  })).json()
+  const post = async (hostId, operation) => (await postRoute(server.address().port, NEW_CONVERSATION_ROUTE, { hostId, ...operation })).json()
+  const query = (hostId, query, permissionPreset) => post(hostId, { fileCandidates: { query, workspaceId: 'workspace', permissionPreset } })
+  const catalog = hostId => post(hostId, { permissionCatalog: { workspaceId: 'workspace' } })
+  const extra = path.join(root, 'outside')
+  fs.mkdirSync(extra)
+  fs.writeFileSync(path.join(extra, 'file.txt'), '')
+  assert.deepEqual(await catalog(first.serverId), { ok: true, value: { options: [] } })
+  assert.deepEqual(await query(first.serverId, extra + '/', full), { ok: false, error: { code: 'draft-permission-denied' } })
+  fs.writeFileSync(permissionFile, JSON.stringify([{ device: first.deviceId, workspaceId: 'workspace', presets: [full] }]), { mode: 0o600 })
+  assert.deepEqual(await catalog(first.serverId), { ok: true, value: { options: [ctx.permissionPresets.optionOf(full)] } })
+  assert.deepEqual(await query(first.serverId, extra + '/'), { ok: true, value: [] })
+  assert.deepEqual(await query(first.serverId, extra + '/', full), { ok: true, value: [{ path: path.join(extra, 'file.txt'), kind: 'file', external: true }] })
+  const creation = { workspaceId: 'workspace', creationRequestId: 'creation', requestId: 'request', model, text: `Inspect @${extra}/file.txt`, permissionPreset: full }
+  assert.deepEqual(await post(first.serverId, { request: { ...creation, permissionPreset: 'workspace-write' } }), { ok: false, error: { code: 'draft-permission-denied' } })
+  assert.equal(agents.size, 0)
+  const created = await post(first.serverId, { request: creation })
+  assert.equal(created.ok, true, JSON.stringify(created))
+  assert.deepEqual(prompted, [{ preset: full, events: ['permission/preset', 'sandbox/mode', 'approval/policy'], content: [{ type: 'text', text: creation.text }] }])
+  assert.deepEqual(await query(second.serverId, extra + '/', full), { ok: false, error: { code: 'draft-permission-denied' } })
   assert.deepEqual(await query(first.serverId, path.dirname(code)), { ok: true, value: [{ path: path.dirname(code), kind: 'directory', external: true, browseOnly: true }] })
   assert.deepEqual(await query(first.serverId, code), { ok: true, value: [{ path: code, kind: 'directory', external: true }] })
   assert.deepEqual(await query(first.serverId, code + '/'), { ok: true, value: [{ path: path.join(code, 'read me.md'), kind: 'file', external: true }] })
@@ -2211,6 +2277,17 @@ test('draft path grants follow the gateway-authenticated device and the selected
   const otherClient = createRelayClient({ getServerUrl: () => `http://127.0.0.1:${first.proxyPort}`, getToken: () => other.token })
   t.after(() => otherClient.stop())
   await otherClient.connect()
+  await assert.rejects(otherClient.invoke('session', 'draftFileCandidates', { request: { workspaceId: 'workspace', query: extra + '/', permissionPreset: full } }), { code: 'draft-permission-denied' })
+  await assert.rejects(otherClient.invoke('session', 'createWithFirstMessage', { request: { ...creation, creationRequestId: 'unauthorized' } }), { code: 'draft-permission-denied' })
+  assert.equal(agents.size, 1)
+  const reduced = 'workspace-write'
+  fs.writeFileSync(permissionFile, JSON.stringify([{ device: first.deviceId, workspaceId: 'workspace', presets: [reduced] }]))
+  assert.deepEqual(await query(first.serverId, extra + '/', reduced), { ok: true, value: [] })
+  assert.equal((await post(first.serverId, { request: { ...creation, creationRequestId: 'reduce', permissionPreset: reduced } })).ok, true)
+  assert.equal(prompted.at(-1).preset, reduced)
+  fs.unlinkSync(permissionFile)
+  assert.deepEqual(await catalog(first.serverId), { ok: true, value: { options: [] } })
+  assert.deepEqual(await query(first.serverId, extra + '/', full), { ok: false, error: { code: 'draft-permission-denied' } })
   assert.deepEqual(await otherClient.invoke('session', 'draftFileCandidates', { request: { workspaceId: 'workspace', query: code + '/' } }), [])
 })
 

@@ -1,3 +1,4 @@
+import { DRAFT_PERMISSION_CATALOG, parseDraftPermissionAddress, type DraftPermissionPolicy } from './new-conversation/draft-permissions.js'
 /**
  * Server-side relay routes for the desktop client (T22a routes, T22b
  * streaming, T32 event forwarding, T41b plain-HTTP passthrough):
@@ -301,6 +302,7 @@ export interface RelayHandlerOptions {
   createWithFirstMessage?: (device: string, request: unknown, authorize: (phase: 'admission' | 'share') => void) => Promise<{ sessionId: string }>
   /** List read-only Workspace paths on behalf of an authenticated paired device. */
   listDraftFileCandidates?: ListDraftFileCandidates
+  describeDraftPermissions?: DraftPermissionPolicy['catalog']
   listDraftSkillCandidates?: ListDraftSkillCandidates
   /** Ancestor lookup for subagent reachability; defaults to "no parent". */
   parentOf?: (id: string) => string | undefined
@@ -1844,6 +1846,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         serverName: serverInfo.serverName(),
         dshVersion: serverInfo.dshVersion,
         ...(options.createWithFirstMessage === undefined ? {} : { supportsCreateDraft: true, supportsCreateDraftImages: true, supportsDraftSessionReferences: true }),
+        ...(options.describeDraftPermissions === undefined ? {} : { supportsDraftPermissions: true }),
         ...(options.describeDraftModelControls === undefined ? {} : { supportsDraftModelControls: true }),
         ...(options.supportsWorkspaceAdd?.() === true ? { supportsWorkspaceAdd: true } : {}),
         ...(ordinaryDevice && options.getHistoryWindowService?.() !== undefined ? { supportsVerifiedHistoryWindow: true } : {}),
@@ -1995,11 +1998,12 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       }
       const stagedPrompt = isPrompt && (body.historyEventLeg !== undefined || promptRequest?.expectedTurn !== undefined)
       const isDraftSubmission = namespace === 'session' && method === 'createWithFirstMessage'
+      const isDraftPermissions = namespace === 'session' && method === DRAFT_PERMISSION_CATALOG
       const isDraftFileCandidates = namespace === 'session' && method === DRAFT_FILE_CANDIDATES_METHOD
       const isDraftSkillCandidates = namespace === 'session' && method === DRAFT_SKILL_CANDIDATES_METHOD
       const isMagpieControls = namespace === 'session' && method === MAGPIE_CONTROLS_METHOD
       const isDraftModelControls = namespace === 'session' && method === DRAFT_MODEL_CONTROLS_METHOD
-      const decision = isDraftSubmission || isDraftFileCandidates || isDraftSkillCandidates || isDraftModelControls || isMagpieControls
+      const decision = isDraftSubmission || isDraftPermissions || isDraftFileCandidates || isDraftSkillCandidates || isDraftModelControls || isMagpieControls
         ? { allow: true as const, filter: undefined }
         : decideInvoke(namespace, method, args, isAccessible)
       if (!decision.allow) {
@@ -2090,6 +2094,14 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           if (hangUp.signal.aborted) return
           if (store.list().length === 0) throw new NewConversationError(403, 'forbidden', 'Draft skill discovery is no longer shared')
           responseJson(res, 200, { ok: true, value: draftSkillRows(value, request) })
+          return
+        }
+        if (isDraftPermissions) {
+          if (!device) throw new NewConversationError(403, 'forbidden', 'An authenticated device is required')
+          const request = isPlainObject(args) && Object.keys(args).length === 1 ? args.request : undefined
+          const { workspaceId } = parseDraftPermissionAddress(request)
+          const value = await options.describeDraftPermissions?.(device, workspaceId) ?? { options: [] }
+          if (!hangUp.signal.aborted) responseJson(res, 200, { ok: true, value })
           return
         }
         if (isDraftFileCandidates) {
@@ -2343,7 +2355,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           if (!res.destroyed) responseJson(res, 503, { ok: false, error: { code: 'draft-skills-unavailable' } })
         } else if (isDraftFileCandidates && !(error instanceof NewConversationError)) {
           if (!res.destroyed) responseJson(res, 500, { ok: false, error: { code: 'draft-file-candidates-failed' } })
-        } else if ((isDraftSubmission || isDraftFileCandidates || isDraftSkillCandidates || isDraftModelControls) && error instanceof NewConversationError) {
+        } else if ((isDraftSubmission || isDraftPermissions || isDraftFileCandidates || isDraftSkillCandidates || isDraftModelControls) && error instanceof NewConversationError) {
           if (!res.destroyed) responseJson(res, error.status, { ok: false, error: { code: error.code } })
         } else {
           await responseCompressedJson(req, res, 200, errorEnvelopeOf(error), authorizeHistoryPage)

@@ -1,3 +1,4 @@
+import { DRAFT_PERMISSION_CATALOG, parseDraftPermissionAddress, parseDraftPermissionOptions } from './new-conversation/draft-permissions.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { AdminAdmission } from './admin-routes.js'
 import { ClientRouteError, requireSessionHostRelay } from './client-routes.js'
@@ -62,12 +63,15 @@ async function submitRemote(options: Options, hostId: string, request: NewConver
   const pool = options.getPool()
   const text = translatedPrompt(request.text, hostId)
   const hasReferences = text !== request.text
-  if ((request.modelControls !== undefined || hasReferences) && pool?.getByServerId(hostId)?.identityPending === true) {
+  if ((request.permissionPreset !== undefined || request.modelControls !== undefined || hasReferences) && pool?.getByServerId(hostId)?.identityPending === true) {
     throw new ClientRouteError(503, 'remote-connecting', 'Waiting for the selected Host')
   }
   const relay = requireSessionHostRelay(pool, hostId)
   if (relay.handshakeInfo?.supportsCreateDraft !== true) {
     throw new NewConversationError(409, 'remote-unsupported', 'The selected Host does not support this new conversation flow')
+  }
+  if (request.permissionPreset !== undefined && relay.handshakeInfo.supportsDraftPermissions !== true) {
+    throw new NewConversationError(409, 'draft-permissions-unsupported', 'The selected Host does not support explicit draft permissions')
   }
   if (request.images !== undefined && relay.handshakeInfo.supportsCreateDraftImages !== true) {
     throw new NewConversationError(409, 'draft-images-unsupported', 'The selected Host does not support images in a new conversation')
@@ -192,10 +196,17 @@ export function createNewConversationRoute(options: Options) {
       return
     }
     try {
-      const { hostId, request: incoming, fileCandidates, skillCandidates, modelControls, ...rest } = await bodyOf(req)
+      const { hostId, request: incoming, fileCandidates, skillCandidates, modelControls, permissionCatalog, ...rest } = await bodyOf(req)
       if (typeof hostId !== 'string' || !/^(?:local|[a-f0-9]{8})$/u.test(hostId) || Object.keys(rest).length !== 0
-        || [incoming, fileCandidates, skillCandidates, modelControls].filter(value => value !== undefined).length !== 1) {
+        || [incoming, fileCandidates, skillCandidates, modelControls, permissionCatalog].filter(value => value !== undefined).length !== 1) {
         throw new NewConversationError(400, 'bad-request', 'Select the conversation Host and one draft operation')
+      }
+      if (permissionCatalog !== undefined) {
+        const request = parseDraftPermissionAddress(permissionCatalog)
+        await lookupDraftCandidates(options, hostId, DRAFT_PERMISSION_CATALOG, request, res,
+          async () => ({ options: [] }), value => ({ options: parseDraftPermissionOptions(value) }),
+          () => new NewConversationError(409, 'draft-permissions-unsupported', 'The selected Host does not support explicit draft permissions'))
+        return
       }
       if (fileCandidates !== undefined) {
         const request = parseDraftFileCandidatesRequest(fileCandidates)

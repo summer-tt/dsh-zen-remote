@@ -33,6 +33,7 @@ import { fromVirtual } from '../../virtual-id.js'
 import { NativeRemoteWorkspaceDialog } from './NativeRemoteWorkspaceDialog.tsx'
 import { remoteWorkspaceCopy, type RemoteWorkspaceActions } from './RemoteWorkspaceDialog.tsx'
 import { useDraftCompletion } from './DraftCompletionMenu.tsx'
+import { DraftPermissionPicker, type DraftPermissionOption } from './DraftPermissionPicker.tsx'
 import { draftSessionReferenceSpans, type DraftCompletionSession, type DraftFileCandidate, type DraftFileReference } from './completion.ts'
 import {
   Button, IconChevronLeftOutlineRegular, IconChevronRightOutlineRegular, IconCloseFillRegular,
@@ -189,6 +190,10 @@ export interface NewConversationView {
   readonly canAddRemoteWorkspace?: boolean
   readonly presets?: readonly { id: string; label: string; name?: string; description?: string }[]
   readonly agentPreset?: string | undefined
+  readonly permissionOptions?: readonly DraftPermissionOption[] | undefined
+  readonly permissionLoading?: boolean | undefined
+  readonly permissionPreset?: string | undefined
+  readonly fileCandidatesRevision?: number | undefined
   /** The current target's draft text. */
   readonly text: string
   readonly completionSessions: readonly DraftCompletionSession[]
@@ -265,9 +270,10 @@ export interface NewConversationPanelActions {
   readonly onSelectWorkspace: (workspaceId: WorkspaceId) => void
   readonly remoteWorkspace?: (hostId: HostId, generation: number) => RemoteWorkspaceActions
   readonly onSelectPreset?: (id: string) => void
-  readonly onTextChange: (text: string, expectedGeneration?: number, expectedText?: string, fileReferences?: readonly DraftFileReference[]) => boolean
+  readonly onSelectPermission?: (value: string | undefined, generation: number) => void
+  readonly onTextChange: (text: string, expectedGeneration?: number, expectedText?: string, fileReferences?: readonly DraftFileReference[], expectedFileCandidatesRevision?: number) => boolean
   readonly loadSkillCandidates: (generation: number, preset: string | undefined, signal: AbortSignal) => Promise<readonly import('../../client-data/draft-skills.ts').DraftSkillCandidate[]>
-  readonly loadFileCandidates: (generation: number, query: string, signal: AbortSignal) => Promise<readonly DraftFileCandidate[]>
+  readonly loadFileCandidates: (generation: number, query: string, signal: AbortSignal, expectedRevision?: number) => Promise<readonly DraftFileCandidate[]>
   /**
    * Add pasted image files to the current draft. `generation` names the
    * target the paste was made on: the wiring drops it when the target has
@@ -959,6 +965,16 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
           }} />
 
         <footer className="zr-newc-footer">
+          {view.permissionLoading === true && (
+            <span className="zr-newc-permissionStatus" role="status">
+              {copy.title === '新会话' ? '正在加载权限…' : 'Loading permissions…'}
+            </span>
+          )}
+          {view.permissionOptions !== undefined && view.permissionOptions.length > 0 && actions.onSelectPermission !== undefined && (
+            <DraftPermissionPicker key={target.generation} options={view.permissionOptions} value={view.permissionPreset}
+              hostName={hostName(copy, directory, target.hostId)} zh={copy.title === '新会话'} disabled={locked || pending}
+              onSelect={value => actions.onSelectPermission?.(value, target.generation)} />
+          )}
           {/* The model seat. With a mounted picker node (T3 DraftPicker) the
               node IS the control and owns its own opener; without one the seat
               is a button that asks the wiring to open `/model`, so the seat and

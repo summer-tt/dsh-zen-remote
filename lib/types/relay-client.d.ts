@@ -103,6 +103,7 @@ export interface RelayHandshake {
     supportsCreateDraftImages?: true;
     supportsDraftSessionReferences?: true;
     supportsDraftModelControls?: true;
+    supportsDraftPermissions?: true;
     supportsWorkspaceAdd?: true;
     supportsVerifiedHistoryWindow?: true;
     supportsExpectedPromptTurn?: true;

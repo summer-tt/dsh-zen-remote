@@ -1,3 +1,4 @@
+import { type ResolvedDraftPermission } from './draft-permissions.js';
 import type { Context } from '@deepseek-ai/cordis';
 import { type DraftControlsAddress, type DraftControlSelection, type DraftModelControls } from './model-controls.js';
 import { type DraftImagePart } from '../client-data/draft-images.js';
@@ -17,6 +18,7 @@ export interface NewConversationRequest {
     readonly text: string;
     readonly images?: readonly DraftImagePart[];
     readonly agentPreset?: string;
+    readonly permissionPreset?: string;
     readonly clientTimeZone?: string;
 }
 export declare class NewConversationError extends Error {
@@ -30,6 +32,8 @@ export type ShareState = 'initial' | 'recovering' | 'confirmed';
 export interface NewConversationOptions {
     /** Revalidate access to the selected Workspace using the request's authenticated origin. */
     readonly authorize?: (phase: 'admission' | 'share') => void | Promise<void>;
+    /** Resolve the authenticated caller’s explicit preset using the Host policy. */
+    readonly resolvePermission?: (workspaceId: string, preset: string) => Promise<ResolvedDraftPermission>;
     /** Persist the link to the Session, or validate a preceding share without reopening a revoked one. */
     readonly confirmShare?: (sessionId: string, state: ShareState) => void | Promise<void>;
 }

@@ -1,3 +1,4 @@
+import { isDraftPermissionName, type ResolvedDraftPermission } from './draft-permissions.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { ConversationJournal, digest, isManagedConversation, type Reservation } from './journal.js'
 import { parseDraftControlSelection, parseDraftModelControls, type DraftControlsAddress, type DraftControlSelection, type DraftModelControls } from './model-controls.js'
@@ -23,6 +24,7 @@ export interface NewConversationRequest {
   readonly text: string
   readonly images?: readonly DraftImagePart[]
   readonly agentPreset?: string
+  readonly permissionPreset?: string
   readonly clientTimeZone?: string
 }
 
@@ -72,12 +74,13 @@ export function parseNewConversationRequest(input: unknown): NewConversationRequ
   const fail = (): never => {
     throw new NewConversationError(400, 'bad-request', 'Invalid new conversation request')
   }
-  if (!record(input) || !hasOnly(input, ['workspaceId', 'creationRequestId', 'requestId', 'model', 'modelControls', 'text', 'images', 'agentPreset', 'clientTimeZone'])) return fail()
-  const { workspaceId, creationRequestId, requestId, model, text, agentPreset, clientTimeZone } = input
+  if (!record(input) || !hasOnly(input, ['workspaceId', 'creationRequestId', 'requestId', 'model', 'modelControls', 'text', 'images', 'agentPreset', 'permissionPreset', 'clientTimeZone'])) return fail()
+  const { workspaceId, creationRequestId, requestId, model, text, agentPreset, permissionPreset, clientTimeZone } = input
   const modelControls = parseDraftControlSelection(input.modelControls)
   if (input.modelControls !== undefined && modelControls === undefined) return fail()
   if (!validString(workspaceId, 256) || !validString(creationRequestId, 128) || !validString(requestId, 128)
     || typeof text !== 'string' || text.length > 256 * 1024 || Buffer.byteLength(text, 'utf8') > 256 * 1024
+    || (permissionPreset !== undefined && !isDraftPermissionName(permissionPreset))
     || (agentPreset !== undefined && !validString(agentPreset, 256))
     || (clientTimeZone !== undefined && !validString(clientTimeZone, 128))
     || !record(model) || !hasOnly(model, ['provider', 'model', 'reasoningEffort'])
@@ -97,6 +100,7 @@ export function parseNewConversationRequest(input: unknown): NewConversationRequ
     ...(modelControls === undefined ? {} : { modelControls }),
     model: { provider: model.provider, model: model.model, ...(model.reasoningEffort === undefined ? {} : { reasoningEffort: model.reasoningEffort }) },
     ...(agentPreset === undefined ? {} : { agentPreset }),
+    ...(permissionPreset === undefined ? {} : { permissionPreset }),
     ...(clientTimeZone === undefined ? {} : { clientTimeZone }),
   }
 }
@@ -159,6 +163,8 @@ export type ShareState = 'initial' | 'recovering' | 'confirmed'
 export interface NewConversationOptions {
   /** Revalidate access to the selected Workspace using the request's authenticated origin. */
   readonly authorize?: (phase: 'admission' | 'share') => void | Promise<void>
+  /** Resolve the authenticated caller’s explicit preset using the Host policy. */
+  readonly resolvePermission?: (workspaceId: string, preset: string) => Promise<ResolvedDraftPermission>
   /** Persist the link to the Session, or validate a preceding share without reopening a revoked one. */
   readonly confirmShare?: (sessionId: string, state: ShareState) => void | Promise<void>
 }
@@ -225,14 +231,21 @@ export class NewConversationHost {
   }
 
   private async process(key: string, request: NewConversationRequest, options: NewConversationOptions): Promise<{ sessionId: string }> {
+    const { permissionPreset } = request
+    const resolvePermission = permissionPreset === undefined ? undefined : async () => {
+      if (options.resolvePermission === undefined) throw new NewConversationError(403, 'draft-permission-denied', 'Explicit draft permission is unavailable')
+      return options.resolvePermission(request.workspaceId, permissionPreset)
+    }
     await options.authorize?.('admission')
+    await resolvePermission?.()
     const workspace = this.workspace(request.workspaceId)
     const journal = new ConversationJournal(this.services.journalDirectory, key)
     // Preserve the fingerprint of text-only reservations made by earlier versions.
     const fingerprint = digest([request.workspaceId, request.requestId, request.model.provider, request.model.model,
       request.model.reasoningEffort, request.text, request.agentPreset, request.clientTimeZone,
       ...(request.images === undefined ? [] : [request.images]),
-      ...(request.modelControls === undefined ? [] : [{ modelControls: request.modelControls }])])
+      ...(request.modelControls === undefined ? [] : [{ modelControls: request.modelControls }]),
+      ...(request.permissionPreset === undefined ? [] : [{ permissionPreset: request.permissionPreset }])])
     let reservation = await journal.reservation()
     let validatedModel = false
     if (reservation === undefined) {
@@ -254,7 +267,7 @@ export class NewConversationHost {
       }
       this.validateSession(saved.header, workspace, reservation)
     } else {
-      await this.admit(workspace, request, reservation, validatedModel, options.authorize, saved?.header)
+      await this.admit(workspace, request, reservation, validatedModel, options.authorize, resolvePermission, saved?.header)
       await journal.mark('prompt')
     }
     if (options.confirmShare !== undefined) {
@@ -269,7 +282,8 @@ export class NewConversationHost {
 
   private async admit(
     workspace: Workspace, request: NewConversationRequest, reservation: Reservation,
-    validatedModel: boolean, authorize: NewConversationOptions['authorize'], stored?: SessionHeader,
+    validatedModel: boolean, authorize: NewConversationOptions['authorize'],
+    resolvePermission: (() => Promise<ResolvedDraftPermission>) | undefined, stored?: SessionHeader,
   ): Promise<void> {
     const { sessionId, agentPreset } = reservation
     const agents = this.service('agents', ['get', 'create', 'resume'])
@@ -306,6 +320,11 @@ export class NewConversationHost {
           unpublished.model.select(model)
           await this.flush(sessions, unpublished)
         }
+        if (!facts.accepted && resolvePermission !== undefined) {
+          const permission = await resolvePermission()
+          await authorize?.('admission')
+          permission.apply(unpublished.session)
+        }
         if (!facts.accepted && request.modelControls !== undefined) {
           if (!sameModel(unpublished.model.current(), model)) {
             throw new NewConversationError(409, 'model-conflict', 'The reserved session model changed during setup')
@@ -325,9 +344,20 @@ export class NewConversationHost {
       agent = created.agent
     }
     this.validateSession(agent.session.header, workspace, reservation)
+    if (!facts.accepted && !wasActive && resolvePermission !== undefined) {
+      const permission = await resolvePermission()
+      await authorize?.('admission')
+      // Core pins its configured default on Agent creation when setup's selection
+      // matched the underlying knobs and therefore wrote no override events.
+      if (!permission.matches(agent.session)) permission.apply(agent.session)
+    }
     if (!workspace.sessionIds.includes(sessionId)) await workspace.attachSession(sessionId)
     if (!facts.accepted) {
+      const permission = await resolvePermission?.()
       await authorize?.('admission')
+      if (permission !== undefined && !permission.matches(agent.session)) {
+        throw new NewConversationError(409, 'draft-permission-changed', 'The reserved session permission changed before the first message')
+      }
       if (!sameModel(agent.model.current(), model)) {
         throw new NewConversationError(409, 'model-conflict', 'The reserved session model changed before prompt submission')
       }

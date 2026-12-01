@@ -123,7 +123,8 @@ export function useDraftCompletion(
   const online = target.hostId === LOCAL_HOST || (view.directory.phase === 'ready'
     && view.directory.hosts.find(host => host.hostId === target.hostId)?.status === 'paired')
   const fileActive = token?.trigger === '@' && target.workspaceId !== undefined && online ? active : null
-  const fileRequest = useMemo<FileRequest | null>(() => fileActive === null ? null : { snapshot: fileActive }, [fileActive])
+  const { fileCandidatesRevision } = view
+  const fileRequest = useMemo<FileRequest | null>(() => fileActive === null ? null : { snapshot: fileActive }, [fileActive, fileCandidatesRevision])
   const currentFiles = result?.request === fileRequest ? result?.rows : undefined
   const skillActive = token?.trigger === '/' && online
   const skillRequest = useMemo(() => skillActive ? { generation, catalogGeneration, preset: view.agentPreset } : null,
@@ -148,7 +149,7 @@ export function useDraftCompletion(
     const controller = new AbortController()
     const fetchFiles = async () => {
       try {
-        const rows = await loadFileCandidates(fileRequest.snapshot.generation, query, controller.signal)
+        const rows = await loadFileCandidates(fileRequest.snapshot.generation, query, controller.signal, fileCandidatesRevision)
         if (!controller.signal.aborted) setResult({ request: fileRequest, rows })
       } catch {
         if (!controller.signal.aborted) setResult({ request: fileRequest, rows: null })
@@ -156,7 +157,7 @@ export function useDraftCompletion(
     }
     const timer = setTimeout(() => { void fetchFiles() }, 120)
     return () => { clearTimeout(timer); controller.abort() }
-  }, [fileRequest, loadFileCandidates, query])
+  }, [fileRequest, loadFileCandidates, query, fileCandidatesRevision])
 
   useLayoutEffect(() => {
     if (disabled) setSnapshot(null)
@@ -260,7 +261,8 @@ export function useDraftCompletion(
       files.push(draftFileReference(start, row.label, row.mention, row.kind))
       files.sort((a, b) => a.offset - b.offset)
     }
-    if (!actions.onTextChange(next.text, active.generation, active.text, files)) return false
+    const fileRevision = row.kind === 'file' || row.kind === 'folder' ? fileCandidatesRevision : undefined
+    if (!actions.onTextChange(next.text, active.generation, active.text, files, fileRevision)) return false
     setDismissed(active)
     setRestore({ ...next, generation, catalogGeneration, keepOpen: descent !== undefined })
     if (row.kind === 'model') actions.onOpenModelPicker()
