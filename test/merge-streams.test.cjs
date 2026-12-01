@@ -1959,19 +1959,27 @@ test('API-6 mergeSessionSearch, mergeAgentPresetRosters & agentPreset projection
   assert.equal(resolveRemotePresetName('standard', undefined, NAME, 'zh'), `[${NAME}] 标准模式`)
   assert.equal(resolveRemotePresetName('cordis', undefined, NAME, 'en'), `[${NAME}] Creator mode`)
   assert.equal(resolveRemotePresetName('custom', 'SpecWriter', NAME, 'en'), `[${NAME}] SpecWriter`)
+  assert.equal(resolveRemotePresetName('constructor', undefined, NAME, 'en'), `[${NAME}] constructor`)
 
   const mergedPresets = mergeAgentPresetRosters(
     { presets: [{ id: 'standard', isDefault: true }] },
-    { presets: [{ id: 'standard', isDefault: true }, { id: 'ptc', isDefault: false }, { id: 'custom', name: '审计' }] },
+    { presets: [{ id: 'standard', isDefault: true }, { id: 'ptc', isDefault: false }, { id: 'custom', name: '[审计] 模式' }] },
     { serverId: SID, serverName: NAME },
     'zh',
   )
-  assert.deepEqual(mergedPresets, {
+  const fromBothHosts = mergeAgentPresetRosters(
+    mergedPresets,
+    { presets: [{ id: 'standard', isDefault: true }] },
+    { serverId: 'b2c3d4e5', serverName: 'Second Host' },
+    'zh',
+  )
+  assert.deepEqual(fromBothHosts, {
     presets: [
       { id: 'standard', isDefault: true },
-      { id: V('standard'), name: `[${NAME}] 标准模式`, isDefault: false },
-      { id: V('ptc'), name: `[${NAME}] PTC 模式`, isDefault: false },
-      { id: V('custom'), name: `[${NAME}] 审计`, isDefault: false },
+      { id: V('standard'), name: `[${NAME}] 标准模式`, currentSessionName: '标准模式', isDefault: false },
+      { id: V('ptc'), name: `[${NAME}] PTC 模式`, currentSessionName: 'PTC 模式', isDefault: false },
+      { id: V('custom'), name: `[${NAME}] [审计] 模式`, currentSessionName: '[审计] 模式', isDefault: false },
+      { id: toVirtual('b2c3d4e5', 'standard'), name: '[Second Host] 标准模式', currentSessionName: '标准模式', isDefault: false },
     ],
   })
 

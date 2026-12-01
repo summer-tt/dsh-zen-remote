@@ -531,8 +531,7 @@ export declare function composeMergedWorkspaceFrames(local: LocalWorkspaceLists,
  * valid remote hit's `sessionId`.
  */
 export declare function mergeSessionSearch(localResult: unknown, remoteResult: unknown, serverId: string): unknown;
-/** Format one remote agent preset display name with localized built-in fallback
- * and `[<serverName>] ` prefix so the origin server stays clear. */
+/** Disambiguate a remote preset in a multi-Host picker or management view. */
 export declare function resolveRemotePresetName(presetId: string, rawName: unknown, serverName: string, lang?: MergerLang): string;
 /**
  * Merge one server's `agentPresets/list` roster onto the local answer: every

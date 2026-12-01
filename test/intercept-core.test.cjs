@@ -2332,8 +2332,8 @@ test('API-6: session/search & agentPresets/* merge across local and remote, prot
     value: {
       presets: [
         { id: 'standard', isDefault: true },
-        { id: toVirtual(SERVER_ID, 'ptc'), name: '[测试服务器] PTC 模式', isDefault: false },
-        { id: toVirtual(SERVER_ID, 'custom'), name: '[测试服务器] 代码审查', isDefault: false },
+        { id: toVirtual(SERVER_ID, 'ptc'), name: '[测试服务器] PTC 模式', currentSessionName: 'PTC 模式', isDefault: false },
+        { id: toVirtual(SERVER_ID, 'custom'), name: '[测试服务器] 代码审查', currentSessionName: '代码审查', isDefault: false },
       ],
     },
   })

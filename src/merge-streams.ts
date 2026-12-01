@@ -1793,20 +1793,20 @@ const BUILTIN_PRESET_NAMES: Record<MergerLang, Readonly<Record<string, string>>>
   },
 }
 
-/** Format one remote agent preset display name with localized built-in fallback
- * and `[<serverName>] ` prefix so the origin server stays clear. */
+function remotePresetBaseName(presetId: string, rawName: unknown, lang: MergerLang): string {
+  if (typeof rawName === 'string' && rawName.trim() !== '') return rawName
+  const builtIn = BUILTIN_PRESET_NAMES[lang === 'en' ? 'en' : 'zh']
+  return Object.hasOwn(builtIn, presetId) ? builtIn[presetId]! : presetId
+}
+
+/** Disambiguate a remote preset in a multi-Host picker or management view. */
 export function resolveRemotePresetName(
   presetId: string,
   rawName: unknown,
   serverName: string,
   lang: MergerLang = 'zh',
 ): string {
-  const resolvedLang: MergerLang = lang === 'en' ? 'en' : 'zh'
-  const base =
-    typeof rawName === 'string' && rawName.trim() !== ''
-      ? rawName
-      : (BUILTIN_PRESET_NAMES[resolvedLang][presetId] ?? presetId)
-  return `[${serverName}] ${base}`
+  return `[${serverName}] ${remotePresetBaseName(presetId, rawName, lang)}`
 }
 
 /**
@@ -1826,10 +1826,12 @@ export function mergeAgentPresetRosters(
   const remotePresets: Record<string, unknown>[] = []
   for (const item of remoteResult.presets) {
     if (!isPlainObject(item) || typeof item.id !== 'string' || item.id === '') continue
+    const currentSessionName = remotePresetBaseName(item.id, item.name, lang)
     remotePresets.push({
       ...item,
       id: toVirtual(identity.serverId, item.id),
-      name: resolveRemotePresetName(item.id, item.name, identity.serverName, lang),
+      name: `[${identity.serverName}] ${currentSessionName}`,
+      currentSessionName,
       isDefault: false,
     })
   }
