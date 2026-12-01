@@ -873,13 +873,17 @@ test('draft external references cross the authenticated routes with the selected
   const { directory, workspace, services } = await fixture(t)
   const root = await realpath(directory)
   workspace.path = join(root, 'data workspace')
-  const outside = join(root, 'outside')
+  const outside = join(root, 'code')
+  const grants = join(root, 'draft-grants.json')
+  const { readDraftPathGrants } = require('../lib/new-conversation/draft-path-grants.js')
   await mkdir(workspace.path)
   await mkdir(outside)
   await mkdir(join(workspace.path, 'node_modules'))
   await writeFile(join(workspace.path, 'node_modules', 'ignored.txt'), '')
   await writeFile(join(workspace.path, 'inside.txt'), '')
   await writeFile(join(outside, 'private.txt'), '')
+  await mkdir(join(outside, 'docs'))
+  await symlink(workspace.path, join(outside, 'alias'), 'junction')
   const ctx = new Context()
   const controls = new Map()
   const previousHome = process.env.HOME
@@ -891,7 +895,7 @@ test('draft external references cross the authenticated routes with the selected
   const getExternal = () => ctx.reflect.get('draftExternalFileReferences')
   await waitUntil(() => getExternal() !== undefined)
   const entrypoint = join(process.env.DSH_INSTALL_DIR, 'lib/bin.js')
-  const lookup = remote => createDraftFileCandidates(() => services.workspaceRegistry, entrypoint, getExternal, remote)
+  const lookup = remote => createDraftFileCandidates(() => services.workspaceRegistry, entrypoint, getExternal, remote, (device, workspaceId) => readDraftPathGrants(grants, device, workspaceId))
   const secret = 'd'.repeat(64)
   const headers = { 'x-zen-remote-secret': secret, 'x-zen-remote-via': 'gateway',
     'x-zen-remote-role': 'desktop-client', 'x-zen-remote-device': 'paired-device' }
@@ -925,15 +929,41 @@ test('draft external references cross the authenticated routes with the selected
     return body.value
   }
   assert.equal((await local(outside + '/', { 'x-test-denied': 'true' })).status, 403)
-  assert.deepEqual(await value(local(outside + '/')), [{ path: join(outside, 'private.txt'), kind: 'file', external: true }])
+  assert.ok((await value(local(outside + '/'))).some(row => row.path === join(outside, 'private.txt')))
   assert.deepEqual(await value(remote(outside + '/')), [])
   assert.deepEqual(await value(remote('~/')), [{ path: workspace.path, kind: 'directory', external: true, browseOnly: true }])
   assert.deepEqual(await value(remote(root + '/data')), [{ path: workspace.path, kind: 'directory', external: true, browseOnly: true }])
   assert.deepEqual(await value(remote(workspace.path + '/')), [{ path: join(workspace.path, 'inside.txt'), kind: 'file', external: true }])
+  const grant = { device: 'paired-device', workspaceId: request.workspaceId, root: outside }
+  const save = entries => writeFile(grants, JSON.stringify(entries), { mode: 0o600 })
+  await save([{ ...grant, device: 'other-device' }, { ...grant, workspaceId: 'other-workspace' }, { ...grant, root: '/' }])
+  assert.deepEqual(await value(remote(outside + '/')), [])
+  await save([grant])
+  assert.deepEqual(await value(remote(outside)), [{ path: outside, kind: 'directory', external: true }])
+  assert.deepEqual(await value(remote(outside + '/')), [
+    { path: join(outside, 'docs'), kind: 'directory', external: true },
+    { path: join(outside, 'private.txt'), kind: 'file', external: true },
+  ])
+  assert.deepEqual(await value(remote(outside + '/alias/')), [])
+  assert.ok((await value(remote('~/'))).some(row => row.path === outside && !row.browseOnly))
+  await save([])
+  assert.deepEqual(await value(remote(outside + '/')), [])
+  await save([grant])
+  const provider = getExternal()
+  const revokeDuringSearch = createDraftFileCandidates(() => services.workspaceRegistry, entrypoint, () => ({
+    async list(query, signal, scope) {
+      const rows = await provider.list(query, signal, scope)
+      if (scope.root === outside) await save([])
+      return rows
+    },
+  }), true, (device, workspaceId) => readDraftPathGrants(grants, device, workspaceId))
+  assert.deepEqual(await revokeDuringSearch({ workspaceId: request.workspaceId, query: outside + '/' }, new AbortController().signal, grant.device), [])
+  await save([grant])
   const config = await listenForDraftRequests(t, async (req, res) => controls.get('/_dsh/at-enhancement/config')(req, res))
   assert.equal((await postDraftLookup(config, { enabled: false })).status, 200)
   assert.deepEqual(await value(local(outside + '/')), [])
   assert.deepEqual(await value(remote('~/')), [])
+  assert.deepEqual(await value(remote(outside + '/')), [])
   assert.deepEqual(await value(remote(workspace.path + '/')), [{ path: 'inside.txt', kind: 'file' }])
 })
 

@@ -1,4 +1,4 @@
-import { realpath } from 'node:fs/promises'
+import { lstat, realpath } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { isAbsolute, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -22,7 +22,7 @@ export interface DraftFileCandidate {
   readonly browseOnly?: true
 }
 
-export type ListDraftFileCandidates = (request: DraftFileCandidatesRequest, signal: AbortSignal) => Promise<readonly DraftFileCandidate[]>
+export type ListDraftFileCandidates = (request: DraftFileCandidatesRequest, signal: AbortSignal, device?: string) => Promise<readonly DraftFileCandidate[]>
 
 interface DraftExternalFileReferences {
   list(query: string, signal: AbortSignal, workspace?: { readonly root: string; readonly excludedDirectories: readonly string[] }): Promise<readonly DraftFileCandidate[] | undefined>
@@ -124,14 +124,25 @@ async function loadWorkspaceFileSearch(entrypoint: string | undefined): Promise<
   }
 }
 
+async function canonicalDirectory(path: string) {
+  try {
+    if (await realpath(path) !== path) return undefined
+    const info = await lstat(path)
+    return info.isDirectory() ? info : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export function createDraftFileCandidates(
   getRegistry: () => WorkspaceRegistry | undefined,
   entrypoint = process.argv[1],
   getExternal?: () => unknown,
   remote = false,
+  getGrantedRoots?: (device: string, workspaceId: string) => Promise<readonly string[]>,
 ): ListDraftFileCandidates {
   let implementation: ReturnType<typeof loadWorkspaceFileSearch> | undefined
-  return async ({ workspaceId, query }, signal) => {
+  return async ({ workspaceId, query }, signal, device) => {
     signal.throwIfAborted()
     const registry = getRegistry()
     if (typeof registry?.get !== 'function') throw draftFileCandidatesUnsupported()
@@ -150,14 +161,52 @@ export function createDraftFileCandidates(
       const rows = await external.list(query, signal, workspace)
       signal.throwIfAborted()
       if (!await stillRegistered()) throw missing()
-      signal.throwIfAborted()
-      if (rows?.length) {
-        const candidates = draftFileCandidateRows(rows.map(row => ({ ...row, external: true })), query)
-        if (!remote) return candidates
-        const displayRoot = root.replaceAll('\\', '/')
-        return candidates.filter(row => row.browseOnly === true
-          ? displayRoot === row.path || displayRoot.startsWith(`${row.path}/`)
-          : isAbsolute(row.path) && isWorkspaceRelative(relative(root, row.path)))
+      const candidates = (found: NonNullable<typeof rows>) => draftFileCandidateRows(found.map(row => ({ ...row, external: true })), query)
+      if (workspace === undefined) {
+        if (rows?.length) return candidates(rows)
+      } else if (rows !== undefined) {
+        const within = (row: DraftFileCandidate, scope: string) => row.browseOnly === true
+          ? scope === row.path || scope.startsWith(`${row.path}/`)
+          : isAbsolute(row.path) && isWorkspaceRelative(relative(scope, row.path))
+        const base = candidates(rows).filter(row => within(row, root))
+        const additional: DraftFileCandidate[] = []
+        if (device && getGrantedRoots !== undefined) {
+          const used = new Map<string, NonNullable<Awaited<ReturnType<typeof canonicalDirectory>>>>()
+          for (const granted of await getGrantedRoots(device, workspaceId)) {
+            signal.throwIfAborted()
+            if (granted === root) continue
+            const status = await canonicalDirectory(granted)
+            if (status === undefined) continue
+            const rows = await external.list(query, signal, { ...workspace, root: granted })
+            if (!rows?.length) continue
+            used.set(granted, status)
+            for (const row of candidates(rows).filter(row => within(row, granted))) {
+              // The granted directory itself can be cited. Its ancestors only open the next level.
+              additional.push(row.browseOnly && row.path === granted
+                ? { path: row.path, kind: row.kind, external: true }
+                : row)
+            }
+          }
+          if (additional.length > 0) {
+            for (const [granted, before] of used) {
+              const after = await canonicalDirectory(granted)
+              if (after?.ino !== before.ino || after.dev !== before.dev) {
+                additional.length = 0
+                break
+              }
+            }
+            if (!await stillRegistered()) throw missing()
+            const current = await getGrantedRoots(device, workspaceId)
+            if ([...used.keys()].some(granted => !current.includes(granted))) additional.length = 0
+          } else if (!await stillRegistered()) throw missing()
+        }
+        signal.throwIfAborted()
+        const byPath = new Map(base.map(row => [row.path, row]))
+        for (const row of additional) {
+          const prior = byPath.get(row.path)
+          if (prior === undefined || (prior.browseOnly && !row.browseOnly)) byPath.set(row.path, row)
+        }
+        if (byPath.size > 0) return [...byPath.values()].slice(0, MAX_RESULTS)
       }
     }
     const normalized = query.replaceAll('\\', '/')

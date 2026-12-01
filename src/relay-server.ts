@@ -2103,7 +2103,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           }
           const request = parseDraftFileCandidatesRequest(args.request)
           hangUp.signal.throwIfAborted()
-          const value = await options.listDraftFileCandidates(request, hangUp.signal)
+          const value = await options.listDraftFileCandidates(request, hangUp.signal, device)
           if (!hangUp.signal.aborted) responseJson(res, 200, { ok: true, value: draftFileCandidateRows(value, request.query) })
           return
         }

@@ -55,6 +55,7 @@ import { createRelayPool } from './relay-pool.js'
 import { ensurePeerIdentity, readPeerNetwork } from './state-store.js'
 import { NewConversationHost, NewConversationError, isManagedConversation, parseNewConversationRequest, saveRecentConversationHost } from './new-conversation/index.js'
 import { createDraftSkillCandidates } from './new-conversation/draft-skill-candidates.js'
+import { DRAFT_PATH_GRANTS_FILE, readDraftPathGrants } from './new-conversation/draft-path-grants.js'
 import { createDraftFileCandidates } from './new-conversation/draft-file-candidates.js'
 import { createNewConversationRoute, NEW_CONVERSATION_ROUTE } from './new-conversation-routes.js'
 import { createRemoteModelControlsRoute, REMOTE_MODEL_CONTROLS_ROUTE } from './magpie-controls.js'
@@ -893,7 +894,9 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   const getWorkspaceRegistry = () => getHostService('workspaceRegistry') as ReturnType<Parameters<typeof createDraftFileCandidates>[0]>
   const getDraftExternalFiles = () => getHostService('draftExternalFileReferences')
   const listLocalDraftFileCandidates = createDraftFileCandidates(getWorkspaceRegistry, undefined, getDraftExternalFiles)
-  const listDraftFileCandidates = createDraftFileCandidates(getWorkspaceRegistry, undefined, getDraftExternalFiles, true)
+  const listDraftFileCandidates = createDraftFileCandidates(getWorkspaceRegistry, undefined, getDraftExternalFiles, true,
+    (device, workspaceId) => readDraftPathGrants(join(home, DRAFT_PATH_GRANTS_FILE), device, workspaceId),
+  )
   const listDraftSkillCandidates = createDraftSkillCandidates(() => getHostService('sessionSkillCatalog'))
   let publishNewRemoteSession = (_sessionId: string): void => {}
   let submitLocalConversation: Parameters<typeof createNewConversationRoute>[0]['submitLocal'] =

@@ -7,7 +7,8 @@ const path = require('node:path')
 const { createRelayHandler, loadServerId } = require('../lib/relay-server.js')
 const { createShareStore } = require('../lib/share-store.js')
 const { createRelayPool } = require('../lib/relay-pool.js')
-const { RelayError } = require('../lib/relay-client.js')
+const { createRelayClient, RelayError } = require('../lib/relay-client.js')
+const { waitUntil } = require('./helpers/intercept-harness.cjs')
 const { createClientHandler } = require('../lib/client-routes.js')
 const { installIntercept } = require('../lib/intercept.js')
 const { installFetchRouteIntercept, FILE_UPLOAD_PATH, SESSION_EXPORT_PATH } = require('../lib/fetch-route-intercept.js')
@@ -2010,6 +2011,7 @@ async function bootStack(opts = {}) {
     secret: SECRET,
     store,
     gateway,
+    listDraftFileCandidates: opts.listDraftFileCandidates,
     serverInfo: {
       serverId: loadServerId(home),
       serverName: () => serverName,
@@ -2053,6 +2055,7 @@ async function bootStack(opts = {}) {
   env.serverId = loadServerId(home)
   env.token = paired.token
   env.deviceId = paired.id
+  env.gwPort = gwPort
   env.stop = async () => {
     handler.closeAll('e2e teardown')
     await stopAll({ close: (done) => { target.closeAllConnections(); target.close(done) } }, gw.child)
@@ -2157,6 +2160,59 @@ async function drainInto(iterator, sink) {
     }
   } catch { /* the abort path ends here */ }
 }
+
+test('draft path grants follow the gateway-authenticated device and the selected Host', async (t) => {
+  const { createDraftFileCandidates } = require('../lib/new-conversation/draft-file-candidates.js')
+  const { readDraftPathGrants } = require('../lib/new-conversation/draft-path-grants.js')
+  if (!process.env.DSH_AT_ENHANCEMENT_ENTRY || !process.env.DSH_INSTALL_DIR) return t.skip('requires the enhancement plugin and DSH installation')
+  const plugin = await import(require('node:url').pathToFileURL(process.env.DSH_AT_ENHANCEMENT_ENTRY).href)
+  const { Context } = await import('@deepseek-ai/cordis')
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(ROOT, 'draft-paths-')))
+  const registered = path.join(root, 'registered')
+  const code = path.join(root, 'data', 'code')
+  const policy = path.join(root, 'policy.json')
+  fs.mkdirSync(registered)
+  fs.mkdirSync(code, { recursive: true })
+  fs.writeFileSync(path.join(code, 'read me.md'), '')
+  const ctx = new Context()
+  ctx.provide('webServer', { register: () => () => {} })
+  ctx.provide('profileContext', { dir: root })
+  ctx.plugin({ ...plugin, inject: ['webServer', 'profileContext'] }, { enabled: true })
+  await waitUntil(() => ctx.reflect.get('draftExternalFileReferences') !== undefined)
+  const lookup = file => createDraftFileCandidates(() => ({ get: id => id === 'workspace' ? { path: registered } : undefined }),
+    path.join(process.env.DSH_INSTALL_DIR, 'lib/bin.js'), () => ctx.reflect.get('draftExternalFileReferences'), true,
+    (device, workspaceId) => readDraftPathGrants(file, device, workspaceId))
+  const first = await bootStack({ listDraftFileCandidates: lookup(policy) })
+  t.after(first.stop)
+  const second = await bootStack({ listDraftFileCandidates: lookup(path.join(root, 'second-policy.json')) })
+  t.after(second.stop)
+  const { pool } = makePool(path.join(root, 'paired.json'))
+  t.after(() => pool.stop())
+  const pair = (env, token = env.token, deviceId = env.deviceId) => pool.pair({ serverUrl: `http://127.0.0.1:${env.proxyPort}`, token, deviceId })
+  const hostA = await pair(first)
+  const hostB = await pair(second)
+  assert.equal(hostA.ok, true)
+  assert.equal(hostB.ok, true)
+  await waitFor(() => [first, second].every(env => pool.getByServerId(env.serverId)?.client.state === 'online'))
+  fs.writeFileSync(policy, JSON.stringify([{ device: first.deviceId, workspaceId: 'workspace', root: code }]))
+  const { createNewConversationRoute, NEW_CONVERSATION_ROUTE } = require('../lib/new-conversation-routes.js')
+  const handler = createNewConversationRoute({ admit: () => ({}), getPool: () => pool })
+  const server = http.createServer((req, res) => { void handler(req, res) })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve) }))
+  const query = async (hostId, query) => (await postRoute(server.address().port, NEW_CONVERSATION_ROUTE, {
+    hostId, fileCandidates: { query, workspaceId: 'workspace' },
+  })).json()
+  assert.deepEqual(await query(first.serverId, path.dirname(code)), { ok: true, value: [{ path: path.dirname(code), kind: 'directory', external: true, browseOnly: true }] })
+  assert.deepEqual(await query(first.serverId, code), { ok: true, value: [{ path: code, kind: 'directory', external: true }] })
+  assert.deepEqual(await query(first.serverId, code + '/'), { ok: true, value: [{ path: path.join(code, 'read me.md'), kind: 'file', external: true }] })
+  assert.deepEqual(await query(second.serverId, code + '/'), { ok: true, value: [] })
+  const other = await pairDesktop(first.gwPort, 'another device')
+  const otherClient = createRelayClient({ getServerUrl: () => `http://127.0.0.1:${first.proxyPort}`, getToken: () => other.token })
+  t.after(() => otherClient.stop())
+  await otherClient.connect()
+  assert.deepEqual(await otherClient.invoke('session', 'draftFileCandidates', { request: { workspaceId: 'workspace', query: code + '/' } }), [])
+})
 
 test('e2e MS-9: two main servers pair into one sub-client — the sidebar merges in PAIRING order with -1/-2 names, session/list follows, and unpairing one leaves the other serving', async () => {
   const MS9_NAME = 'MS9同名服务器'
