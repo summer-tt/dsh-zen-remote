@@ -30,9 +30,9 @@ function observable(initial) {
 const wrapped = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
 const entry = '__modules["client/index.js"](__localRequire, module, module.exports);'
 assert.ok(wrapped.includes(entry))
-const wiring = wrapped.replace(entry, 'module.exports = __localRequire("./client/new-conversation-wiring.js");')
+const wiring = wrapped.replace(entry, 'module.exports = { ...__localRequire("./client/new-conversation-wiring.js"), ...__localRequire("./client/new-conversation/NewConversationPanel.js") };')
 
-async function bench(t, { legacy = false, permissionOptions = [], noWorkspace = false, oldHost = false } = {}) {
+async function bench(t, { legacy = false, permissionOptions = [], noWorkspace = false, oldHost = false, secondary = false } = {}) {
   const posts = []
   let grants = permissionOptions
   const lookups = []
@@ -52,6 +52,8 @@ async function bench(t, { legacy = false, permissionOptions = [], noWorkspace = 
   let binding
   let openError
   let api
+  let mainSession
+  const components = {}
   const workspace = {
     openSession(id) {
       if (openError !== undefined) throw openError
@@ -85,13 +87,18 @@ async function bench(t, { legacy = false, permissionOptions = [], noWorkspace = 
     },
     effect(register) { effects.push(register()) },
     inject() {},
-    get: name => name === 'uiWorkspace' ? workspace : undefined,
+    get: name => name === 'uiWorkspace' ? workspace : name === 'uiSession' ? { current: { value: mainSession === undefined ? undefined : { key: mainSession } } } : undefined,
   }
   let timerId = 0
   const timeout = (callback) => { timers.set(++timerId, callback); return timerId }
   const clear = id => { timers.delete(id) }
   const browser = {
-    __ModuleLoader__: { load({ factory }) { api = factory(() => ({ createElement: () => null })) } },
+    dshDesktop: { isSecondaryWindow: secondary },
+    __ModuleLoader__: { load({ factory }) {
+      const element = (type, props) => ({ type, props })
+      api = factory(() => ({ createElement: element, jsx: element, jsxs: element }))
+      Object.assign(components, factory(() => ({ createElement: element, jsx: element, jsxs: element, useState: value => [value] })))
+    } },
     setInterval: () => 1,
     clearInterval() {},
     setTimeout: timeout,
@@ -136,9 +143,15 @@ async function bench(t, { legacy = false, permissionOptions = [], noWorkspace = 
   assert.equal(noWorkspace ? open(undefined, HOST) : openDraft(HOST), true)
   await tick()
   const { actions, hooks: { view } } = registrations.get(legacy ? 'main' : 'conversation.hero.draftComposer').inject()
+  const active = registrations.get('conversation.hero.draftTarget')?.inject().hooks.active
   const generation = () => view.getSnapshot().target.generation
   return {
     list, workspaces, storage, posts, opens, panels, openDraft, view, actions, generation, lookups,
+    setMain(id) { mainSession = id; list.set({ ids: [], byId: {} }) },
+    renderTarget(id, renderWorkspace, renderNativeTarget) {
+      return components.NativeDraftTarget({ useView: select => select(view.getSnapshot()), useActive: select => select(active.getSnapshot()),
+        draftAvailable: id === undefined, targetSessionId: id, actions, renderWorkspace, renderNativeTarget })
+    },
     grant: options => { grants = options },
     settle: () => receipt.resolve({ ok: true, value: { sessionId: ID, preferenceSaved: true } }),
     reject: code => receipt.resolve({ ok: false, error: { code } }),
@@ -157,6 +170,37 @@ async function bench(t, { legacy = false, permissionOptions = [], noWorkspace = 
     timerCount: () => timers.size,
   }
 }
+
+test('second window remote hero scopes the native workspace menu without changing the original draft', async t => {
+  const first = await bench(t)
+  const second = await bench(t, { secondary: true })
+  const here = `zr~${HOST}~${WORKSPACE}`
+  const there = `zr~${OTHER}~${WORKSPACE}`
+  const rows = [
+    { workspaceId: WORKSPACE, title: 'Local', sessionIds: [] },
+    { workspaceId: here, title: 'cdev-x-v1.1 · same', originalTitle: 'same', sessionIds: [] },
+    { workspaceId: there, title: 'Other · same', originalTitle: 'same', sessionIds: [] },
+  ]
+  for (const window of [first, second]) window.workspaces.set({ items: rows, archivedSessionIds: [] })
+  second.cancel()
+  second.setMain(ID)
+  let menu
+  second.renderTarget(ID, options => { menu = options; return null }, () => assert.fail('remote main hero must scope the native picker'))
+  assert.deepEqual(rows.filter(row => menu.filterWorkspace(row.workspaceId)).map(row => menu.workspaceTitle(row.workspaceId, row.title)), ['same'])
+  menu.onPick(there)
+  assert.equal(second.view.getSnapshot().target.workspaceId, WORKSPACE)
+  menu.onPick(here)
+  await tick()
+  const oldTarget = second.view.getSnapshot().target
+  second.actions.onSelectHost(OTHER)
+  second.actions.onSelectWorkspace('stale', oldTarget)
+  assert.equal(second.view.getSnapshot().target.hostId, OTHER)
+  assert.notEqual(second.view.getSnapshot().target.workspaceId, 'stale')
+  assert.equal(first.view.getSnapshot().target.hostId, HOST)
+  assert.equal(first.view.getSnapshot().target.workspaceId, WORKSPACE)
+  assert.equal(first.view.getSnapshot().workspaces[0].label, 'same')
+  assert.equal(second.view.getSnapshot().workspaces[0].displayId, there)
+})
 
 test('draft permission changes abort old lookups and are frozen into first-send retries', async t => {
   const full = 'danger-full-access'

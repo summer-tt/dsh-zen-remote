@@ -253,8 +253,8 @@ export type UseNewConversationView = <S>(selector: (view: NewConversationView) =
 /** Stable callbacks the wiring provides. */
 export interface NewConversationPanelActions {
     readonly onSelectHost: (hostId: HostId) => void;
-    readonly onOpenHostDraft?: (hostId: HostId) => void;
-    readonly onSelectWorkspace: (workspaceId: WorkspaceId) => void;
+    readonly onOpenHostDraft?: (hostId: HostId, workspaceId?: string) => void;
+    readonly onSelectWorkspace: (workspaceId: WorkspaceId, target?: Pick<NewConversationView['target'], 'hostId' | 'generation'>) => void;
     readonly remoteWorkspace?: (hostId: HostId, generation: number) => RemoteWorkspaceActions;
     readonly onSelectPreset?: (id: string) => void;
     readonly onRefreshPermission?: () => void;

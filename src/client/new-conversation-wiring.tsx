@@ -176,7 +176,10 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
   let draftNavigation: AbortSignal | undefined
   let panelGeneration = 0
   const lifetime = new AbortController()
-  const mainSession = () => mainSessionIdOf(ctx.sessions.list.getSnapshot().byId)
+  const mainSession = () => {
+    const uiSession = ctx.get('uiSession') as { current?: { value?: { key?: SessionId } } } | undefined
+    return uiSession?.current === undefined ? mainSessionIdOf(ctx.sessions.list.getSnapshot().byId) : uiSession.current.value?.key
+  }
   const isOpen = () => navigation === undefined
     ? ctx.layout.panelInfo.getSnapshot().activePanelId === NEW_CONVERSATION_PANEL_ID
     : draftNavigation?.aborted === false
@@ -339,7 +342,8 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       const ws = hostWorkspace(row.workspaceId)
       const hostName = hosts.find(host => host.hostId === ws.hostId)?.displayName
       const prefix = hostName === undefined ? undefined : `${hostName} · `
-      const label = prefix !== undefined && row.title.startsWith(prefix) ? row.title.slice(prefix.length) : row.title
+      const original = (row as { originalTitle?: string }).originalTitle
+      const label = original ?? (prefix !== undefined && row.title.startsWith(prefix) ? row.title.slice(prefix.length) : row.title)
       return ws.hostId === state.hostId ? [{ workspaceId: ws.workspaceId, displayId: row.workspaceId, label, path: row.path }] : []
     })
     if (addedWorkspace?.hostId === state.hostId && addedWorkspace.workspaceId === state.workspaceId) {
@@ -557,8 +561,9 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     publish()
   }
 
-  function selectWorkspace(id: string) {
+  function selectWorkspace(id: string, expected?: { hostId: HostId; generation: number }) {
     const current = target.state.getSnapshot()
+    if (expected !== undefined && (!isOpen() || current.hostId !== expected.hostId || current.generation !== expected.generation)) return
     if (current.workspaceId === undefined && drafts.read(current.hostId, id) === ''
       && draftImages.read(draftKey(current.hostId, id)).length === 0 && readPending(current.hostId, id) === null) {
       drafts.adoptHostDraft(current.hostId, id)
@@ -869,7 +874,10 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     }),
     actions: {
     onSelectHost: hostId => selectNativeOrDraftHost(hostId, () => target.selectHost(hostId)),
-    onOpenHostDraft: hostId => selectNativeOrDraftHost(hostId, () => { open(undefined, hostId) }),
+    onOpenHostDraft: (hostId, workspaceId) => selectNativeOrDraftHost(hostId, () => {
+      if (workspaceId === undefined) open(undefined, hostId)
+      else if (hostWorkspace(workspaceId).hostId === hostId && ctx.workspaces.list.getSnapshot().items.some(row => row.workspaceId === workspaceId)) open(workspaceId)
+    }),
     onSelectWorkspace: selectWorkspace,
     remoteWorkspace,
     onSelectPreset: id => {

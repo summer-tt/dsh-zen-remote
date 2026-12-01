@@ -42,7 +42,7 @@ import {
 import { DRAFT_IMAGE_LIMIT } from '../../client-data/draft-images.ts'
 import { MAX_DRAFT_IMAGE_BYTES } from '../../upload-limits.ts'
 import {
-  isBareModelCommand, isLocalWorkspace, LOCAL_HOST, pastedImages, submitActivation, submitBlockOf,
+  hostWorkspace, isBareModelCommand, LOCAL_HOST, pastedImages, submitActivation, submitBlockOf,
   type DraftTargetState, type HostDirectorySnapshot, type HostId,
   type SubmitGateInput, type WorkspaceId,
 } from './target.ts'
@@ -266,8 +266,8 @@ export type UseNewConversationView = <S>(selector: (view: NewConversationView) =
 /** Stable callbacks the wiring provides. */
 export interface NewConversationPanelActions {
   readonly onSelectHost: (hostId: HostId) => void
-  readonly onOpenHostDraft?: (hostId: HostId) => void
-  readonly onSelectWorkspace: (workspaceId: WorkspaceId) => void
+  readonly onOpenHostDraft?: (hostId: HostId, workspaceId?: string) => void
+  readonly onSelectWorkspace: (workspaceId: WorkspaceId, target?: Pick<NewConversationView['target'], 'hostId' | 'generation'>) => void
   readonly remoteWorkspace?: (hostId: HostId, generation: number) => RemoteWorkspaceActions
   readonly onSelectPreset?: (id: string) => void
   readonly onRefreshPermission?: () => void
@@ -479,9 +479,10 @@ function workspacePathSuffix(path: string, paths: readonly string[]): string {
   return path
 }
 
-function DraftWorkspacePicker({ view, actions, renderFactorySlot }: {
+function DraftWorkspacePicker({ view, actions, renderFactorySlot, renderWorkspace }: {
   view: NewConversationView
   actions: NewConversationPanelActions
+  renderWorkspace?: NativeWorkspaceControl | undefined
   renderFactorySlot?: RenderNativeDirectoryBrowser | undefined
 }) {
   const { target, directory, workspaces, copy, canAddRemoteWorkspace } = view
@@ -522,7 +523,23 @@ function DraftWorkspacePicker({ view, actions, renderFactorySlot }: {
   const openDialogDirectly = items.length === 0 && canAdd
   const selected = workspaces.find(workspace => workspace.workspaceId === target.workspaceId)
   return <>
-    <Picker
+    {renderWorkspace !== undefined && (hostId === LOCAL_HOST || items.length > 0) ? <>
+      {renderWorkspace({
+        label: selected?.label,
+        selectedId: selected?.displayId,
+        filterWorkspace: id => hostWorkspace(id).hostId === hostId,
+        workspaceTitle: (id, title) => workspaces.find(workspace => workspace.displayId === id)?.label ?? title,
+        allowAddWorkspace: hostId === LOCAL_HOST,
+        onPick: id => {
+          const workspace = hostWorkspace(id)
+          if (workspace.hostId === hostId) actions.onSelectWorkspace(workspace.workspaceId, target)
+        },
+      })}
+      {hostId !== LOCAL_HOST && canAdd && <button type="button" className="zr-newc-picker" ref={trigger}
+        aria-haspopup="dialog" onClick={openAdd} disabled={directory.phase !== 'ready'}>
+        <IconPlusOutlineRegular size={16} />{words.menuAdd}
+      </button>}
+    </> : <Picker
       kind="workspace"
       label={openDialogDirectly ? words.menuAdd : selected?.label ?? (items.length === 0 ? copy.noWorkspaces : copy.chooseWorkspace)}
       ariaLabel={openDialogDirectly ? words.menuAdd : copy.ariaWorkspacePicker}
@@ -537,10 +554,10 @@ function DraftWorkspacePicker({ view, actions, renderFactorySlot }: {
       onSelect={id => {
         setOpen(false)
         if (id === addId) openAdd()
-        else if (id !== target.workspaceId) actions.onSelectWorkspace(id)
+        else if (id !== target.workspaceId) actions.onSelectWorkspace(id, target)
       }}
       disabled={directory.phase !== 'ready' || (items.length === 0 && !canAdd)}
-    />
+    />}
     {adding && remote !== undefined && <NativeRemoteWorkspaceDialog
       renderFactorySlot={renderFactorySlot} host={hostName(copy, directory, hostId)} zh={zh} actions={remote} available={canAdd} onClose={() => setAdding(false)}
     />}
@@ -678,10 +695,9 @@ function DraftImageRail({ images, copy, locked, onRemove }: {
 /** Host and workspace selection for the native hero row. */
 export function NewConversationTarget({ useView, actions, renderWorkspace, renderDraftPreset, renderFactorySlot }: NewConversationPanelProps & { renderWorkspace?: NativeWorkspaceControl; renderDraftPreset?: NativeDraftPreset }) {
   const view = useView(state => state)
-  const { target, directory, workspaces, presets, agentPreset, copy } = view
+  const { target, directory, presets, agentPreset, copy } = view
   const [presetMenuOpen, setPresetMenuOpen] = useState(false)
   const mode = copy.title === '新会话' ? '模式' : 'Mode'
-  const selectedWorkspace = workspaces.find(workspace => workspace.workspaceId === target.workspaceId)
   const fallbackPreset = presets !== undefined && (
     <Picker
       kind="preset"
@@ -699,18 +715,8 @@ export function NewConversationTarget({ useView, actions, renderWorkspace, rende
   return (
     <>
       <HostPicker copy={copy} directory={directory} hostId={target.hostId} onSelect={actions.onSelectHost} />
-      {target.hostId === LOCAL_HOST && renderWorkspace !== undefined ? renderWorkspace({
-        label: selectedWorkspace?.label,
-        selectedId: selectedWorkspace?.displayId,
-        filterWorkspace: id => (fromVirtual(id)?.serverId ?? LOCAL_HOST) === target.hostId,
-        workspaceTitle: (id, title) => workspaces.find(workspace => workspace.displayId === id)?.label ?? title,
-        allowAddWorkspace: true,
-        onPick: id => {
-          const origin = fromVirtual(id)
-          if ((origin?.serverId ?? LOCAL_HOST) !== target.hostId) return
-          actions.onSelectWorkspace(origin === undefined ? id : origin.id.replace(/^#\d+~/u, ''))
-        },
-      }) : <DraftWorkspacePicker key={target.hostId} view={view} actions={actions} renderFactorySlot={renderFactorySlot} />}
+      <DraftWorkspacePicker key={target.hostId} view={view} actions={actions}
+        renderWorkspace={renderWorkspace} renderFactorySlot={renderFactorySlot} />
       {renderDraftPreset === undefined ? fallbackPreset : renderDraftPreset({
         options: presets ?? [],
         selectedId: agentPreset,
@@ -1042,18 +1048,31 @@ export function NativeDraftTarget({ useActive, draftAvailable, children, targetS
   const directory = draft.useView(view => view.directory)
   const copy = draft.useView(view => view.copy)
   const mainSessionId = draft.useView(view => view.mainSessionId)
+  const workspaces = draft.useView(view => view.workspaces)
   if (useActive(active => active && draftAvailable)) return <NewConversationTarget {...draft} />
   if (renderNativeTarget === undefined) return children
   const hostId = fromVirtual(targetSessionId ?? '')?.serverId ?? LOCAL_HOST
   const name = hostEntry(directory, hostId)?.label
   const prefix = name === undefined ? undefined : `[${name}] `
-  const nativeTarget = renderNativeTarget((id, label) => {
-    if ((fromVirtual(id)?.serverId ?? LOCAL_HOST) !== hostId) return undefined
+  const mainTarget = draftAvailable || (targetSessionId !== undefined && targetSessionId === mainSessionId)
+  const filterWorkspace = (id: string) => hostWorkspace(id).hostId === hostId
+  const workspaceTitle = (id: string, title: string) => {
+    const hostPrefix = name === undefined ? undefined : `${name} · `
+    return workspaces.find(row => row.displayId === id)?.label
+      ?? (hostPrefix !== undefined && title.startsWith(hostPrefix) ? title.slice(hostPrefix.length) : title)
+  }
+  const displayPreset = (id: string, label: string) => {
+    if (!filterWorkspace(id)) return undefined
     return prefix !== undefined && label.startsWith(prefix) ? label.slice(prefix.length) : label
-  }, hostId === LOCAL_HOST ? isLocalWorkspace : undefined)
+  }
+  const nativeTarget = hostId !== LOCAL_HOST && mainTarget && draft.renderWorkspace !== undefined
+    ? draft.renderWorkspace({
+      filterWorkspace, workspaceTitle, allowAddWorkspace: false,
+      onPick: id => { if (filterWorkspace(id)) draft.actions.onOpenHostDraft?.(hostId, id) },
+    }) : renderNativeTarget(displayPreset, hostId === LOCAL_HOST || mainTarget ? filterWorkspace : undefined)
   return <>
-    {(draftAvailable || (targetSessionId !== undefined && targetSessionId === mainSessionId)) && draft.actions.onOpenHostDraft !== undefined && (
-      <HostPicker copy={copy} directory={directory} hostId={hostId} onSelect={draft.actions.onOpenHostDraft} />
+    {mainTarget && draft.actions.onOpenHostDraft !== undefined && (
+      <HostPicker copy={copy} directory={directory} hostId={hostId} onSelect={id => draft.actions.onOpenHostDraft?.(id)} />
     )}
     {nativeTarget}
   </>
