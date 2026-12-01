@@ -302,8 +302,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     if (permissionCatalog?.generation !== generation) return 'unavailable'
     if (permissionCatalog.error !== undefined) return permissionCatalog.error
     if (permissionCatalog.options === undefined) return 'checking'
-    return (preset === undefined ? permissionCatalog.options.length > 0 : permissionCatalog.options.some(option => option.value === preset))
-      ? 'ready' : 'not-granted'
+    return preset === undefined || permissionCatalog.options.some(option => option.value === preset) ? 'ready' : 'preset-unavailable'
   }
 
   function closeDraftRequests(): void {
@@ -543,7 +542,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     const state = target.state.getSnapshot()
     if (state.generation !== fileTargetGeneration) {
       fileTargetGeneration = state.generation
-      if (state.hostId === 'local') permissionPreset = undefined
+      if (state.hostId !== presetHost) permissionPreset = undefined
       invalidateFileCandidates()
     }
     if (state.hostId !== presetHost) {
@@ -781,7 +780,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
             publish()
           }
           const message = rejected
-            ? (zh ? '所选 Host 无法应用该权限。请核对 Host 授权后再发送。' : 'This Host could not apply the selected permission. Review the Host grants before sending again.')
+            ? (zh ? '所选 Host 无法应用该权限。请选择该 Host 支持的权限后再发送。' : 'This Host could not apply the selected permission. Choose a preset supported by this Host before sending again.')
             : (zh ? '上次提交的权限当前不可用。请在所选 Host 恢复该权限后重试。' : 'Restore the permission from the previous submission on this Host, then retry.')
           return { ok: false as const, message }
         }
@@ -889,13 +888,9 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     onSelectPermission: (value, generation) => {
       const current = target.state.getSnapshot()
       if (disposed || !isOpen() || current.hostId === 'local' || current.generation !== generation
+        || (value !== undefined && permissionState(value) !== 'ready')
         || inFlight.has(draftKey(current.hostId, current.workspaceId)) || readPending(current.hostId, current.workspaceId) !== null) return
       selectPermission(value)
-      publish()
-    },
-    onRefreshPermission: () => {
-      loadPermissionCatalog(true)
-      invalidateFileCandidates()
       publish()
     },
     onTextChange: (text, expectedGeneration, expectedText, fileReferences, expectedFileCandidatesRevision) => {

@@ -1,16 +1,16 @@
 export declare const DRAFT_PERMISSION_CATALOG = "draftPermissionCatalog";
-export declare const DRAFT_PERMISSION_GRANTS = "zen-remote-draft-permission-grants.json";
 export interface DraftPermissionOption {
     readonly value: string;
     readonly name: string;
     readonly description?: string;
+    readonly fullAccess?: true;
 }
 export declare function isDraftPermissionName(value: unknown): value is string;
 export declare function parseDraftPermissionAddress(value: unknown): {
     workspaceId: string;
 };
 export declare function parseDraftPermissionOptions(value: unknown): readonly DraftPermissionOption[];
-export declare function createDraftPermissionPolicy(file: string, getPresets: () => unknown, hasWorkspace: (id: string) => boolean): {
+export declare function createDraftPermissionPolicy(getPresets: () => unknown, hasWorkspace: (id: string) => boolean): {
     catalog(device: string, workspaceId: string): Promise<{
         options: DraftPermissionOption[];
     }>;

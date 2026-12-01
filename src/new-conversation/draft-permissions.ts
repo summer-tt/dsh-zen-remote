@@ -1,13 +1,12 @@
-import { readDraftGrantsFile } from './draft-grants-file.js'
 import { NewConversationError } from './index.js'
 
 export const DRAFT_PERMISSION_CATALOG = 'draftPermissionCatalog'
-export const DRAFT_PERMISSION_GRANTS = 'zen-remote-draft-permission-grants.json'
 
 export interface DraftPermissionOption {
   readonly value: string
   readonly name: string
   readonly description?: string
+  readonly fullAccess?: true
 }
 
 export function isDraftPermissionName(value: unknown): value is string {
@@ -29,7 +28,8 @@ export function parseDraftPermissionOptions(value: unknown): readonly DraftPermi
     if (row === null || typeof row !== 'object' || !('value' in row) || !isDraftPermissionName(row.value)
       || !('name' in row) || typeof row.name !== 'string' || row.name.length > 256) return []
     const description = 'description' in row && typeof row.description === 'string' ? row.description.slice(0, 1000) : undefined
-    return [{ value: row.value, name: row.name, ...(description === undefined ? {} : { description }) }]
+    return [{ value: row.value, name: row.name, ...(description === undefined ? {} : { description }),
+      ...('fullAccess' in row && row.fullAccess === true ? { fullAccess: true as const } : {}) }]
   })
 }
 
@@ -40,36 +40,33 @@ interface HostPresets {
   set(session: unknown, preset: string): void
 }
 
-/** Grants are independent of folder grants and never change the Host default. */
-async function readGrants(file: string, device: string, workspaceId: string): Promise<ReadonlySet<string>> {
-  const rows = await readDraftGrantsFile(file)
-  return new Set(rows.flatMap(row => {
-    if (row === null || typeof row !== 'object' || !('device' in row) || row.device !== device
-      || !('workspaceId' in row) || row.workspaceId !== workspaceId || !('presets' in row) || !Array.isArray(row.presets)) return []
-    return row.presets.filter(isDraftPermissionName)
-  }))
+function isFullAccess(spec: ReturnType<HostPresets['resolve']>): boolean {
+  return spec.sandbox === 'danger-full-access' && spec.approval === 'never'
 }
 
-export function createDraftPermissionPolicy(file: string, getPresets: () => unknown, hasWorkspace: (id: string) => boolean) {
-  const discover = async (device: string, workspaceId: string) => {
-    if (!device || !hasWorkspace(workspaceId)) return undefined
-    const granted = await readGrants(file, device, workspaceId)
+export function createDraftPermissionPolicy(getPresets: () => unknown, hasWorkspace: (id: string) => boolean) {
+  const discover = (device: string, workspaceId: string) => {
+    if (!device) throw new NewConversationError(403, 'forbidden', 'An authenticated device is required')
+    if (!hasWorkspace(workspaceId)) throw new NewConversationError(404, 'workspace-not-found', 'The selected workspace does not exist')
     const service = getPresets() as HostPresets | undefined
-    if (!hasWorkspace(workspaceId) || granted.size === 0 || typeof service?.catalog !== 'function'
-      || typeof service.resolve !== 'function' || typeof service.current !== 'function' || typeof service.set !== 'function') return undefined
-    const options = parseDraftPermissionOptions(service.catalog()).filter(option => granted.has(option.value))
-    return { service, options }
+    if (typeof service?.catalog !== 'function' || typeof service.resolve !== 'function'
+      || typeof service.current !== 'function' || typeof service.set !== 'function') {
+      throw new NewConversationError(409, 'draft-permissions-unsupported', 'The selected Host does not support explicit draft permissions')
+    }
+    return { service, options: parseDraftPermissionOptions(service.catalog()) }
   }
   return {
     async catalog(device: string, workspaceId: string) {
-      return { options: (await discover(device, workspaceId))?.options ?? [] }
+      const { service, options } = discover(device, workspaceId)
+      return { options: options.map(option => option.value !== 'danger-full-access' && isFullAccess(service.resolve(option.value))
+        ? { ...option, fullAccess: true as const } : option) }
     },
     async resolve(device: string, workspaceId: string, preset: string) {
-      const result = await discover(device, workspaceId)
-      if (!result?.options.some(option => option.value === preset)) throw new NewConversationError(403, 'draft-permission-denied', 'The Host has not granted this permission preset for this device and workspace')
+      const result = discover(device, workspaceId)
+      if (!result.options.some(option => option.value === preset)) throw new NewConversationError(403, 'draft-permission-denied', 'This permission preset is not available on the selected Host')
       const spec = result.service.resolve(preset)
       return {
-        fullAccess: preset === 'danger-full-access' && spec.sandbox === 'danger-full-access' && spec.approval === 'never',
+        fullAccess: isFullAccess(spec),
         apply(session: unknown) { result.service.set(session, preset) },
         matches(session: unknown) { return result.service.current(session) === preset },
       }

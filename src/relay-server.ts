@@ -2100,14 +2100,15 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           if (!device) throw new NewConversationError(403, 'forbidden', 'An authenticated device is required')
           const request = isPlainObject(args) && Object.keys(args).length === 1 ? args.request : undefined
           const { workspaceId } = parseDraftPermissionAddress(request)
-          const value = await options.describeDraftPermissions?.(device, workspaceId) ?? { options: [] }
+          if (options.describeDraftPermissions === undefined) throw new NewConversationError(409, 'draft-permissions-unsupported', 'Draft permissions are unavailable')
+          const value = await options.describeDraftPermissions(device, workspaceId)
           if (!hangUp.signal.aborted) responseJson(res, 200, { ok: true, value })
           return
         }
         if (isDraftFileCandidates) {
           // Paired devices can already create a Session in any registered
-          // Workspace. This dedicated lookup returns only contained path names
-          // and their kinds, using the same Workspace IDs as submission.
+          // Workspace. The selected preset determines whether lookup may extend
+          // beyond it, using the same Workspace IDs and resolver as submission.
           if (device === '') throw new NewConversationError(403, 'forbidden', 'An authenticated device is required')
           if (options.listDraftFileCandidates === undefined) throw draftFileCandidatesUnsupported()
           if (!isPlainObject(args) || Object.keys(args).some(key => key !== 'request')) {

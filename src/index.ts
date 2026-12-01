@@ -55,7 +55,7 @@ import { createRelayPool } from './relay-pool.js'
 import { ensurePeerIdentity, readPeerNetwork } from './state-store.js'
 import { NewConversationHost, NewConversationError, isManagedConversation, parseNewConversationRequest, saveRecentConversationHost } from './new-conversation/index.js'
 import { createDraftSkillCandidates } from './new-conversation/draft-skill-candidates.js'
-import { createDraftPermissionPolicy, DRAFT_PERMISSION_GRANTS } from './new-conversation/draft-permissions.js'
+import { createDraftPermissionPolicy } from './new-conversation/draft-permissions.js'
 import { DRAFT_PATH_GRANTS_FILE, readDraftPathGrants } from './new-conversation/draft-path-grants.js'
 import { createDraftFileCandidates } from './new-conversation/draft-file-candidates.js'
 import { createNewConversationRoute, NEW_CONVERSATION_ROUTE } from './new-conversation-routes.js'
@@ -893,7 +893,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     journalDirectory: join(home, 'zen-remote-new-conversations'),
   })
   const getWorkspaceRegistry = () => getHostService('workspaceRegistry') as ReturnType<Parameters<typeof createDraftFileCandidates>[0]>
-  const draftPermissionPolicy = createDraftPermissionPolicy(join(home, DRAFT_PERMISSION_GRANTS),
+  const draftPermissionPolicy = createDraftPermissionPolicy(
     () => getHostService('permissionPresets'), id => getWorkspaceRegistry()?.get(id) !== undefined)
   const getDraftExternalFiles = () => getHostService('draftExternalFileReferences')
   const listLocalDraftFileCandidates = createDraftFileCandidates(getWorkspaceRegistry, undefined, getDraftExternalFiles)

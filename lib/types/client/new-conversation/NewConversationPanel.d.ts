@@ -257,7 +257,6 @@ export interface NewConversationPanelActions {
     readonly onSelectWorkspace: (workspaceId: WorkspaceId, target?: Pick<NewConversationView['target'], 'hostId' | 'generation'>) => void;
     readonly remoteWorkspace?: (hostId: HostId, generation: number) => RemoteWorkspaceActions;
     readonly onSelectPreset?: (id: string) => void;
-    readonly onRefreshPermission?: () => void;
     readonly onSelectPermission?: (value: string | undefined, generation: number) => void;
     readonly onTextChange: (text: string, expectedGeneration?: number, expectedText?: string, fileReferences?: readonly DraftFileReference[], expectedFileCandidatesRevision?: number) => boolean;
     readonly loadSkillCandidates: (generation: number, preset: string | undefined, signal: AbortSignal) => Promise<readonly import('../../client-data/draft-skills.ts').DraftSkillCandidate[]>;

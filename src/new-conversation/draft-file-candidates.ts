@@ -164,10 +164,10 @@ export function createDraftFileCandidates(
     const selected = await resolveSelected?.()
     const external = isExternalQuery(query) ? getExternal?.() as DraftExternalFileReferences | undefined : undefined
     if (typeof external?.list === 'function') {
-      const workspace = remote ? { root, excludedDirectories: (await (implementation ??= loadWorkspaceFileSearch(entrypoint))).excludedDirectories } : undefined
+      const workspace = remote && selected?.fullAccess !== true ? { root, excludedDirectories: (await (implementation ??= loadWorkspaceFileSearch(entrypoint))).excludedDirectories } : undefined
       if (!await stillRegistered()) throw missing()
       signal.throwIfAborted()
-      const rows = await external.list(query, signal, selected?.fullAccess === true ? undefined : workspace)
+      const rows = await external.list(query, signal, workspace)
       signal.throwIfAborted()
       if (!await stillRegistered()) throw missing()
       const candidates = (found: NonNullable<typeof rows>) => draftFileCandidateRows(found.map(row => ({ ...row, external: true })), query)

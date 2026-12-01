@@ -203,29 +203,33 @@ test('loads the public model-selection listener from the launched DSH package an
 })
 
 test('an explicit permission is validated and applied before the first prompt, including retries', async (t) => {
-  const { directory, services, newHost, log } = await fixture(t)
+  const { services, newHost, log } = await fixture(t)
   const { createDraftPermissionPolicy } = require('../lib/new-conversation/draft-permissions.js')
-  const policyFile = join(directory, 'permissions.json')
   const presets = new WeakMap()
-  const known = ['read-only', 'workspace-write', 'danger-full-access']
+  const alias = 'custom-full'
+  const known = ['read-only', 'workspace-write', 'danger-full-access', alias]
   const hostPresets = {
     catalog: () => ({ options: known.map(value => ({ value, name: value })) }),
-    resolve: value => ({ sandbox: value, approval: value === 'danger-full-access' ? 'never' : 'ask' }),
+    resolve: value => {
+      const sandbox = value === alias ? 'danger-full-access' : value
+      return { sandbox, approval: sandbox === 'danger-full-access' ? 'never' : 'ask' }
+    },
     set(session, preset) { presets.set(session, preset); log.push(['permission', preset]) },
     current: session => presets.get(session) ?? 'danger-full-access',
   }
-  const policy = createDraftPermissionPolicy(policyFile, () => hostPresets, id => services.workspaceRegistry.get(id) !== undefined)
+  const policy = createDraftPermissionPolicy(() => hostPresets, id => services.workspaceRegistry.get(id) !== undefined)
   const mode = 'read-only'
   const input = { ...request, permissionPreset: mode }
   const host = newHost()
   const opts = { resolvePermission: (workspaceId, preset) => policy.resolve('device-1', workspaceId, preset) }
-  await assert.rejects(host.submit('device-1', input, opts), { code: 'draft-permission-denied' })
+  await assert.rejects(host.submit('device-1', { ...input, permissionPreset: 'unknown' }, opts), { code: 'draft-permission-denied' })
   assert.deepEqual(log, [])
-  await writeFile(policyFile, JSON.stringify([{ device: 'device-1', workspaceId: request.workspaceId, presets: [mode] }]), { mode: 0o600 })
-  assert.deepEqual(await policy.catalog('device-1', request.workspaceId), { options: [{ value: mode, name: mode }] })
-  assert.deepEqual(await policy.catalog('device-2', request.workspaceId), { options: [] })
-  assert.deepEqual(await policy.catalog('device-1', 'other-workspace'), { options: [] })
-  await assert.rejects(host.submit('device-1', { ...input, permissionPreset: 'danger-full-access' }, opts), { code: 'draft-permission-denied' })
+  const catalog = { options: known.map(value => ({ value, name: value, ...(value === alias ? { fullAccess: true } : {}) })) }
+  assert.equal((await policy.resolve('device-1', request.workspaceId, alias)).fullAccess, true)
+  assert.deepEqual(await policy.catalog('device-1', request.workspaceId), catalog)
+  assert.deepEqual(await policy.catalog('device-2', request.workspaceId), catalog)
+  await assert.rejects(policy.catalog('device-1', 'other-workspace'), { code: 'workspace-not-found' })
+  await assert.rejects(policy.resolve('', request.workspaceId, mode), { code: 'forbidden' })
   const prompt = services.sessionController.prompt
   services.sessionController.prompt = req => {
     assert.equal(hostPresets.current(services.agents.get(req.sessionId).session), mode)

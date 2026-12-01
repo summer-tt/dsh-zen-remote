@@ -270,7 +270,6 @@ export interface NewConversationPanelActions {
   readonly onSelectWorkspace: (workspaceId: WorkspaceId, target?: Pick<NewConversationView['target'], 'hostId' | 'generation'>) => void
   readonly remoteWorkspace?: (hostId: HostId, generation: number) => RemoteWorkspaceActions
   readonly onSelectPreset?: (id: string) => void
-  readonly onRefreshPermission?: () => void
   readonly onSelectPermission?: (value: string | undefined, generation: number) => void
   readonly onTextChange: (text: string, expectedGeneration?: number, expectedText?: string, fileReferences?: readonly DraftFileReference[], expectedFileCandidatesRevision?: number) => boolean
   readonly loadSkillCandidates: (generation: number, preset: string | undefined, signal: AbortSignal) => Promise<readonly import('../../client-data/draft-skills.ts').DraftSkillCandidate[]>
@@ -973,7 +972,7 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
           <div className="zr-newc-footerTools">
             {target.hostId !== LOCAL_HOST && actions.onSelectPermission !== undefined && (
               <DraftPermissionPicker key={target.hostId} options={view.permissionOptions ?? []} value={view.permissionPreset}
-                state={view.permissionState ?? 'unavailable'} onRefresh={actions.onRefreshPermission}
+                state={view.permissionState ?? 'unavailable'}
                 hostName={hostName(copy, directory, target.hostId)} zh={copy.title === '新会话'} disabled={locked || pending}
                 onSelect={value => actions.onSelectPermission?.(value, target.generation)} />
             )}
