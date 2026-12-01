@@ -1814,7 +1814,7 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           refuse('method-not-bridged')
           return
         }
-        if (route.transport === 'connection-fetch' && options.getConnectionAdapterVersion?.(plugin) !== adapter.declaration.version) {
+        if (route.transport === 'connection-fetch' && options.getConnectionAdapterVersion?.(plugin) !== adapter.installedVersion) {
           refuse('version-mismatch')
           return
         }

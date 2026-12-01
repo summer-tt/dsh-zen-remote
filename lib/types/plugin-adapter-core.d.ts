@@ -155,11 +155,12 @@ export interface NormalizedAdapter {
      * the adapter's `surfaces` table (PB-19) — or the adapter does not
      * register. */
     versions: readonly string[];
+    installedVersion: string;
     routes: NormalizedAdapterRoute[];
     /** The digest of the ROUTE TABLE (locator and match included) — the
      * value the registry entry and the handshake both carry. */
     digest: string;
-    /** What went into the registry: version = the INSTALLED version, digest
+    /** What went into the registry: version = the bridge version, digest
      * = {@link digest}, routes = the forwardable (non-local) ones. */
     declaration: NormalizedDeclaration;
     hooks: AdapterHooks;

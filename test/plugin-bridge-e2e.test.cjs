@@ -1782,8 +1782,11 @@ test('e2e PB-24: a declarative v2 plugin — json-body, prefix, deny, rewriteIds
   }
 })
 
-test('rewind 0.24.1: authenticated Fetch routes use the session owner and enforce the live share', async (t) => {
+test('rewind 0.24.1 to 0.25.0: authenticated Fetch routes use the session owner and enforce the live share', async (t) => {
   const adapter = normalizeAdapter(ADAPTERS.find(({ plugin }) => plugin === 'dsh-rewind-plugin'), '0.24.1')
+  const newerAdapter = normalizeAdapter(ADAPTERS.find(({ plugin }) => plugin === 'dsh-rewind-plugin'), '0.25.0')
+  assert.equal(newerAdapter.digest, adapter.digest)
+  assert.equal(newerAdapter.declaration.version, adapter.declaration.version)
   const candidates = '/api/dsh-rewind/candidates'
   const preview = '/api/dsh-rewind/v1/preview'
   const commit = '/api/dsh-rewind/v1/commit'
@@ -1793,12 +1796,12 @@ test('rewind 0.24.1: authenticated Fetch routes use the session owner and enforc
   const localHits = []
   const results = {
     [candidates]: { candidates: [{ seq: 17, time: 42, preview: sessionId }] },
-    [preview]: { headSeq: 22, withdraw: { text: sessionId, attachments: [] }, files: { available: false, reason: 'no-checkpoint' } },
+    [preview]: { headSeq: 22, withdraw: { text: sessionId, attachments: [{ type: 'image', attachment: { attachmentId: 'sha256:fixture', mediaType: 'image/png', bytes: 7 } }] }, files: { available: false, reason: 'no-checkpoint' } },
     [commit]: { conversation: { rewound: true } },
   }
-  const registry = () => {
+  const registry = (registered = adapter) => {
     const r = createBridgeRegistry()
-    r.registerNormalized(adapter.declaration)
+    r.registerNormalized(registered.declaration)
     return r
   }
 
@@ -1807,6 +1810,7 @@ test('rewind 0.24.1: authenticated Fetch routes use the session owner and enforc
   async function startEndpoint(side, hits, beforeCookie = () => {}) {
     const raw = makeFakeHost()
     const fetchRoutes = new Map()
+    let rewound = false
     raw.prefixes.set('/api', {
       path: '/api',
       handler: async (req, res) => {
@@ -1854,6 +1858,10 @@ test('rewind 0.24.1: authenticated Fetch routes use the session owner and enforc
               hits.push({ side, pathname, body })
               if (side === 'client') return Response.json({ local: true }, { status: body === undefined ? 400 : 200 })
               if (body.seq === 99) return Response.json({ ok: false, error: { code: 'target-missing', message: 'No such sequence' } }, { status: 404 })
+              if (pathname === commit) {
+                if (rewound || body.headSeq !== 22) return Response.json({ ok: false, error: { code: 'head-changed' } }, { status: 409 })
+                rewound = true
+              }
               return Response.json({ ok: true, value: results[pathname] })
             },
           })
@@ -1866,15 +1874,15 @@ test('rewind 0.24.1: authenticated Fetch routes use the session owner and enforc
     }
   }
 
-  async function startOwner(side, bootHost, beforeCookie) {
+  async function startOwner(side, bootHost, registered, beforeCookie) {
     const endpoint = await startEndpoint(side, hostHits, beforeCookie)
-    const installed = { version: '0.24.1' }
+    const installed = { version: registered.installedVersion }
     endpoint.registerRoutes()
     const env = await bootHost({
       shared: [sessionId],
-      plugins: () => ({ [adapter.plugin]: { version: '0.24.1', digest: adapter.digest, serverScopeConsent: false } }),
+      plugins: () => ({ [adapter.plugin]: { version: registered.declaration.version, digest: registered.digest, serverScopeConsent: false } }),
       pluginBridge: {
-        registry: registry(), getConsent: () => ({}), adapters: [adapter],
+        registry: registry(registered), getConsent: () => ({}), adapters: [registered],
         getConnectionAdapterVersion: () => installed.version,
         loopback: createPluginLoopback({
           getTarget: () => ({ protocol: 'http:', port: endpoint.port }),
@@ -1886,9 +1894,9 @@ test('rewind 0.24.1: authenticated Fetch routes use the session owner and enforc
     return { ...env, installed }
   }
 
-  const ownerA = await startOwner('host-a', boot)
+  const ownerA = await startOwner('host-a', boot, adapter)
   let revokeDuringCookie = true
-  const ownerB = await startOwner('host-b', bootIsolated, () => {
+  const ownerB = await startOwner('host-b', bootIsolated, newerAdapter, () => {
     if (revokeDuringCookie) {
       revokeDuringCookie = false
       ownerB.store.unshare(sessionId, 'manual')
@@ -1950,15 +1958,18 @@ test('rewind 0.24.1: authenticated Fetch routes use the session owner and enforc
     assert.equal(response.status, 200, await response.clone().text())
     assert.deepEqual(await response.json(), { ok: true, value: results[pathname] })
   }
+  const retry = await post(commit, write)
+  assert.equal(retry.status, 409)
+  assert.equal((await retry.json()).error.code, 'head-changed')
   const conflict = await post(preview, { sessionId: da, seq: 99 })
   assert.equal(conflict.status, 404)
   assert.deepEqual(await conflict.json(), { ok: false, error: { code: 'target-missing', message: 'No such sequence' } })
 
-  ownerB.installed.version = '0.24.2'
+  ownerB.installed.version = '0.24.1'
   const hostChanged = await post(commit, write)
   assert.equal(hostChanged.status, 503)
   assert.equal((await hostChanged.json()).error.reason, 'plugin-mismatch')
-  ownerB.installed.version = '0.24.1'
+  ownerB.installed.version = '0.25.0'
   localVersion = '0.24.2'
   local.registerRoutes()
   const clientChanged = await post(commit, write)
@@ -1971,6 +1982,7 @@ test('rewind 0.24.1: authenticated Fetch routes use the session owner and enforc
   assert.deepEqual(hostHits, [
     { side: 'host-a', pathname: candidates, body: { sessionId } },
     { side: 'host-b', pathname: preview, body: { sessionId, seq: 17 } },
+    { side: 'host-b', pathname: commit, body: { sessionId, seq: 17, headSeq: 22, mode: 'both' } },
     { side: 'host-b', pathname: commit, body: { sessionId, seq: 17, headSeq: 22, mode: 'both' } },
     { side: 'host-a', pathname: preview, body: { sessionId, seq: 99 } },
   ])

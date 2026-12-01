@@ -153,11 +153,12 @@ export interface NormalizedAdapter {
    * the adapter's `surfaces` table (PB-19) — or the adapter does not
    * register. */
   versions: readonly string[]
+  installedVersion: string
   routes: NormalizedAdapterRoute[]
   /** The digest of the ROUTE TABLE (locator and match included) — the
    * value the registry entry and the handshake both carry. */
   digest: string
-  /** What went into the registry: version = the INSTALLED version, digest
+  /** What went into the registry: version = the bridge version, digest
    * = {@link digest}, routes = the forwardable (non-local) ones. */
   declaration: NormalizedDeclaration
   hooks: AdapterHooks
@@ -201,16 +202,19 @@ function fail(field: string, detail: string): never {
 export function normalizeAdapter(input: unknown, installedVersion: string, options?: { surfaceDigest?: string }): NormalizedAdapter {
   if (!isRecord(input)) fail('adapter', 'expected an object')
   for (const key of Object.keys(input)) {
-    if (key !== 'plugin' && key !== 'versions' && key !== 'routes' && key !== 'client' && key !== 'server' && key !== 'surfaces') {
+    if (key !== 'plugin' && key !== 'versions' && key !== 'routes' && key !== 'client' && key !== 'server' && key !== 'surfaces' && key !== 'bridgeVersion') {
       fail(key, 'unknown field (typo guard)')
     }
   }
-  const { plugin, versions, routes } = input
+  const { plugin, versions, routes, bridgeVersion } = input
   if (typeof plugin !== 'string' || plugin === '' || plugin.length > 214 || !PLUGIN_PATTERN.test(plugin)) {
     fail('plugin', `"${String(plugin)}" is not an npm package name`)
   }
   if (!Array.isArray(versions) || versions.length === 0 || versions.some((v) => typeof v !== 'string' || v === '')) {
     fail('versions', 'must be a non-empty array of version strings')
+  }
+  if (bridgeVersion !== undefined && (typeof bridgeVersion !== 'string' || !versions.includes(bridgeVersion))) {
+    fail('bridgeVersion', 'must name one of the explicitly supported versions')
   }
   // The surfaces table is validated whenever present, listed version or not
   // (a malformed credential must not lurk until the one version that needs it).
@@ -328,12 +332,13 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
   })
   normalized.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
 
-  const digest = adapterDigestOf(plugin, installedVersion, normalized)
+  const version = versions.includes(installedVersion) && typeof bridgeVersion === 'string' ? bridgeVersion : installedVersion
+  const digest = adapterDigestOf(plugin, version, normalized)
   // Existing raw HTTP adapters retain server consent. An authenticated
   // connection-fetch POST is scoped to the session it names in the body.
   const declaration: NormalizedDeclaration = {
     plugin,
-    version: installedVersion,
+    version,
     routes: normalized
       .filter((route) => !route.local)
       .map((route): NormalizedBridgeRoute => ({
@@ -373,7 +378,7 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
       hooks.server = { request: (ctx) => server.request!(ctx) }
     }
   }
-  return { plugin, versions: [...versions] as string[], routes: normalized, digest, declaration, hooks }
+  return { plugin, versions: [...versions] as string[], installedVersion, routes: normalized, digest, declaration, hooks }
 }
 
 /** The digest of one adapter's route table: sha256 over a canonical JSON of

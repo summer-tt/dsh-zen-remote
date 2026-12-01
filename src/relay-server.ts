@@ -2691,7 +2691,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
               adapterHangUp.signal,
               adapterRoute.transport === 'connection-fetch' ? () => {
                 if (!adapterOwnsRegistryEntry(adapter, bridge.registry.get(adapter.plugin)) ||
-                    bridge.getConnectionAdapterVersion?.(adapter.plugin) !== adapter.declaration.version) {
+                    bridge.getConnectionAdapterVersion?.(adapter.plugin) !== adapter.installedVersion) {
                   dispatchRefusal = 'plugin-mismatch'
                 } else if (hits.some((hit) => !isAccessible(hit.value))) {
                   dispatchRefusal = 'not-shared'
