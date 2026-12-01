@@ -80,6 +80,23 @@ export function formatDraftSessionMention({ id, label }: DraftCompletionSession)
   return `@[${label.replace(/[\\\]]/gu, '\\$&')}](dsh-session:${payload})`
 }
 
+/** Recover editable chips from stored draft text without changing its wire representation. */
+export function draftSessionReferenceSpans(text: string) {
+  return Array.from(text.matchAll(/@\[((?:\\[\\\]]|[^\\\]\n])*)\]\(dsh-session:([A-Za-z0-9_-]+)\)/gu)).flatMap(match => {
+    const [clipboardText, encodedLabel, payload] = match
+    if (encodedLabel === undefined || payload === undefined) return []
+    try {
+      const bytes = Uint8Array.from(atob(payload.replaceAll('-', '+').replaceAll('_', '/')), char => char.charCodeAt(0))
+      const id: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+      const label = encodedLabel.replace(/\\([\\\]])/gu, '$1')
+      if (typeof id !== 'string' || id === '' || formatDraftSessionMention({ id, label }) !== clipboardText) return []
+      return [{ offset: match.index, length: clipboardText.length, label, clipboardText }]
+    } catch {
+      return []
+    }
+  })
+}
+
 /** Make the selected skill match the Host's whitespace-bounded /name grammar. */
 export function replaceDraftSkill(text: string, token: DraftCompletionToken, name: string) {
   const { start } = token.span

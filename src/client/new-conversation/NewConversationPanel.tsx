@@ -27,13 +27,13 @@
  * every verdict on format, size and count belong to the wiring, so the same
  * verdict is given whether an image arrives by paste or is restored.
  */
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
-import type { DraftSlotProps, NativeDraftPreset, NativeWorkspaceControl, RenderNativeDirectoryBrowser } from './register.ts'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
+import type { DraftEditorHandle, DraftSlotProps, RenderDraftEditor, NativeDraftPreset, NativeWorkspaceControl, RenderNativeDirectoryBrowser } from './register.ts'
 import { fromVirtual } from '../../virtual-id.js'
 import { NativeRemoteWorkspaceDialog } from './NativeRemoteWorkspaceDialog.tsx'
 import { remoteWorkspaceCopy, type RemoteWorkspaceActions } from './RemoteWorkspaceDialog.tsx'
 import { useDraftCompletion } from './DraftCompletionMenu.tsx'
-import type { DraftCompletionSession, DraftFileCandidate } from './completion.ts'
+import { draftSessionReferenceSpans, type DraftCompletionSession, type DraftFileCandidate } from './completion.ts'
 import {
   Button, IconChevronLeftOutlineRegular, IconChevronRightOutlineRegular, IconCloseFillRegular,
   IconFolderCloseRegular, IconPlusOutlineRegular, ImageLightbox, Menu, observeComposition, type ImageLightboxLabels, type MenuEntry,
@@ -715,7 +715,7 @@ export function NewConversationTarget({ useView, actions, renderWorkspace, rende
  * Composer for a draft that has no Session binding yet: its text, and the
  * images pasted into it.
  */
-export function NewConversationComposer({ useView, actions, legacy = false }: NewConversationPanelProps & { legacy?: boolean }) {
+export function NewConversationComposer({ useView, actions, legacy = false, renderDraftEditor }: NewConversationPanelProps & { legacy?: boolean; renderDraftEditor?: RenderDraftEditor }) {
   // One subscription to the whole view: every member is published together
   // as one snapshot, so selecting members separately would gain nothing.
   const view = useView(member => member)
@@ -738,12 +738,21 @@ export function NewConversationComposer({ useView, actions, legacy = false }: Ne
   const [feedback, setFeedback] = useState<{ readonly generation: number; readonly message: string; readonly sent: boolean } | null>(null)
   const shownFeedback = feedback?.generation === target.generation ? feedback : null
   const hintId = useId()
-  const editor = useRef<HTMLTextAreaElement>(null)
+  const editor = useRef<DraftEditorHandle | null>(null)
+  const editorSurface = useRef<HTMLDivElement>(null)
+  const attachTextarea = useCallback((el: HTMLTextAreaElement | null) => {
+    editor.current = el === null ? null : {
+      read: () => ({ text: el.value, focused: el.ownerDocument.activeElement === el, start: el.selectionStart, end: el.selectionEnd }),
+      focus: () => { el.focus() },
+      select: offset => { el.setSelectionRange(offset, offset) },
+    }
+  }, [])
+  const references = useMemo(() => draftSessionReferenceSpans(text), [text])
   const imagePicker = useRef<HTMLInputElement>(null)
   const imagePickerTarget = useRef<number>()
   const composition = useRef<ReturnType<typeof observeComposition> | undefined>(undefined)
   useEffect(() => {
-    const document = editor.current?.ownerDocument
+    const document = editorSurface.current?.ownerDocument
     if (document === undefined) return
     const observer = observeComposition(document)
     composition.current = observer
@@ -838,6 +847,47 @@ export function NewConversationComposer({ useView, actions, legacy = false }: Ne
     })
   }
 
+  const onPaste = (event: ClipboardEvent<HTMLElement>): void => {
+    const transfer = event.clipboardData
+    if (transfer === null) return
+    const files = pastedImages(transfer)
+    if (files.length === 0) return
+    // The editor owns any plain text beside the images. An image-only paste
+    // must stop before Lexical can fall back to the clipboard's URI list.
+    if (transfer.getData('text/plain') === '') {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+    if (pasteLocked) return
+    setFeedback(null)
+    actions.onPasteImages(target.generation, files)
+  }
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>): void => {
+    // IME Enter commits the candidate before any completion or send gesture.
+    const composing = composition.current?.guards(event.nativeEvent) ?? event.nativeEvent.isComposing
+    if (composing) return
+    const picked = completion.onKeyDown(event)
+    if (!picked && (event.key !== 'Enter' || event.shiftKey)) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (!picked) activate()
+  }
+  const editorProps = {
+    className: 'zr-newc-text',
+    'data-zen-remote': 'new-conversation-text',
+    'aria-label': copy.title,
+    'aria-autocomplete': 'list' as const,
+    'aria-controls': completion.listId,
+    'aria-activedescendant': completion.activeId,
+    placeholder: ready ? copy.writeOrPasteFirst : copy.pickHostFirst,
+    onFocus: completion.readCaret,
+    onBlur: completion.onBlur,
+    onCompositionStart: completion.onCompositionStart,
+    onCompositionEnd: completion.onCompositionEnd,
+    onPasteCapture: onPaste,
+    onKeyDownCapture: onKeyDown,
+  }
+
   return (
     <div className="zr-newc-composer" data-zen-remote="new-conversation-composer" data-offline={offline || undefined} data-submitting={submitting || undefined}>
       {target.defaultHostReason === 'unpaired' && (
@@ -881,66 +931,21 @@ export function NewConversationComposer({ useView, actions, legacy = false }: Ne
           </p>
         )}
         {completion.menu}
-        <textarea
-          ref={editor}
-          rows={2}
-          className="zr-newc-text"
-          data-zen-remote="new-conversation-text"
-          aria-label={copy.title}
-          aria-autocomplete="list"
-          aria-controls={completion.listId}
-          aria-activedescendant={completion.activeId}
-          placeholder={ready ? copy.writeOrPasteFirst : copy.pickHostFirst}
-          value={text}
-          disabled={locked}
-          onFocus={event => { completion.readCaret(event.currentTarget) }}
-          onSelect={event => { completion.readCaret(event.currentTarget) }}
-          onBlur={completion.onBlur}
-          onCompositionStart={completion.onCompositionStart}
-          onCompositionEnd={event => { completion.onCompositionEnd(event.currentTarget) }}
-          onChange={(event) => {
-            setFeedback(null)
-            actions.onTextChange(event.currentTarget.value)
-            completion.readCaret(event.currentTarget)
-          }}
-          onPaste={(event) => {
-            const transfer = event.clipboardData
-            if (transfer === null) return
-            // Only a paste that carries an image is the draft's business; a
-            // plain text paste never reaches the wiring.
-            const files = pastedImages(transfer)
-            if (files.length === 0) return
-            const hasText = transfer.getData('text/plain') !== ''
-            // A request awaiting its retry is the next send, and it resends
-            // what it froze: an image added now would be on screen but in no
-            // message. The text beside the image, if any, is still the
-            // textarea's; the resume hint below already says why.
-            if (pasteLocked) {
-              if (!hasText) event.preventDefault()
-              return
-            }
-            // The images are the draft's. Text beside them, when the clipboard
-            // holds both, stays the textarea's: its own paste inserts it at the
-            // caret, as the native composer keeps both. So the default is
-            // prevented only when there is no text for it to insert.
-            if (!hasText) event.preventDefault()
-            setFeedback(null)
-            actions.onPasteImages(target.generation, files)
-          }}
-          onKeyDown={(event) => {
-            // Enter activates send, Shift+Enter inserts a line break, and IME Enter commits the candidate.
-            const composing = composition.current?.guards(event.nativeEvent) ?? event.nativeEvent.isComposing
-            if (composing) return
-            if (completion.onKeyDown(event)) {
-              event.preventDefault()
-              event.stopPropagation()
-              return
-            }
-            if (event.key !== 'Enter' || event.shiftKey) return
-            event.preventDefault()
-            activate()
-          }}
-        />
+        <div ref={editorSurface} className="zr-newc-editor" key={target.generation}>
+          {renderDraftEditor === undefined ? (
+            <textarea {...editorProps} ref={attachTextarea} rows={2} value={text} disabled={locked}
+              onSelect={completion.readCaret}
+              onChange={event => {
+                setFeedback(null)
+                actions.onTextChange(event.currentTarget.value)
+                completion.readCaret()
+              }} />
+          ) : renderDraftEditor({
+            ...editorProps, text, references, handle: editor, editable: !locked,
+            onTextChange: value => { setFeedback(null); actions.onTextChange(value) },
+            onSelectionChange: completion.readCaret,
+          })}
+        </div>
 
         <input ref={imagePicker} type="file" hidden multiple accept="image/png,image/jpeg,image/webp,image/gif"
           onChange={event => {

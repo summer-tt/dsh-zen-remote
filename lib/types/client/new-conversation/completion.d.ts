@@ -37,6 +37,13 @@ export declare function detectDraftCompletion(text: string, caret: number): Draf
 export declare function formatDraftFileMention(candidate: DraftFileCandidate, quoted: boolean, drill?: boolean): string | undefined;
 /** Encode the same JSON string and base64url payload as DSH's session URI. */
 export declare function formatDraftSessionMention({ id, label }: DraftCompletionSession): string;
+/** Recover editable chips from stored draft text without changing its wire representation. */
+export declare function draftSessionReferenceSpans(text: string): {
+    offset: number;
+    length: number;
+    label: string;
+    clipboardText: string;
+}[];
 /** Make the selected skill match the Host's whitespace-bounded /name grammar. */
 export declare function replaceDraftSkill(text: string, token: DraftCompletionToken, name: string): {
     caret: number;

@@ -84,11 +84,28 @@ type NativeTarget = (
   filterWorkspace?: (id: string) => boolean,
 ) => ReactNode
 
+export interface DraftEditorHandle {
+  read(): { readonly text: string; readonly focused: boolean; readonly start: number | null; readonly end: number | null }
+  focus(): void
+  select(offset: number): void
+}
+
+export type RenderDraftEditor = (props: import('react').HTMLAttributes<HTMLDivElement> & {
+  readonly text: string
+  readonly references: readonly { offset: number; length: number; label: string; clipboardText: string }[]
+  readonly handle: { current: DraftEditorHandle | null }
+  readonly editable: boolean
+  readonly placeholder: string
+  readonly onTextChange: (text: string) => void
+  readonly onSelectionChange: () => void
+}) => ReactNode
+
 export type DraftSlotProps = NewConversationPanelProps & {
   renderWorkspace?: NativeWorkspaceControl
   renderDraftPreset?: NativeDraftPreset
   targetSessionId?: string
   renderNativeTarget?: NativeTarget
+  renderDraftEditor?: RenderDraftEditor
   draftAvailable: boolean
   children?: ReactNode
   useActive: (select: (active: boolean) => boolean) => boolean
@@ -99,7 +116,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
     'conversation.hero.draftTarget': {
       kind: 'hoc'; scope: 'root'; owner: { readonly draftAvailable: boolean; readonly renderWorkspace: NativeWorkspaceControl; readonly renderDraftPreset?: NativeDraftPreset; readonly targetSessionId?: string; readonly renderNativeTarget?: NativeTarget }
     }
-    'conversation.hero.draftComposer': { kind: 'hoc'; scope: 'root'; owner: { readonly draftAvailable: boolean } }
+    'conversation.hero.draftComposer': { kind: 'hoc'; scope: 'root'; owner: { readonly draftAvailable: boolean; readonly renderDraftEditor?: RenderDraftEditor } }
   }
 }
 

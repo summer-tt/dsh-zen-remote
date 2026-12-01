@@ -10,6 +10,7 @@ import {
 import type { NewConversationPanelActions, NewConversationView } from './NewConversationPanel.tsx'
 import type { DraftSkillCandidate } from '../../client-data/draft-skills.ts'
 import { draftSessionReferenceAvailability } from './completion-sessions.ts'
+import type { DraftEditorHandle } from './register.ts'
 import { LOCAL_HOST } from './target.ts'
 
 const copy = (zh: boolean) => zh ? {
@@ -98,7 +99,7 @@ function sessionAge(at: number | undefined, zh: boolean): string | undefined {
 }
 
 export function useDraftCompletion(
-  view: NewConversationView, actions: NewConversationPanelActions, editor: RefObject<HTMLTextAreaElement>, disabled: boolean, legacy: boolean, pickImages?: () => void,
+  view: NewConversationView, actions: NewConversationPanelActions, editor: RefObject<DraftEditorHandle>, disabled: boolean, legacy: boolean, pickImages?: () => void,
 ) {
   const { target, text } = view
   const { generation, catalogGeneration } = target
@@ -161,10 +162,11 @@ export function useDraftCompletion(
   useLayoutEffect(() => {
     if (restore === null) return
     setRestore(null)
-    const el = editor.current
+    const handle = editor.current
+    const live = handle?.read()
     if (disabled || restore.text !== text || restore.generation !== generation || restore.catalogGeneration !== catalogGeneration
-      || el === null || el.ownerDocument.activeElement !== el || el.value !== restore.text) return
-    el.setSelectionRange(restore.caret, restore.caret)
+      || live?.focused !== true || live.text !== restore.text) return
+    handle?.select(restore.caret)
     setSnapshot(restore)
     setDismissed(restore.keepOpen ? null : restore)
   }, [restore, text, generation, catalogGeneration, disabled, editor])
@@ -228,18 +230,19 @@ export function useDraftCompletion(
     ? rows.find(row => row.id === exactQuery || (row.kind === 'skill' && row.name === exactQuery)) : undefined
   const activeRow = (highlight?.request === active ? rows.find(row => row.id === highlight.id) : undefined) ?? exact ?? rows[0]
   const activeIndex = activeRow === undefined ? -1 : rows.indexOf(activeRow)
-  const readCaret = (el: HTMLTextAreaElement): void => {
-    if (disabled || composing.current || el.ownerDocument.activeElement !== el || el.selectionStart !== el.selectionEnd) {
+  const readCaret = (): void => {
+    const live = editor.current?.read()
+    if (disabled || composing.current || live?.focused !== true || live.start === null || live.start !== live.end) {
       setSnapshot(null)
       return
     }
-    const next = { text: el.value, caret: el.selectionStart, generation, catalogGeneration }
+    const next = { text: live.text, caret: live.start, generation, catalogGeneration }
     setSnapshot(previous => sameEditor(previous, next) ? previous : next)
   }
   const pick = (row: Row, drill: boolean): boolean => {
-    const el = editor.current
-    if (active === null || token === null || el === null || composing.current || el.ownerDocument.activeElement !== el
-      || el.value !== active.text || el.selectionStart !== active.caret || el.selectionEnd !== active.caret) return false
+    const live = editor.current?.read()
+    if (active === null || token === null || composing.current || live?.focused !== true
+      || live.text !== active.text || live.start !== active.caret || live.end !== active.caret) return false
     const descent = drill && row.kind === 'folder' ? row.drill : undefined
     const action = row.kind === 'attach' || row.kind === 'model'
     const next = row.kind === 'skill'
@@ -255,7 +258,7 @@ export function useDraftCompletion(
   const select = (row: Row): void => {
     if (active !== null) setHighlight({ request: active, id: row.id })
   }
-  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): boolean => {
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>): boolean => {
     if (event.key === 'Enter') {
       // Holding the key that settled a row must not send on its next repeat.
       if (event.repeat && pickedWithEnter.current) return true
@@ -274,12 +277,13 @@ export function useDraftCompletion(
         pickedWithEnter.current = true
         return true
       }
-      const el = event.currentTarget
-      const live = { text: el.value, caret: el.selectionStart, generation, catalogGeneration }
+      const current = editor.current?.read()
       // Selection can change before React paints the menu. Keep a live completion
       // from falling through to first send even if its row has not rendered yet.
       if (activeRow !== undefined) return true
-      if (el.selectionStart !== el.selectionEnd || sameEditor(dismissed, live)) return false
+      if (current === undefined || current.start === null || current.start !== current.end) return false
+      const live = { text: current.text, caret: current.start, generation, catalogGeneration }
+      if (sameEditor(dismissed, live)) return false
       const liveToken = detectDraftCompletion(live.text, live.caret)
       return liveToken?.trigger === '@' || (liveToken?.trigger === '/' && (slashRows(liveToken.query).length > 0 || (skillRequest !== null && skillRows === undefined)))
     }
@@ -300,7 +304,7 @@ export function useDraftCompletion(
     onKeyDown,
     onBlur: () => { composing.current = false; pickedWithEnter.current = false; setSnapshot(null) },
     onCompositionStart: () => { composing.current = true; setSnapshot(null) },
-    onCompositionEnd: (el: HTMLTextAreaElement) => { composing.current = false; readCaret(el) },
+    onCompositionEnd: () => { composing.current = false; readCaret() },
     listId: open ? id : undefined,
     activeId: open && activeIndex >= 0 ? optionId(id, activeIndex) : undefined,
     menu: open ? <DraftCompletionMenu id={id} rows={rows} activeIndex={activeIndex} statuses={statuses}

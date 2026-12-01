@@ -155,6 +155,14 @@ export const NEW_CONVERSATION_CSS = `
   line-height: calc(24px + var(--dsh-content-font-delta, 0px));
   resize: none;
 }
+.zr-newc-text[data-composer-input] { overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.zr-newc-text[data-composer-input] p { margin: 0; }
+.zr-newc-text[data-composer-input]:has(> p:only-child > br:only-child)::before {
+  content: attr(data-placeholder);
+  position: absolute;
+  color: var(--dsw-alias-label-tertiary);
+  pointer-events: none;
+}
 .zr-newc-text[data-zen-remote="new-conversation-text"]::placeholder { color: var(--dsw-alias-label-tertiary); }
 .zr-newc-text[data-zen-remote="new-conversation-text"]:focus-visible { outline: none; }
 @media (pointer: coarse) {

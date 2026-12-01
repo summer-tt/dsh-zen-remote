@@ -28,9 +28,9 @@
  * verdict is given whether an image arrives by paste or is restored.
  */
 import { type ReactNode } from 'react';
-import type { DraftSlotProps, NativeDraftPreset, NativeWorkspaceControl, RenderNativeDirectoryBrowser } from './register.ts';
+import type { DraftSlotProps, RenderDraftEditor, NativeDraftPreset, NativeWorkspaceControl, RenderNativeDirectoryBrowser } from './register.ts';
 import { type RemoteWorkspaceActions } from './RemoteWorkspaceDialog.tsx';
-import type { DraftCompletionSession, DraftFileCandidate } from './completion.ts';
+import { type DraftCompletionSession, type DraftFileCandidate } from './completion.ts';
 import { type DraftTargetState, type HostDirectorySnapshot, type HostId, type WorkspaceId } from './target.ts';
 /** One image attached to the draft, as the wiring already holds it. */
 export interface DraftImageView {
@@ -295,8 +295,9 @@ export declare function NewConversationTarget({ useView, actions, renderWorkspac
  * Composer for a draft that has no Session binding yet: its text, and the
  * images pasted into it.
  */
-export declare function NewConversationComposer({ useView, actions, legacy }: NewConversationPanelProps & {
+export declare function NewConversationComposer({ useView, actions, legacy, renderDraftEditor }: NewConversationPanelProps & {
     legacy?: boolean;
+    renderDraftEditor?: RenderDraftEditor;
 }): import("react").JSX.Element;
 export declare function NativeDraftTarget({ useActive, draftAvailable, children, targetSessionId, renderNativeTarget, ...draft }: DraftSlotProps): string | number | boolean | import("react").JSX.Element | Iterable<ReactNode> | null | undefined;
 export declare function NativeDraftComposer({ useActive, draftAvailable, children, ...draft }: DraftSlotProps): string | number | boolean | import("react").JSX.Element | Iterable<ReactNode> | null | undefined;

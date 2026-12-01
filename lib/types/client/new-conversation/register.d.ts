@@ -75,11 +75,38 @@ export type NativeDraftPreset = (control: {
     onSelect: (id: string) => void;
 }, fallback: ReactNode) => ReactNode;
 type NativeTarget = (display: (id: string, name: string) => string | undefined, filterWorkspace?: (id: string) => boolean) => ReactNode;
+export interface DraftEditorHandle {
+    read(): {
+        readonly text: string;
+        readonly focused: boolean;
+        readonly start: number | null;
+        readonly end: number | null;
+    };
+    focus(): void;
+    select(offset: number): void;
+}
+export type RenderDraftEditor = (props: import('react').HTMLAttributes<HTMLDivElement> & {
+    readonly text: string;
+    readonly references: readonly {
+        offset: number;
+        length: number;
+        label: string;
+        clipboardText: string;
+    }[];
+    readonly handle: {
+        current: DraftEditorHandle | null;
+    };
+    readonly editable: boolean;
+    readonly placeholder: string;
+    readonly onTextChange: (text: string) => void;
+    readonly onSelectionChange: () => void;
+}) => ReactNode;
 export type DraftSlotProps = NewConversationPanelProps & {
     renderWorkspace?: NativeWorkspaceControl;
     renderDraftPreset?: NativeDraftPreset;
     targetSessionId?: string;
     renderNativeTarget?: NativeTarget;
+    renderDraftEditor?: RenderDraftEditor;
     draftAvailable: boolean;
     children?: ReactNode;
     useActive: (select: (active: boolean) => boolean) => boolean;
@@ -102,6 +129,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
             scope: 'root';
             owner: {
                 readonly draftAvailable: boolean;
+                readonly renderDraftEditor?: RenderDraftEditor;
             };
         };
     }

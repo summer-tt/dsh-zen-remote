@@ -20,10 +20,22 @@ import {
 } from '../src/client/new-conversation/target.ts'
 import { createDraftStore } from '../src/client/new-conversation/draft-store.ts'
 import { draftCompletionSessions, draftSessionReferenceAvailability } from '../src/client/new-conversation/completion-sessions.ts'
-import { detectDraftCompletion, formatDraftFileMention, formatDraftSessionMention, matchDraftCompletionSessions, bareSessionOnlyCommand, isDraftSkillReserved, replaceDraftCompletion, replaceDraftSkill } from '../src/client/new-conversation/completion.ts'
+import { draftSessionReferenceSpans, detectDraftCompletion, formatDraftFileMention, formatDraftSessionMention, matchDraftCompletionSessions, bareSessionOnlyCommand, isDraftSkillReserved, replaceDraftCompletion, replaceDraftSkill } from '../src/client/new-conversation/completion.ts'
 import { createDraftImageStore } from '../src/client/new-conversation/draft-images.ts'
 import { MAX_DRAFT_IMAGE_BYTES } from '../src/upload-limits.ts'
 import { registerNewConversation } from '../src/client/new-conversation/register.ts'
+
+test('restored local and remote mentions preserve their wire text and display escaped labels', () => {
+  const local = { id: 'local-session', label: '本机 ] \\ 草稿' }
+  const remote = { id: 'zr~b9e78f8e~remote-session', label: 'remote session 强化' }
+  const localMention = formatDraftSessionMention(local)
+  const remoteMention = formatDraftSessionMention(remote)
+  const text = `Compare ${localMention}\nwith ${remoteMention} and @[broken](dsh-session:AAAA)`
+  assert.deepEqual(draftSessionReferenceSpans(text), [local, remote].map((item, index) => {
+    const clipboardText = index === 0 ? localMention : remoteMention
+    return { offset: text.indexOf(clipboardText), length: clipboardText.length, label: item.label, clipboardText }
+  }))
+})
 
 test('native local workspace menu excludes workspaces from all remote Hosts', () => {
   const local = ['local-project', 'local-default']
