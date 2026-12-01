@@ -391,7 +391,6 @@ function Picker(props: {
   readonly onClose: () => void
   readonly items: readonly MenuEntry[]
   readonly footer?: readonly MenuEntry[]
-  readonly opensDialog?: boolean
   readonly triggerRef?: RefObject<HTMLButtonElement>
   readonly selectedId: string | undefined
   readonly onSelect: (id: string) => void
@@ -404,17 +403,16 @@ function Picker(props: {
       className="zr-newc-picker"
       data-zen-remote="new-conversation-picker"
       aria-label={props.ariaLabel}
-      aria-haspopup={props.opensDialog ? 'dialog' : 'menu'}
-      aria-expanded={props.opensDialog ? undefined : props.open}
+      aria-haspopup="menu"
+      aria-expanded={props.open}
       disabled={props.disabled}
       onClick={props.onToggle}
     >
-      {props.opensDialog ? <IconPlusOutlineRegular size={16} /> : props.kind === 'workspace' ? <IconFolderCloseRegular size={16} /> : <TargetIcon kind={props.kind} />}
+      {props.kind === 'workspace' ? <IconFolderCloseRegular size={16} /> : <TargetIcon kind={props.kind} />}
       <span className="zr-newc-pickerLabel">{props.label}</span>
-      {!props.opensDialog && <Chevron />}
+      <Chevron />
     </button>
   )
-  if (props.opensDialog) return trigger
   return (
     <Menu
       open={props.open}
@@ -479,10 +477,11 @@ function workspacePathSuffix(path: string, paths: readonly string[]): string {
   return path
 }
 
-function DraftWorkspacePicker({ view, actions, renderFactorySlot, renderWorkspace }: {
+function DraftWorkspacePicker({ view, actions, renderFactorySlot, renderWorkspace, supportsWorkspaceAddAction }: {
   view: NewConversationView
   actions: NewConversationPanelActions
   renderWorkspace?: NativeWorkspaceControl | undefined
+  supportsWorkspaceAddAction?: true | undefined
   renderFactorySlot?: RenderNativeDirectoryBrowser | undefined
 }) {
   const { target, directory, workspaces, copy, canAddRemoteWorkspace } = view
@@ -491,10 +490,12 @@ function DraftWorkspacePicker({ view, actions, renderFactorySlot, renderWorkspac
   const [adding, setAdding] = useState(false)
   const trigger = useRef<HTMLButtonElement>(null)
   const restoreFocus = useRef(false)
+  const nativeTrigger = useRef<HTMLButtonElement>(null)
   useLayoutEffect(() => {
     if (adding || !restoreFocus.current) return
     restoreFocus.current = false
-    trigger.current?.focus()
+    const anchor = trigger.current ?? nativeTrigger.current
+    anchor?.focus()
   }, [adding])
   const openAdd = () => { restoreFocus.current = true; setAdding(true) }
   const remote = useMemo(() => actions.remoteWorkspace?.(hostId, generation), [actions, hostId, generation])
@@ -520,33 +521,27 @@ function DraftWorkspacePicker({ view, actions, renderFactorySlot, renderWorkspac
       icon: <IconFolderCloseRegular size={16} />,
     }
   })
-  const openDialogDirectly = items.length === 0 && canAdd
   const selected = workspaces.find(workspace => workspace.workspaceId === target.workspaceId)
   return <>
-    {renderWorkspace !== undefined && (hostId === LOCAL_HOST || items.length > 0) ? <>
-      {renderWorkspace({
+    {renderWorkspace !== undefined && (hostId === LOCAL_HOST || supportsWorkspaceAddAction === true) ? renderWorkspace({
         label: selected?.label,
         selectedId: selected?.displayId,
         filterWorkspace: id => hostWorkspace(id).hostId === hostId,
         workspaceTitle: (id, title) => workspaces.find(workspace => workspace.displayId === id)?.label ?? title,
         allowAddWorkspace: hostId === LOCAL_HOST,
+        onAddWorkspace: hostId !== LOCAL_HOST && canAdd && directory.phase === 'ready' ? openAdd : undefined,
+        buttonRef: nativeTrigger,
         onPick: id => {
           const workspace = hostWorkspace(id)
           if (workspace.hostId === hostId) actions.onSelectWorkspace(workspace.workspaceId, target)
         },
-      })}
-      {hostId !== LOCAL_HOST && canAdd && <button type="button" className="zr-newc-picker" ref={trigger}
-        aria-haspopup="dialog" onClick={openAdd} disabled={directory.phase !== 'ready'}>
-        <IconPlusOutlineRegular size={16} />{words.menuAdd}
-      </button>}
-    </> : <Picker
+      }) : <Picker
       kind="workspace"
-      label={openDialogDirectly ? words.menuAdd : selected?.label ?? (items.length === 0 ? copy.noWorkspaces : copy.chooseWorkspace)}
-      ariaLabel={openDialogDirectly ? words.menuAdd : copy.ariaWorkspacePicker}
-      opensDialog={openDialogDirectly}
+      label={selected?.label ?? (items.length === 0 && !canAdd ? copy.noWorkspaces : copy.chooseWorkspace)}
+      ariaLabel={copy.ariaWorkspacePicker}
       open={open}
       triggerRef={trigger}
-      onToggle={() => { if (openDialogDirectly) openAdd(); else setOpen(value => !value) }}
+      onToggle={() => setOpen(value => !value)}
       onClose={() => setOpen(false)}
       items={items}
       footer={canAdd ? [{ id: addId, label: words.menuAdd, icon: <IconPlusOutlineRegular size={16} /> }] : []}
@@ -693,7 +688,7 @@ function DraftImageRail({ images, copy, locked, onRemove }: {
 }
 
 /** Host and workspace selection for the native hero row. */
-export function NewConversationTarget({ useView, actions, renderWorkspace, renderDraftPreset, renderFactorySlot }: NewConversationPanelProps & { renderWorkspace?: NativeWorkspaceControl; renderDraftPreset?: NativeDraftPreset }) {
+export function NewConversationTarget({ useView, actions, renderWorkspace, renderDraftPreset, renderFactorySlot, supportsWorkspaceAddAction }: NewConversationPanelProps & { renderWorkspace?: NativeWorkspaceControl; renderDraftPreset?: NativeDraftPreset; supportsWorkspaceAddAction?: true }) {
   const view = useView(state => state)
   const { target, directory, presets, agentPreset, copy } = view
   const [presetMenuOpen, setPresetMenuOpen] = useState(false)
@@ -716,7 +711,7 @@ export function NewConversationTarget({ useView, actions, renderWorkspace, rende
     <>
       <HostPicker copy={copy} directory={directory} hostId={target.hostId} onSelect={actions.onSelectHost} />
       <DraftWorkspacePicker key={target.hostId} view={view} actions={actions}
-        renderWorkspace={renderWorkspace} renderFactorySlot={renderFactorySlot} />
+        renderWorkspace={renderWorkspace} renderFactorySlot={renderFactorySlot} supportsWorkspaceAddAction={supportsWorkspaceAddAction} />
       {renderDraftPreset === undefined ? fallbackPreset : renderDraftPreset({
         options: presets ?? [],
         selectedId: agentPreset,
@@ -975,12 +970,14 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
           }} />
 
         <footer className="zr-newc-footer">
-          {target.hostId !== LOCAL_HOST && actions.onSelectPermission !== undefined && (
-            <DraftPermissionPicker key={target.hostId} options={view.permissionOptions ?? []} value={view.permissionPreset}
-              state={view.permissionState ?? 'unavailable'} onRefresh={actions.onRefreshPermission}
-              hostName={hostName(copy, directory, target.hostId)} zh={copy.title === '新会话'} disabled={locked || pending}
-              onSelect={value => actions.onSelectPermission?.(value, target.generation)} />
-          )}
+          <div className="zr-newc-footerTools">
+            {target.hostId !== LOCAL_HOST && actions.onSelectPermission !== undefined && (
+              <DraftPermissionPicker key={target.hostId} options={view.permissionOptions ?? []} value={view.permissionPreset}
+                state={view.permissionState ?? 'unavailable'} onRefresh={actions.onRefreshPermission}
+                hostName={hostName(copy, directory, target.hostId)} zh={copy.title === '新会话'} disabled={locked || pending}
+                onSelect={value => actions.onSelectPermission?.(value, target.generation)} />
+            )}
+          </div>
           {/* The model seat. With a mounted picker node (T3 DraftPicker) the
               node IS the control and owns its own opener; without one the seat
               is a button that asks the wiring to open `/model`, so the seat and
@@ -1000,11 +997,6 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
               </button>
             )}
           </div>
-          {shownFeedback !== null && (
-            <p className={shownFeedback.sent ? 'zr-newc-status' : 'zr-newc-failure'} role={shownFeedback.sent ? 'status' : 'alert'}>
-              {shownFeedback.message}
-            </p>
-          )}
           <button
             type="button"
             className="zr-newc-submit"
@@ -1027,6 +1019,12 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
             )}
           </button>
         </footer>
+        {shownFeedback !== null && (
+            <p className={shownFeedback.sent ? 'zr-newc-status' : 'zr-newc-failure'} role={shownFeedback.sent ? 'status' : 'alert'}>
+              {shownFeedback.message}
+            </p>
+          )}
+
       </div>
       {block !== null && block !== copy.writeFirstMessage && !submitting && (
         <p id={hintId} className="zr-newc-hint" data-zen-remote="new-conversation-hint">{block}</p>

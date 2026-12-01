@@ -41,6 +41,8 @@ export type NativeWorkspaceControl = (options: {
     filterWorkspace: (id: string) => boolean;
     workspaceTitle?: (id: string, title: string) => string;
     allowAddWorkspace: boolean;
+    onAddWorkspace?: (() => void) | undefined;
+    buttonRef?: import('react').Ref<HTMLButtonElement> | undefined;
     onPick: (id: string) => void;
 }) => ReactNode;
 /** Structural mirror for the older DSH type packages used at build time. */
@@ -103,6 +105,7 @@ export type RenderDraftEditor = (props: import('react').HTMLAttributes<HTMLDivEl
     readonly onSelectionChange: () => void;
 }) => ReactNode;
 export type DraftSlotProps = NewConversationPanelProps & {
+    supportsWorkspaceAddAction?: true;
     renderWorkspace?: NativeWorkspaceControl;
     renderDraftPreset?: NativeDraftPreset;
     targetSessionId?: string;
@@ -120,6 +123,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
             owner: {
                 readonly draftAvailable: boolean;
                 readonly renderWorkspace: NativeWorkspaceControl;
+                readonly supportsWorkspaceAddAction?: true;
                 readonly renderDraftPreset?: NativeDraftPreset;
                 readonly targetSessionId?: string;
                 readonly renderNativeTarget?: NativeTarget;

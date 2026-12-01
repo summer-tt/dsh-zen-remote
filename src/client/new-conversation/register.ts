@@ -49,6 +49,8 @@ export type NativeWorkspaceControl = (options: {
   filterWorkspace: (id: string) => boolean
   workspaceTitle?: (id: string, title: string) => string
   allowAddWorkspace: boolean
+  onAddWorkspace?: (() => void) | undefined
+  buttonRef?: import('react').Ref<HTMLButtonElement> | undefined
   onPick: (id: string) => void
 }) => ReactNode
 
@@ -102,6 +104,7 @@ export type RenderDraftEditor = (props: import('react').HTMLAttributes<HTMLDivEl
 }) => ReactNode
 
 export type DraftSlotProps = NewConversationPanelProps & {
+  supportsWorkspaceAddAction?: true
   renderWorkspace?: NativeWorkspaceControl
   renderDraftPreset?: NativeDraftPreset
   targetSessionId?: string
@@ -115,7 +118,7 @@ export type DraftSlotProps = NewConversationPanelProps & {
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotMap {
     'conversation.hero.draftTarget': {
-      kind: 'hoc'; scope: 'root'; owner: { readonly draftAvailable: boolean; readonly renderWorkspace: NativeWorkspaceControl; readonly renderDraftPreset?: NativeDraftPreset; readonly targetSessionId?: string; readonly renderNativeTarget?: NativeTarget }
+      kind: 'hoc'; scope: 'root'; owner: { readonly draftAvailable: boolean; readonly renderWorkspace: NativeWorkspaceControl; readonly supportsWorkspaceAddAction?: true; readonly renderDraftPreset?: NativeDraftPreset; readonly targetSessionId?: string; readonly renderNativeTarget?: NativeTarget }
     }
     'conversation.hero.draftComposer': { kind: 'hoc'; scope: 'root'; owner: { readonly draftAvailable: boolean; readonly renderDraftEditor?: RenderDraftEditor } }
   }

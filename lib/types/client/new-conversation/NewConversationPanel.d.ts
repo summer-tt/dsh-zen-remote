@@ -295,9 +295,10 @@ export interface NewConversationPanelProps {
     readonly renderFactorySlot?: RenderNativeDirectoryBrowser | undefined;
 }
 /** Host and workspace selection for the native hero row. */
-export declare function NewConversationTarget({ useView, actions, renderWorkspace, renderDraftPreset, renderFactorySlot }: NewConversationPanelProps & {
+export declare function NewConversationTarget({ useView, actions, renderWorkspace, renderDraftPreset, renderFactorySlot, supportsWorkspaceAddAction }: NewConversationPanelProps & {
     renderWorkspace?: NativeWorkspaceControl;
     renderDraftPreset?: NativeDraftPreset;
+    supportsWorkspaceAddAction?: true;
 }): import("react").JSX.Element;
 /**
  * Composer for a draft that has no Session binding yet: its text, and the

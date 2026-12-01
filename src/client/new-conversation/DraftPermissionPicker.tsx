@@ -100,13 +100,13 @@ export function DraftPermissionPicker({ options, value, hostName, disabled, zh, 
         else onSelect(next)
       }}
       anchor={(
-        <button type="button" className="zr-newc-picker zr-newc-permission" data-zen-remote="new-conversation-picker"
+        <button type="button" className="zr-newc-permission" data-zen-remote="new-conversation-picker"
           data-picker="permission" aria-label={zh ? `权限模式：${currentLabel}` : `Permission mode: ${currentLabel}`}
           aria-haspopup="menu" aria-expanded={open && !disabled} title={selected?.description ?? currentLabel}
           disabled={disabled} onClick={() => setOpen(previous => !previous)}>
           {Icon !== undefined && <Icon size={14} />}
           <span className="zr-newc-pickerLabel">{currentLabel}</span>
-          <IconChevronDownOutlineRegular size={12} />
+          <IconChevronDownOutlineRegular className="zr-newc-permissionChevron" size={12} />
         </button>
       )}
     />

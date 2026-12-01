@@ -364,17 +364,37 @@ export const NEW_CONVERSATION_CSS = `
 .zr-newc-footer {
   display: flex;
   justify-content: flex-end;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   padding: 2px 8px 6px;
 }
-.zr-newc-picker.zr-newc-permission[data-picker="permission"] {
-  max-width: min(44vw, 220px);
+/* The draft uses the same permission chip dimensions as Core's InputBar. */
+.zr-newc-footerTools { flex: 1 1 0; min-width: 0; }
+.zr-newc-permission[data-picker="permission"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: min(100%, 220px);
+  height: 28px;
+  padding: 0 4px 0 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
   color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  cursor: pointer;
 }
-.zr-newc-picker.zr-newc-permission:disabled { color: var(--dsw-alias-label-tertiary); }
-.zr-newc-permissionGroup { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.zr-newc-permission:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.zr-newc-permission:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); }
+.zr-newc-permission:disabled { color: var(--dsw-alias-label-dimmed); cursor: default; }
+.zr-newc-permission svg { flex: none; }
+.zr-newc-permissionChevron { color: var(--dsw-alias-label-caption); }
+.zr-newc-permission[aria-expanded="true"] .zr-newc-permissionChevron { transform: rotate(180deg); }
+.zr-newc-permissionGroup { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
 .zr-newc-permissionStatus { color: var(--dsw-alias-label-secondary); font-size: 12px; }
 .zr-newc-model {
   display: inline-flex;
