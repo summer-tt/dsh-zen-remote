@@ -77,16 +77,23 @@ export function DraftPermissionPicker({ options, value, hostName, disabled, zh, 
       ...(OptionIcon === undefined ? {} : { icon: <OptionIcon /> }),
     }
   })]
+  const refreshId = 'refresh-grants'
+  const canRefresh = onRefresh !== undefined && (state === 'not-granted' || state === 'unavailable' || state === 'unsupported')
+  const refreshLabel = zh ? '重新核对授权' : 'Check grants again'
+  const status = draftPermissionMessage(state, zh)
   const closeConfirmation = () => {
     setConfirming(false)
     setAcknowledged(false)
   }
   return <div className="zr-newc-permissionGroup">
     <Menu open={open && !disabled} items={items} selectedId={index < 0 ? defaultId : String(index)}
+      {...(canRefresh ? { footer: [{ id: refreshId, label: <span>{refreshLabel}<br />
+        <small className="zr-newc-permissionStatus">{status}</small></span> }] } : {})}
       onClose={() => setOpen(false)} side="top" portal
       onSelect={id => {
         setOpen(false)
         if (disabled) return
+        if (id === refreshId) { onRefresh?.(); return }
         const next = id === defaultId ? undefined : modes[Number(id)]?.value
         if (next === value) return
         if (next === FULL_ACCESS) setConfirming(true)
@@ -103,12 +110,9 @@ export function DraftPermissionPicker({ options, value, hostName, disabled, zh, 
         </button>
       )}
     />
-    {(state !== 'ready' || value !== undefined) && <span className="zr-newc-permissionStatus" role="status">{draftPermissionMessage(state, zh)}</span>}
-    {onRefresh !== undefined && (state === 'not-granted' || state === 'unavailable' || state === 'unsupported') && (
-      <button type="button" className="zr-newc-picker" onClick={onRefresh}>
-        {zh ? '重新核对授权' : 'Check grants again'}
-      </button>
-    )}
+    {value !== undefined && state !== 'ready' && <>
+      {canRefresh && <button type="button" className="zr-newc-picker" onClick={onRefresh}>{refreshLabel}</button>}
+    </>}
     {confirming && canConfirm && <RiskConfirmation open
       title={zh ? '高风险操作' : 'High-risk action'}
       description={zh

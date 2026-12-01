@@ -30,7 +30,7 @@ function observable(initial) {
 const wrapped = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
 const entry = '__modules["client/index.js"](__localRequire, module, module.exports);'
 assert.ok(wrapped.includes(entry))
-const wiring = wrapped.replace(entry, 'module.exports = { ...__localRequire("./client/new-conversation-wiring.js"), ...__localRequire("./client/new-conversation/NewConversationPanel.js") };')
+const wiring = wrapped.replace(entry, 'module.exports = { ...__localRequire("./client/new-conversation-wiring.js"), ...__localRequire("./client/new-conversation/NewConversationPanel.js"), ...__localRequire("./client/new-conversation/DraftPermissionPicker.js") };')
 
 async function bench(t, { legacy = false, permissionOptions = [], noWorkspace = false, oldHost = false, secondary = false } = {}) {
   const posts = []
@@ -53,7 +53,7 @@ async function bench(t, { legacy = false, permissionOptions = [], noWorkspace = 
   let openError
   let api
   let mainSession
-  const components = {}
+  let components
   const workspace = {
     openSession(id) {
       if (openError !== undefined) throw openError
@@ -96,8 +96,7 @@ async function bench(t, { legacy = false, permissionOptions = [], noWorkspace = 
     dshDesktop: { isSecondaryWindow: secondary },
     __ModuleLoader__: { load({ factory }) {
       const element = (type, props) => ({ type, props })
-      api = factory(() => ({ createElement: element, jsx: element, jsxs: element }))
-      Object.assign(components, factory(() => ({ createElement: element, jsx: element, jsxs: element, useState: value => [value] })))
+      components = api = factory(() => ({ createElement: element, jsx: element, jsxs: element, useState: value => [value, () => {}], useEffect() {} }))
     } },
     setInterval: () => 1,
     clearInterval() {},
@@ -147,6 +146,7 @@ async function bench(t, { legacy = false, permissionOptions = [], noWorkspace = 
   const generation = () => view.getSnapshot().target.generation
   return {
     list, workspaces, storage, posts, opens, panels, openDraft, view, actions, generation, lookups,
+    permissionPicker: props => components.DraftPermissionPicker(props),
     setMain(id) { mainSession = id; list.set({ ids: [], byId: {} }) },
     renderTarget(id, renderWorkspace, renderNativeTarget) {
       return components.NativeDraftTarget({ useView: select => select(view.getSnapshot()), useActive: select => select(active.getSnapshot()),
@@ -265,6 +265,28 @@ for (const noWorkspace of [false, true]) {
     assert.equal((await lookup()).length, 0)
   })
 }
+
+test('Host default with an empty grants catalog can submit without a permission field', async t => {
+  const b = await bench(t)
+  assert.equal(b.view.getSnapshot().permissionState, 'not-granted')
+  assert.equal(b.view.getSnapshot().permissionPreset, undefined)
+  let checked = 0
+  const props = { options: [], state: 'not-granted', value: undefined, hostName: 'cdev-x-v1.1', disabled: false, zh: false,
+    onSelect: () => assert.fail('refresh must not change permissions'), onRefresh: () => { checked++ } }
+  const compact = b.permissionPicker(props)
+  const [menu, inline] = compact.props.children
+  assert.equal(inline, false)
+  assert.equal(menu.props.footer.length, 1)
+  assert.match(JSON.stringify(menu.props.footer), /Ask the Host owner/)
+  menu.props.onSelect(menu.props.footer[0].id)
+  assert.equal(checked, 1)
+  assert.ok(b.permissionPicker({ ...props, value: 'danger-full-access' }).props.children[1])
+  const sending = b.submit()
+  b.announce()
+  b.settle()
+  assert.equal((await sending).ok, true)
+  assert.equal('permissionPreset' in b.posts[0].request, false)
+})
 
 test('older Hosts require an explicit choice of Host default before legacy send', async t => {
   const b = await bench(t, { oldHost: true })
