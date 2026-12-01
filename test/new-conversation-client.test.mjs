@@ -12,6 +12,7 @@ import {
   draftKey,
   hostSelectable,
   isBareModelCommand,
+  isLocalWorkspace,
   nativeLocalWorkspace,
   pastedImages,
   submitActivation,
@@ -23,6 +24,13 @@ import { detectDraftCompletion, formatDraftFileMention, formatDraftSessionMentio
 import { createDraftImageStore } from '../src/client/new-conversation/draft-images.ts'
 import { MAX_DRAFT_IMAGE_BYTES } from '../src/upload-limits.ts'
 import { registerNewConversation } from '../src/client/new-conversation/register.ts'
+
+test('native local workspace menu excludes workspaces from all remote Hosts', () => {
+  const local = ['local-project', 'local-default']
+  const remote = ['zr~aaaaaaaa~remote', 'zr~bbbbbbbb~#2~local-project']
+  assert.deepEqual([...remote, ...local].filter(isLocalWorkspace), local)
+  assert.deepEqual(remote.filter(isLocalWorkspace), [])
+})
 
 test('native local drafts prefer the current local workspace and exclude remote history', () => {
   const workspaces = [

@@ -41,7 +41,7 @@ import {
 import { DRAFT_IMAGE_LIMIT } from '../../client-data/draft-images.ts'
 import { MAX_DRAFT_IMAGE_BYTES } from '../../upload-limits.ts'
 import {
-  isBareModelCommand, LOCAL_HOST, pastedImages, submitActivation, submitBlockOf,
+  isBareModelCommand, isLocalWorkspace, LOCAL_HOST, pastedImages, submitActivation, submitBlockOf,
   type DraftTargetState, type HostDirectorySnapshot, type HostId,
   type SubmitGateInput, type WorkspaceId,
 } from './target.ts'
@@ -1028,7 +1028,7 @@ export function NativeDraftTarget({ useActive, draftAvailable, children, targetS
   const nativeTarget = renderNativeTarget((id, label) => {
     if ((fromVirtual(id)?.serverId ?? LOCAL_HOST) !== hostId) return undefined
     return prefix !== undefined && label.startsWith(prefix) ? label.slice(prefix.length) : label
-  })
+  }, hostId === LOCAL_HOST ? isLocalWorkspace : undefined)
   return <>
     {(draftAvailable || (targetSessionId !== undefined && targetSessionId === mainSessionId)) && draft.actions.onOpenHostDraft !== undefined && (
       <HostPicker copy={copy} directory={directory} hostId={hostId} onSelect={draft.actions.onOpenHostDraft} />

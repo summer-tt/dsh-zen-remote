@@ -7,6 +7,8 @@
  * draft-store.ts; Host listing, model catalogs and Session creation are the
  * wiring's. Browser-import-free so test/*.test.mjs drives it directly.
  */
+/** Whether a workspace in the merged catalog belongs to this Host. */
+export declare function isLocalWorkspace(id: string): boolean;
 /** Choose the current or most recent local workspace, ignoring remote workspaces. */
 export declare function nativeLocalWorkspace(workspaces: readonly {
     workspaceId: string;

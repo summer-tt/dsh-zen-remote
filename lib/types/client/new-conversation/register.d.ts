@@ -74,12 +74,12 @@ export type NativeDraftPreset = (control: {
     remote?: boolean;
     onSelect: (id: string) => void;
 }, fallback: ReactNode) => ReactNode;
-type NativePresetTarget = (display: (id: string, name: string) => string | undefined) => ReactNode;
+type NativeTarget = (display: (id: string, name: string) => string | undefined, filterWorkspace?: (id: string) => boolean) => ReactNode;
 export type DraftSlotProps = NewConversationPanelProps & {
     renderWorkspace?: NativeWorkspaceControl;
     renderDraftPreset?: NativeDraftPreset;
     targetSessionId?: string;
-    renderNativeTarget?: NativePresetTarget;
+    renderNativeTarget?: NativeTarget;
     draftAvailable: boolean;
     children?: ReactNode;
     useActive: (select: (active: boolean) => boolean) => boolean;
@@ -94,7 +94,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
                 readonly renderWorkspace: NativeWorkspaceControl;
                 readonly renderDraftPreset?: NativeDraftPreset;
                 readonly targetSessionId?: string;
-                readonly renderNativeTarget?: NativePresetTarget;
+                readonly renderNativeTarget?: NativeTarget;
             };
         };
         'conversation.hero.draftComposer': {

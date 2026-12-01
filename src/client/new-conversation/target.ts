@@ -8,7 +8,12 @@
  * wiring's. Browser-import-free so test/*.test.mjs drives it directly.
  */
 
-import { fromVirtual } from '../../virtual-id.ts'
+import { fromVirtual, isVirtual } from '../../virtual-id.ts'
+
+/** Whether a workspace in the merged catalog belongs to this Host. */
+export function isLocalWorkspace(id: string): boolean {
+  return !isVirtual(id)
+}
 
 /** Choose the current or most recent local workspace, ignoring remote workspaces. */
 export function nativeLocalWorkspace(
@@ -19,7 +24,7 @@ export function nativeLocalWorkspace(
   let recent: string | undefined
   let latest = -Infinity
   for (const workspace of workspaces) {
-    if (fromVirtual(workspace.workspaceId) !== undefined) continue
+    if (!isLocalWorkspace(workspace.workspaceId)) continue
     if (currentSessionId !== undefined && workspace.sessionIds.includes(currentSessionId)) return workspace.workspaceId
     const lastSession = workspace.sessionIds.reduce((time, id) => Math.max(time, sessions[id]?.updatedAt ?? -Infinity), -Infinity)
     const time = lastSession === -Infinity ? Date.parse(workspace.createdAt) : lastSession
