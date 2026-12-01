@@ -200,7 +200,8 @@ export function createNewConversationRoute(options: Options) {
       if (fileCandidates !== undefined) {
         const request = parseDraftFileCandidatesRequest(fileCandidates)
         await lookupDraftCandidates(options, hostId, DRAFT_FILE_CANDIDATES_METHOD, request, res,
-          signal => options.listLocalDraftFileCandidates(request, signal), draftFileCandidateRows, draftFileCandidatesUnsupported)
+          signal => options.listLocalDraftFileCandidates(request, signal),
+          value => draftFileCandidateRows(value, request.query), draftFileCandidatesUnsupported)
         return
       }
       if (skillCandidates !== undefined) {

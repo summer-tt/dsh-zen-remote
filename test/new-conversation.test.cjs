@@ -615,6 +615,11 @@ test('draft lookup uses the released native search with Workspace roots, limits,
   ])
   const lookup = createDraftFileCandidates(() => services.workspaceRegistry, entrypoint)
   const query = (query, workspaceId = request.workspaceId, signal = new AbortController().signal) => lookup({ workspaceId, query }, signal)
+  const displayRoot = root.replaceAll('\\', '/')
+  const displayWorkspace = workspace.path.replaceAll('\\', '/')
+  assert.deepEqual(await query(`${displayRoot}/wor`), [{ path: displayWorkspace, kind: 'directory' }])
+  assert.deepEqual(await query(`${displayRoot}/`), [{ path: displayWorkspace, kind: 'directory' }])
+  assert.deepEqual(await query(`${displayRoot}/out`), [])
   assert.deepEqual(await query('src/'), [{ path: 'src/hello.ts', kind: 'file' }])
   assert.deepEqual(await query('src/hello'), [{ path: 'src/hello.ts', kind: 'file' }])
   assert.deepEqual(await query(`${workspace.path}/src/hel`), [{ path: 'src/hello.ts', kind: 'file' }])
@@ -761,6 +766,12 @@ test('draft candidate HTTP lookup enforces admission and targets only the select
         calls.push([hostId, namespace, method, args])
         if (hostId === 'bbbbbbbb') throw new RelayError('forbidden-method', undefined, 403)
         if (hostId === 'cccccccc') return remote.lookup(args.request, signal)
+        if (args.request.query === '/data/') return [
+          { path: '/data/projects', kind: 'directory' },
+          { path: '/data/projects/dsh', kind: 'directory' },
+          { path: '/other/path', kind: 'directory' },
+          { path: '/data/file', kind: 'file' },
+        ]
         const invalidPaths = ['/private/path', 'src/../outside', 'src/line\nbreak', 'src/"quote"', 'x'.repeat(4097)]
         return [
           ...invalidPaths.map(path => ({ path, kind: 'file' })),
@@ -777,7 +788,9 @@ test('draft candidate HTTP lookup enforces admission and targets only the select
     submitLocal: () => assert.fail('submitted a conversation'), onRemoteCreated: () => assert.fail('published a session'),
     listLocalDraftFileCandidates: (input, signal) => {
       calls.push(['local', input])
-      return input.query === 'cancel' ? local.lookup(input, signal) : Promise.resolve(candidates)
+      if (input.query === 'cancel') return local.lookup(input, signal)
+      if (input.query === '/data/') return Promise.resolve([{ path: '/data/local-workspace', kind: 'directory' }])
+      return Promise.resolve(candidates)
     },
   }))
   const url = origin + NEW_CONVERSATION_ROUTE
@@ -800,6 +813,15 @@ test('draft candidate HTTP lookup enforces admission and targets only the select
     ['aaaaaaaa', 'session', 'draftFileCandidates', { request: draftLookup }],
     ['bbbbbbbb', 'session', 'draftFileCandidates', { request: draftLookup }],
   ])
+  const ancestor = { ...draftLookup, query: '/data/' }
+  assert.deepEqual(await post('local', { fileCandidates: ancestor }), {
+    status: 200, body: { ok: true, value: [{ path: '/data/local-workspace', kind: 'directory' }] },
+  })
+  assert.deepEqual(calls.at(-1), ['local', ancestor])
+  assert.deepEqual(await post('aaaaaaaa', { fileCandidates: ancestor }), {
+    status: 200, body: { ok: true, value: [{ path: '/data/projects', kind: 'directory' }] },
+  })
+  assert.deepEqual(calls.at(-1), ['aaaaaaaa', 'session', 'draftFileCandidates', { request: ancestor }])
   const absolute = { ...draftLookup, query: '/target workspace/src/co' }
   assert.equal((await post('aaaaaaaa', { fileCandidates: absolute })).status, 200)
   assert.deepEqual(calls.at(-1), ['aaaaaaaa', 'session', 'draftFileCandidates', { request: absolute }])

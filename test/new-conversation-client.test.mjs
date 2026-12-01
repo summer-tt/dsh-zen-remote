@@ -37,6 +37,21 @@ test('restored local and remote mentions preserve their wire text and display es
   }))
 })
 
+test('absolute directory completion uses serialized offsets beside a session reference', () => {
+  const reference = formatDraftSessionMention({ id: 'zr~aaaaaaaa~other', label: '另一条会话' })
+  for (const [before, after] of [[`${reference} `, ''], ['', ` ${reference}`]]) {
+    const text = `${before}@/data${after}`
+    const token = detectDraftCompletion(text, before.length + '@/data'.length)
+    assert.equal(token.query, '/data')
+    assert.deepEqual(token.span, { start: before.length, end: before.length + '@/data'.length })
+    const path = formatDraftFileMention({ path: '/data', kind: 'directory' }, token.quoted, true)
+    const next = replaceDraftCompletion(text, token, path)
+    assert.equal(next.text, `${before}@/data/${after}`)
+    assert.equal(detectDraftCompletion(next.text, next.caret).query, '/data/')
+    assert.equal(draftSessionReferenceSpans(next.text)[0].clipboardText, reference)
+  }
+})
+
 test('native local workspace menu excludes workspaces from all remote Hosts', () => {
   const local = ['local-project', 'local-default']
   const remote = ['zr~aaaaaaaa~remote', 'zr~bbbbbbbb~#2~local-project']
