@@ -11,6 +11,35 @@ export interface DraftFileCandidate {
   readonly browseOnly?: true
 }
 
+export interface DraftFileReference {
+  readonly offset: number
+  readonly length: number
+  readonly label: string
+  readonly clipboardText: string
+  readonly appearance: 'file' | 'folder'
+}
+
+export function draftFileReference(offset: number, label: string, clipboardText: string, appearance: DraftFileReference['appearance']): DraftFileReference {
+  return { offset, label, clipboardText, length: clipboardText.length, appearance }
+}
+
+export function replaceDraftFileReferences(references: readonly DraftFileReference[], start: number, end: number, insertedLength: number): DraftFileReference[] {
+  const delta = insertedLength - (end - start)
+  return references.flatMap(reference => reference.offset + reference.length <= start ? [reference]
+    : reference.offset >= end ? [{ ...reference, offset: reference.offset + delta }] : [])
+}
+
+/** Preserve references outside an edit when the legacy textarea owns the draft. */
+export function updateDraftFileReferences(references: readonly DraftFileReference[], before: string, after: string): readonly DraftFileReference[] {
+  if (references.length === 0 || before === after) return references
+  let start = 0
+  while (start < before.length && start < after.length && before[start] === after[start]) start++
+  let end = before.length
+  let newEnd = after.length
+  while (end > start && newEnd > start && before[end - 1] === after[newEnd - 1]) { end--; newEnd-- }
+  return replaceDraftFileReferences(references, start, end, newEnd - start)
+}
+
 export interface DraftCompletionToken {
   readonly trigger: '@' | '/'
   readonly query: string
@@ -34,8 +63,9 @@ export function bareSessionOnlyCommand(text: string): string | undefined {
 }
 
 /** Use the native @ grammar first, then the native slash word and URL boundaries. */
-export function detectDraftCompletion(text: string, caret: number): DraftCompletionToken | null {
+export function detectDraftCompletion(text: string, caret: number, files: readonly DraftFileReference[] = []): DraftCompletionToken | null {
   if (!Number.isInteger(caret) || caret < 1 || caret > text.length) return null
+  if (files.some(file => caret > file.offset && caret <= file.offset + file.length)) return null
   const before = text.slice(0, caret)
   const leading = before.search(/\S/u)
   const quoted = /(?:^|\s)(@"([^"]*))$/u.exec(before)
@@ -49,6 +79,7 @@ export function detectDraftCompletion(text: string, caret: number): DraftComplet
     const suffix = quoted === null
       ? (/^\S*/u.exec(tail)?.[0] ?? '').replace(/[.,;:!?，。；：！？]+$/u, '').length
       : /^([^"\n]*")/u.exec(tail)?.[0].length ?? 0
+    if (files.some(file => start < file.offset + file.length && file.offset < caret + suffix)) return null
     return { trigger: '@', query: at[2], quoted: quoted !== null, position: start === leading ? 'leading' : 'inline', span: { start, end: caret + suffix } }
   }
   for (let start = caret - 1; start >= 0; start--) {

@@ -1,3 +1,4 @@
+import { updateDraftFileReferences } from './new-conversation/completion.ts'
 import { createElement, type ComponentType } from 'react'
 import { mainSessionIdOf, type ClientContext, type SessionId } from './compat/types.ts'
 import { fromVirtual } from '../virtual-id.js'
@@ -329,7 +330,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     }))
     return { target: state, directory: roster, directoryError: roster.phase === 'error' ? roster.message : undefined,
       workspaces, canAddRemoteWorkspace: host?.state === 'online' && host.supportsWorkspaceAdd === true, presets, agentPreset: preset,
-      text: drafts.read(state.hostId, state.workspaceId), selection: model(), modelPicker: pickerNode,
+      ...drafts.readRecord(state.hostId, state.workspaceId), selection: model(), modelPicker: pickerNode,
       copy: { ...words, hostOffline },
       mainSessionId: mainSession(), images, completionSessions: completionCache.rows,
       ...(imageFailure === undefined ? {} : { imageFailure }),
@@ -773,13 +774,14 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       chosenPreset = id
       publish()
     },
-    onTextChange: (text, expectedGeneration, expectedText) => {
+    onTextChange: (text, expectedGeneration, expectedText, fileReferences) => {
       const current = target.state.getSnapshot()
+      const previous = drafts.readRecord(current.hostId, current.workspaceId)
       if (disposed || (expectedGeneration !== undefined && (!isOpen() || current.generation !== expectedGeneration))
-        || (expectedText !== undefined && drafts.read(current.hostId, current.workspaceId) !== expectedText)) return false
+        || (expectedText !== undefined && previous.text !== expectedText)) return false
       const key = draftKey(current.hostId, current.workspaceId)
       textRevision.set(key, (textRevision.get(key) ?? 0) + 1)
-      drafts.write(current.hostId, current.workspaceId, text)
+      drafts.write(current.hostId, current.workspaceId, text, fileReferences ?? updateDraftFileReferences(previous.fileReferences, previous.text, text))
       publish()
       return true
     },

@@ -33,7 +33,7 @@ import { fromVirtual } from '../../virtual-id.js'
 import { NativeRemoteWorkspaceDialog } from './NativeRemoteWorkspaceDialog.tsx'
 import { remoteWorkspaceCopy, type RemoteWorkspaceActions } from './RemoteWorkspaceDialog.tsx'
 import { useDraftCompletion } from './DraftCompletionMenu.tsx'
-import { draftSessionReferenceSpans, type DraftCompletionSession, type DraftFileCandidate } from './completion.ts'
+import { draftSessionReferenceSpans, type DraftCompletionSession, type DraftFileCandidate, type DraftFileReference } from './completion.ts'
 import {
   Button, IconChevronLeftOutlineRegular, IconChevronRightOutlineRegular, IconCloseFillRegular,
   IconFolderCloseRegular, IconPlusOutlineRegular, ImageLightbox, Menu, observeComposition, type ImageLightboxLabels, type MenuEntry,
@@ -179,6 +179,7 @@ export interface NewConversationCopy {
  * never imports another plugin's component.
  */
 export interface NewConversationView {
+  readonly fileReferences?: readonly DraftFileReference[]
   readonly mainSessionId?: string | undefined
   readonly target: DraftTargetState
   readonly directory: HostDirectorySnapshot
@@ -264,7 +265,7 @@ export interface NewConversationPanelActions {
   readonly onSelectWorkspace: (workspaceId: WorkspaceId) => void
   readonly remoteWorkspace?: (hostId: HostId, generation: number) => RemoteWorkspaceActions
   readonly onSelectPreset?: (id: string) => void
-  readonly onTextChange: (text: string, expectedGeneration?: number, expectedText?: string) => boolean
+  readonly onTextChange: (text: string, expectedGeneration?: number, expectedText?: string, fileReferences?: readonly DraftFileReference[]) => boolean
   readonly loadSkillCandidates: (generation: number, preset: string | undefined, signal: AbortSignal) => Promise<readonly import('../../client-data/draft-skills.ts').DraftSkillCandidate[]>
   readonly loadFileCandidates: (generation: number, query: string, signal: AbortSignal) => Promise<readonly DraftFileCandidate[]>
   /**
@@ -941,8 +942,8 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
                 completion.readCaret()
               }} />
           ) : renderDraftEditor({
-            ...editorProps, text, references, handle: editor, editable: !locked,
-            onTextChange: value => { setFeedback(null); actions.onTextChange(value) },
+            ...editorProps, text, references, fileReferences: view.fileReferences ?? [], handle: editor, editable: !locked,
+            onTextChange: (value, files) => { setFeedback(null); actions.onTextChange(value, target.generation, undefined, files) },
             onSelectionChange: completion.readCaret,
           })}
         </div>

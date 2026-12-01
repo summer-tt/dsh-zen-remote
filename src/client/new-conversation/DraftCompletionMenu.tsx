@@ -4,7 +4,7 @@ import {
   relativeTime, useAnchoredMaxHeight,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import {
-  detectDraftCompletion, formatDraftFileMention, formatDraftSessionMention, matchDraftCompletionSessions,
+  detectDraftCompletion, draftFileReference, replaceDraftFileReferences, formatDraftFileMention, formatDraftSessionMention, matchDraftCompletionSessions,
   isDraftSkillReserved, replaceDraftCompletion, replaceDraftSkill, SESSION_ONLY_COMMANDS, type DraftCompletionToken, type DraftFileCandidate,
 } from './completion.ts'
 import type { NewConversationPanelActions, NewConversationView } from './NewConversationPanel.tsx'
@@ -118,7 +118,7 @@ export function useDraftCompletion(
   const [restore, setRestore] = useState<(EditorSnapshot & { readonly keepOpen: boolean }) | null>(null)
   const active = !disabled && snapshot !== dismissed && snapshot?.text === text
     && snapshot.generation === generation && snapshot.catalogGeneration === catalogGeneration ? snapshot : null
-  const token = active === null ? null : detectDraftCompletion(active.text, active.caret)
+  const token = active === null ? null : detectDraftCompletion(active.text, active.caret, view.fileReferences)
   const query = token?.query ?? ''
   const online = target.hostId === LOCAL_HOST || (view.directory.phase === 'ready'
     && view.directory.hosts.find(host => host.hostId === target.hostId)?.status === 'paired')
@@ -254,7 +254,13 @@ export function useDraftCompletion(
     const next = row.kind === 'skill'
       ? replaceDraftSkill(active.text, token, row.name)
       : replaceDraftCompletion(active.text, token, action ? '' : descent ?? row.mention, !action && descent === undefined)
-    if (!actions.onTextChange(next.text, active.generation, active.text)) return false
+    const { start, end } = token.span
+    const files = row.kind === 'skill' ? undefined : replaceDraftFileReferences(view.fileReferences ?? [], start, end, next.caret - start)
+    if (files !== undefined && descent === undefined && (row.kind === 'file' || row.kind === 'folder')) {
+      files.push(draftFileReference(start, row.label, row.mention, row.kind))
+      files.sort((a, b) => a.offset - b.offset)
+    }
+    if (!actions.onTextChange(next.text, active.generation, active.text, files)) return false
     setDismissed(active)
     setRestore({ ...next, generation, catalogGeneration, keepOpen: descent !== undefined })
     if (row.kind === 'model') actions.onOpenModelPicker()
@@ -290,7 +296,7 @@ export function useDraftCompletion(
       if (current === undefined || current.start === null || current.start !== current.end) return false
       const live = { text: current.text, caret: current.start, generation, catalogGeneration }
       if (sameEditor(dismissed, live)) return false
-      const liveToken = detectDraftCompletion(live.text, live.caret)
+      const liveToken = detectDraftCompletion(live.text, live.caret, view.fileReferences)
       return liveToken?.trigger === '@' || (liveToken?.trigger === '/' && (slashRows(liveToken.query).length > 0 || (skillRequest !== null && skillRows === undefined)))
     }
     if (active === null || token === null) return false

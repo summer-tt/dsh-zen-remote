@@ -9,6 +9,17 @@ export interface DraftFileCandidate {
     readonly kind: 'file' | 'directory';
     readonly browseOnly?: true;
 }
+export interface DraftFileReference {
+    readonly offset: number;
+    readonly length: number;
+    readonly label: string;
+    readonly clipboardText: string;
+    readonly appearance: 'file' | 'folder';
+}
+export declare function draftFileReference(offset: number, label: string, clipboardText: string, appearance: DraftFileReference['appearance']): DraftFileReference;
+export declare function replaceDraftFileReferences(references: readonly DraftFileReference[], start: number, end: number, insertedLength: number): DraftFileReference[];
+/** Preserve references outside an edit when the legacy textarea owns the draft. */
+export declare function updateDraftFileReferences(references: readonly DraftFileReference[], before: string, after: string): readonly DraftFileReference[];
 export interface DraftCompletionToken {
     readonly trigger: '@' | '/';
     readonly query: string;
@@ -33,7 +44,7 @@ export declare const SESSION_ONLY_COMMANDS: readonly [{
 }];
 export declare function bareSessionOnlyCommand(text: string): string | undefined;
 /** Use the native @ grammar first, then the native slash word and URL boundaries. */
-export declare function detectDraftCompletion(text: string, caret: number): DraftCompletionToken | null;
+export declare function detectDraftCompletion(text: string, caret: number, files?: readonly DraftFileReference[]): DraftCompletionToken | null;
 /** Quote paths with spaces. A directory drill leaves any opening quote live. */
 export declare function formatDraftFileMention(candidate: DraftFileCandidate, quoted: boolean, drill?: boolean): string | undefined;
 /** Encode the same JSON string and base64url payload as DSH's session URI. */

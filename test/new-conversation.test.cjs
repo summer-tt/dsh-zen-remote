@@ -414,7 +414,7 @@ for (const mode of ['single relay', 'relay pool']) {
     relay.handshakeInfo.supportsCreateDraft = true
     gateway.spec.rpc = { 'session/list': { ok: true, value: { items: [] } } }
     const pendingLists = []
-    const text = 'DSH 桌面版支持会话内搜索吗'
+    const text = '比较 @./ext-src/ 和 @"/data/design notes.md"'
     relay.invoke = async (namespace, method, args) => {
       if (namespace !== 'session') return {}
       if (method === 'createWithFirstMessage') {

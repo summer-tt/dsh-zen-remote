@@ -30,7 +30,7 @@
 import { type ReactNode } from 'react';
 import type { DraftSlotProps, RenderDraftEditor, NativeDraftPreset, NativeWorkspaceControl, RenderNativeDirectoryBrowser } from './register.ts';
 import { type RemoteWorkspaceActions } from './RemoteWorkspaceDialog.tsx';
-import { type DraftCompletionSession, type DraftFileCandidate } from './completion.ts';
+import { type DraftCompletionSession, type DraftFileCandidate, type DraftFileReference } from './completion.ts';
 import { type DraftTargetState, type HostDirectorySnapshot, type HostId, type WorkspaceId } from './target.ts';
 /** One image attached to the draft, as the wiring already holds it. */
 export interface DraftImageView {
@@ -164,6 +164,7 @@ export interface NewConversationCopy {
  * never imports another plugin's component.
  */
 export interface NewConversationView {
+    readonly fileReferences?: readonly DraftFileReference[];
     readonly mainSessionId?: string | undefined;
     readonly target: DraftTargetState;
     readonly directory: HostDirectorySnapshot;
@@ -251,7 +252,7 @@ export interface NewConversationPanelActions {
     readonly onSelectWorkspace: (workspaceId: WorkspaceId) => void;
     readonly remoteWorkspace?: (hostId: HostId, generation: number) => RemoteWorkspaceActions;
     readonly onSelectPreset?: (id: string) => void;
-    readonly onTextChange: (text: string, expectedGeneration?: number, expectedText?: string) => boolean;
+    readonly onTextChange: (text: string, expectedGeneration?: number, expectedText?: string, fileReferences?: readonly DraftFileReference[]) => boolean;
     readonly loadSkillCandidates: (generation: number, preset: string | undefined, signal: AbortSignal) => Promise<readonly import('../../client-data/draft-skills.ts').DraftSkillCandidate[]>;
     readonly loadFileCandidates: (generation: number, query: string, signal: AbortSignal) => Promise<readonly DraftFileCandidate[]>;
     /**

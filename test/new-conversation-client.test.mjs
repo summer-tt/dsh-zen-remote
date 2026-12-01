@@ -20,7 +20,7 @@ import {
 } from '../src/client/new-conversation/target.ts'
 import { createDraftStore } from '../src/client/new-conversation/draft-store.ts'
 import { draftCompletionSessions, draftSessionReferenceAvailability } from '../src/client/new-conversation/completion-sessions.ts'
-import { draftSessionReferenceSpans, detectDraftCompletion, formatDraftFileMention, formatDraftSessionMention, matchDraftCompletionSessions, bareSessionOnlyCommand, isDraftSkillReserved, replaceDraftCompletion, replaceDraftSkill } from '../src/client/new-conversation/completion.ts'
+import { draftFileReference, replaceDraftFileReferences, updateDraftFileReferences, draftSessionReferenceSpans, detectDraftCompletion, formatDraftFileMention, formatDraftSessionMention, matchDraftCompletionSessions, bareSessionOnlyCommand, isDraftSkillReserved, replaceDraftCompletion, replaceDraftSkill } from '../src/client/new-conversation/completion.ts'
 import { createDraftImageStore } from '../src/client/new-conversation/draft-images.ts'
 import { MAX_DRAFT_IMAGE_BYTES } from '../src/upload-limits.ts'
 import { registerNewConversation } from '../src/client/new-conversation/register.ts'
@@ -328,6 +328,35 @@ test('absolute and home candidates serialize next to a Session reference', () =>
       assert.equal(complete.text, `${before}@/data/file.txt${after || ' '}`)
     }
   }
+})
+
+test('settled file and directory chips survive restore and apart edits without modifying the first prompt', () => {
+  const storage = memoryStorage()
+  const drafts = createDraftStore(storage)
+  const session = formatDraftSessionMention({ id: 'zr~aaaaaaaa~remote', label: 'Remote' })
+  const initial = `${session} @./ext @"/data/design n`
+  const offset = initial.indexOf('@./ext')
+  const token = detectDraftCompletion(initial, offset + '@./ext'.length)
+  const directory = { path: './ext-src', kind: 'directory' }
+  const drill = replaceDraftCompletion(initial, token, formatDraftFileMention(directory, false, true))
+  assert.equal(detectDraftCompletion(drill.text, drill.caret).query, './ext-src/')
+  const folder = draftFileReference(offset, 'ext-src/', formatDraftFileMention(directory, false), 'folder')
+  const settled = replaceDraftCompletion(initial, token, folder.clipboardText, true)
+  assert.equal(detectDraftCompletion(settled.text, settled.caret, [folder]), null)
+  const fileToken = detectDraftCompletion(settled.text, settled.text.length, [folder])
+  const mention = formatDraftFileMention({ path: '/data/design notes.md', kind: 'file' }, true)
+  const file = draftFileReference(fileToken.span.start, 'design notes.md', mention, 'file')
+  const complete = replaceDraftCompletion(settled.text, fileToken, mention, true)
+  const references = [...replaceDraftFileReferences([folder], fileToken.span.start, fileToken.span.end, complete.caret - fileToken.span.start), file]
+  drafts.write('aaaaaaaa', 'ws', complete.text, references)
+  const restored = createDraftStore(storage).readRecord('aaaaaaaa', 'ws')
+  assert.deepEqual(restored, { text: `${session} @./ext-src/ @"/data/design notes.md" `, fileReferences: references })
+  assert.equal(drafts.read('aaaaaaaa', 'ws'), restored.text)
+  assert.deepEqual(drafts.readRecord('bbbbbbbb', 'ws'), { text: '', fileReferences: [] })
+  assert.deepEqual(updateDraftFileReferences(references, complete.text, '前缀 ' + complete.text), references.map(ref => ({ ...ref, offset: ref.offset + 3 })))
+  assert.deepEqual(updateDraftFileReferences(references, complete.text, complete.text.replace(file.clipboardText, 'plain')), [folder])
+  drafts.write('aaaaaaaa', 'ws', restored.text, [{ ...references[0], offset: 0 }, file])
+  assert.deepEqual(drafts.readRecord('aaaaaaaa', 'ws').fileReferences, [file])
 })
 
 test('draft completion replaces only the trigger span with native path and Session reference text', () => {

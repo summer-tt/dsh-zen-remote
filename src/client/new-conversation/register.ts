@@ -93,10 +93,11 @@ export interface DraftEditorHandle {
 export type RenderDraftEditor = (props: import('react').HTMLAttributes<HTMLDivElement> & {
   readonly text: string
   readonly references: readonly { offset: number; length: number; label: string; clipboardText: string }[]
+  readonly fileReferences?: readonly import('./completion.ts').DraftFileReference[]
   readonly handle: { current: DraftEditorHandle | null }
   readonly editable: boolean
   readonly placeholder: string
-  readonly onTextChange: (text: string) => void
+  readonly onTextChange: (text: string, fileReferences?: readonly import('./completion.ts').DraftFileReference[]) => void
   readonly onSelectionChange: () => void
 }) => ReactNode
 
