@@ -59,20 +59,7 @@ export function parseDraftFileCandidatesRequest(input: unknown): DraftFileCandid
   return { workspaceId: input.workspaceId, query: input.query }
 }
 
-function hasDotSegment(path: string): boolean {
-  return path.split('/').some(segment => segment === '.' || segment === '..')
-}
-
-/** An absolute reply can only advance the typed prefix by one directory component. */
-function isAbsoluteDirectoryCandidate(path: string, query: string): boolean {
-  const prefix = query.replaceAll('\\', '/')
-  // A relay may carry a Windows Host's path to a POSIX browser Host.
-  return /^(?:\/(?!\/)|[a-z]:\/)/iu.test(prefix) && !path.includes('\\')
-    && !hasDotSegment(prefix) && !hasDotSegment(path) && !path.endsWith('/')
-    && path.startsWith(prefix) && !path.slice(prefix.length).includes('/')
-}
-
-export function draftFileCandidateRows(input: unknown, query = ''): readonly DraftFileCandidate[] {
+export function draftFileCandidateRows(input: unknown): readonly DraftFileCandidate[] {
   if (!Array.isArray(input)) throw new NewConversationError(502, 'invalid-reply', 'The selected Host returned invalid draft file candidates')
   const rows: DraftFileCandidate[] = []
   for (const row of input as readonly unknown[]) {
@@ -80,9 +67,7 @@ export function draftFileCandidateRows(input: unknown, query = ''): readonly Dra
       throw new NewConversationError(502, 'invalid-reply', 'The selected Host returned an invalid draft file candidate')
     }
     if (row.path === '' || Buffer.byteLength(row.path, 'utf8') > MAX_PATH_BYTES
-      || UNINSERTABLE_MENTION_CHARACTERS.test(row.path)) continue
-    if (!isWorkspaceRelative(row.path)
-      && (row.kind !== 'directory' || !isAbsoluteDirectoryCandidate(row.path, query))) continue
+      || UNINSERTABLE_MENTION_CHARACTERS.test(row.path) || !isWorkspaceRelative(row.path)) continue
     rows.push({ path: row.path, kind: row.kind })
     if (rows.length === MAX_RESULTS) break
   }
@@ -144,30 +129,17 @@ export function createDraftFileCandidates(
     const normalized = query.replaceAll('\\', '/')
     const absolute = isAbsolute(normalized)
     let searchQuery = query
-    let workspaceAncestor: string | undefined
     if (absolute) {
       if (normalized.split('/').includes('..')) return []
       const within = relative(root, normalized).replaceAll('\\', '/')
-      if (!isWorkspaceRelative(within)) {
-        // Derive the next component from the registered root. Never read the
-        // parent directory or offer its other contents.
-        const displayRoot = root.replaceAll('\\', '/')
-        if (hasDotSegment(normalized) || !displayRoot.startsWith(normalized)) return []
-        const nextSlash = displayRoot.indexOf('/', normalized.length)
-        workspaceAncestor = nextSlash < 0 ? displayRoot : displayRoot.slice(0, nextSlash)
-      } else {
-        // Keep relative wire rows after the query reaches the workspace.
-        const prefix = within === '' ? './' : `./${within}/`
-        searchQuery = normalized.endsWith('/.') ? `${prefix}.`
-          : within === '' ? '' : normalized.endsWith('/') ? prefix : `./${within}`
-      }
+      if (!isWorkspaceRelative(within)) return []
+      // A fragment directly under the absolute root is a directory listing,
+      // not a fuzzy search of the whole Workspace. Keep its relative wire rows.
+      const prefix = within === '' ? './' : `./${within}/`
+      searchQuery = normalized.endsWith('/.') ? `${prefix}.`
+        : within === '' ? '' : normalized.endsWith('/') ? prefix : `./${within}`
     } else if (!isWorkspaceRelative(query)) return []
 
-    if (workspaceAncestor !== undefined) {
-      if (!await stillRegistered()) throw missing()
-      signal.throwIfAborted()
-      return draftFileCandidateRows([{ path: workspaceAncestor, kind: 'directory' }], query)
-    }
     const makeSearch = await (implementation ??= loadWorkspaceFileSearch(entrypoint))
     signal.throwIfAborted()
     if (!await stillRegistered()) throw missing()

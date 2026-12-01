@@ -16,7 +16,7 @@ interface WorkspaceRegistry {
 }
 export declare function draftFileCandidatesUnsupported(cause?: unknown): NewConversationError;
 export declare function parseDraftFileCandidatesRequest(input: unknown): DraftFileCandidatesRequest;
-export declare function draftFileCandidateRows(input: unknown, query?: string): readonly DraftFileCandidate[];
+export declare function draftFileCandidateRows(input: unknown): readonly DraftFileCandidate[];
 export declare function createDraftFileCandidates(getRegistry: () => WorkspaceRegistry | undefined, entrypoint?: string): ListDraftFileCandidates;
 export {};
 //# sourceMappingURL=draft-file-candidates.d.ts.map

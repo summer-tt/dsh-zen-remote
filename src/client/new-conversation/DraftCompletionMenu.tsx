@@ -243,8 +243,7 @@ export function useDraftCompletion(
     const live = editor.current?.read()
     if (active === null || token === null || composing.current || live?.focused !== true
       || live.text !== active.text || live.start !== active.caret || live.end !== active.caret) return false
-    const ancestor = row.kind === 'folder' && /^@"?(?:\/|[a-z]:\/)/iu.test(row.mention)
-    const descent = (drill || ancestor) && row.kind === 'folder' ? row.drill : undefined
+    const descent = drill && row.kind === 'folder' ? row.drill : undefined
     const action = row.kind === 'attach' || row.kind === 'model'
     const next = row.kind === 'skill'
       ? replaceDraftSkill(active.text, token, row.name)
