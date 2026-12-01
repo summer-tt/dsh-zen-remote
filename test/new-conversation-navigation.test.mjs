@@ -32,8 +32,9 @@ const entry = '__modules["client/index.js"](__localRequire, module, module.expor
 assert.ok(wrapped.includes(entry))
 const wiring = wrapped.replace(entry, 'module.exports = __localRequire("./client/new-conversation-wiring.js");')
 
-async function bench(t, { legacy = false, permissionOptions = [] } = {}) {
+async function bench(t, { legacy = false, permissionOptions = [], noWorkspace = false, oldHost = false } = {}) {
   const posts = []
+  let grants = permissionOptions
   const lookups = []
   const opens = []
   const storage = new Map()
@@ -111,7 +112,10 @@ async function bench(t, { legacy = false, permissionOptions = [] } = {}) {
       if (url === CREATE && init === undefined) return response({ lastHost: HOST })
       const body = JSON.parse(init.body)
       if (url === CREATE) {
-        if (body.permissionCatalog) return response({ options: body.hostId === HOST ? permissionOptions : [] })
+        if (body.permissionCatalog) {
+          if (oldHost) return { json: async () => ({ ok: false, error: { code: 'draft-permissions-unsupported' } }) }
+          return response({ options: body.hostId === HOST && body.permissionCatalog.workspaceId === WORKSPACE ? grants : [] })
+        }
         if (body.fileCandidates) {
           const reply = Promise.withResolvers()
           lookups.push({ body, signal: init.signal, reply })
@@ -129,12 +133,13 @@ async function bench(t, { legacy = false, permissionOptions = [] } = {}) {
   t.after(() => { for (const dispose of effects.reverse()) dispose?.() })
   await tick()
   const openDraft = hostId => open(`zr~${hostId}~${WORKSPACE}`)
-  assert.equal(openDraft(HOST), true)
+  assert.equal(noWorkspace ? open(undefined, HOST) : openDraft(HOST), true)
   await tick()
   const { actions, hooks: { view } } = registrations.get(legacy ? 'main' : 'conversation.hero.draftComposer').inject()
   const generation = () => view.getSnapshot().target.generation
   return {
     list, workspaces, storage, posts, opens, panels, openDraft, view, actions, generation, lookups,
+    grant: options => { grants = options },
     settle: () => receipt.resolve({ ok: true, value: { sessionId: ID, preferenceSaved: true } }),
     reject: code => receipt.resolve({ ok: false, error: { code } }),
     announce: (id = ID) => list.set({ ids: [id], byId: { [id]: { id, blank: false } } }),
@@ -173,12 +178,62 @@ test('draft permission changes abort old lookups and are frozen into first-send 
   b.reject('draft-permission-denied')
   assert.equal((await sending).ok, false)
   assert.equal(b.posts[0].request.permissionPreset, full)
+  await tick()
   await b.resume()
   assert.deepEqual(b.posts[1], b.posts[0])
   b.openDraft(OTHER)
   await tick()
   assert.equal(b.view.getSnapshot().permissionPreset, undefined)
+  assert.equal(b.view.getSnapshot().permissionState, 'not-granted')
   assert.equal(b.view.getSnapshot().permissionOptions.length, 0)
+})
+
+for (const noWorkspace of [false, true]) {
+  test(`draft permission${noWorkspace ? ' before' : ' after'} workspace is retained and checked before sending`, async t => {
+    const b = await bench(t, { noWorkspace })
+    const full = 'danger-full-access'
+    assert.equal(b.view.getSnapshot().permissionState, noWorkspace ? 'workspace-required' : 'not-granted')
+    b.actions.onSelectPermission(full, b.generation())
+    assert.equal(b.view.getSnapshot().permissionPreset, full)
+    if (noWorkspace) b.actions.onSelectWorkspace(WORKSPACE)
+    await tick()
+    assert.equal(b.view.getSnapshot().permissionPreset, full)
+    assert.equal(b.view.getSnapshot().permissionState, 'not-granted')
+    assert.match((await b.submit()).message, /Host owner/)
+    assert.equal(b.posts.length, 0)
+    const lookup = () => b.actions.loadFileCandidates(b.generation(), '/data/code/', new AbortController().signal,
+      b.view.getSnapshot().fileCandidatesRevision)
+    assert.equal((await lookup()).length, 0)
+    assert.equal(b.lookups.length, 0)
+    b.grant([{ value: full, name: 'Full access' }])
+    b.actions.onRefreshPermission()
+    assert.equal(b.view.getSnapshot().permissionState, 'checking')
+    await tick()
+    assert.equal(b.view.getSnapshot().permissionState, 'ready')
+    const active = lookup()
+    assert.equal(b.lookups[0].body.fileCandidates.permissionPreset, full)
+    assert.equal(b.lookups[0].body.fileCandidates.query, '/data/code/')
+    b.lookups[0].reply.resolve([{ path: '/data/code/README.md', external: true, kind: 'file' }])
+    assert.equal((await active)[0].path, '/data/code/README.md')
+    b.actions.onSelectWorkspace('adops')
+    await tick()
+    assert.equal(b.view.getSnapshot().permissionState, 'not-granted')
+    assert.equal((await lookup()).length, 0)
+  })
+}
+
+test('older Hosts require an explicit choice of Host default before legacy send', async t => {
+  const b = await bench(t, { oldHost: true })
+  assert.equal(b.view.getSnapshot().permissionState, 'unsupported')
+  b.actions.onSelectPermission('danger-full-access', b.generation())
+  assert.match((await b.submit()).message, /Update Zen Remote or choose Host default/)
+  assert.equal(b.posts.length, 0)
+  b.actions.onSelectPermission(undefined, b.generation())
+  const sending = b.submit()
+  b.reject('bad-request')
+  await sending
+  assert.equal(b.posts.length, 1)
+  assert.equal('permissionPreset' in b.posts[0].request, false)
 })
 
 test('a durable receipt waits for the exact virtual summary before opening the conversation', async t => {

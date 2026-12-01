@@ -14,7 +14,7 @@ import type { DraftSkillCandidate } from '../client-data/draft-skills.ts'
 import type { DraftImagePart } from '../client-data/draft-images.ts'
 import { parseDraftControlSelection, parseDraftModelControls, type DraftControlSelection, type DraftModelControls } from '../new-conversation/model-controls.ts'
 import { NewConversationTrigger } from './new-conversation/NewConversationTrigger.tsx'
-import type { DraftPermissionOption } from './new-conversation/DraftPermissionPicker.tsx'
+import { draftPermissionMessage, type DraftPermissionOption, type DraftPermissionState } from './new-conversation/DraftPermissionPicker.tsx'
 import { NEW_CONVERSATION_PANEL_ID, registerNewConversation, type NativeDraftNavigation } from './new-conversation/register.ts'
 
 const CREATE = '/_dsh/zen-remote/new-conversation'
@@ -55,6 +55,7 @@ interface PermissionCatalogRequest {
   generation: number
   controller: AbortController
   options?: readonly DraftPermissionOption[]
+  error?: 'unsupported' | 'unavailable'
 }
 interface PickerProps {
   hostId: string; catalog: Catalog | null; selection: ModelSelection | null
@@ -279,13 +280,27 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     }, controller.signal).then(result => {
       if (permissionCatalog !== request) return
       request.options = Array.isArray(result?.options) ? result.options : []
+      invalidateFileCandidates()
       publish()
-    }, () => {
+    }, error => {
       if (permissionCatalog !== request) return
-      // Older Hosts and configurations with no grant keep the compatibility path.
-      request.options = []
+      const code = error instanceof Error ? error.message : ''
+      request.error = ['draft-permissions-unsupported', 'bad-request', 'unsupported', 'forbidden-method'].includes(code) ? 'unsupported' : 'unavailable'
+      invalidateFileCandidates()
       publish()
     })
+  }
+
+  function permissionState(preset: string | undefined): DraftPermissionState {
+    const { hostId, workspaceId, generation } = target.state.getSnapshot()
+    if (hostId === 'local') return 'ready'
+    if (workspaceId === undefined) return 'workspace-required'
+    if (hosts.some(host => host.hostId === hostId && host.state === 'online' && host.supportsCreateDraft !== true)) return 'unsupported'
+    if (permissionCatalog?.generation !== generation) return 'unavailable'
+    if (permissionCatalog.error !== undefined) return permissionCatalog.error
+    if (permissionCatalog.options === undefined) return 'checking'
+    return (preset === undefined ? permissionCatalog.options.length > 0 : permissionCatalog.options.some(option => option.value === preset))
+      ? 'ready' : 'not-granted'
   }
 
   function closeDraftRequests(): void {
@@ -394,7 +409,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       ...(imageFailure === undefined ? {} : { imageFailure }),
       imageSubmitUnavailable: state.hostId !== 'local' && host?.state === 'online' && host.supportsCreateDraftImages !== true,
       permissionOptions: permissionCatalog?.options,
-      permissionLoading: permissionCatalog !== undefined && permissionCatalog.options === undefined,
+      permissionState: permissionState(pending === null ? permissionPreset : pending.permissionPreset),
       permissionPreset: pending === null ? permissionPreset : pending.permissionPreset,
       fileCandidatesRevision,
       pendingSubmission: pending !== null,
@@ -524,7 +539,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     const state = target.state.getSnapshot()
     if (state.generation !== fileTargetGeneration) {
       fileTargetGeneration = state.generation
-      permissionPreset = undefined
+      if (state.hostId === 'local') permissionPreset = undefined
       invalidateFileCandidates()
     }
     if (state.hostId !== presetHost) {
@@ -645,6 +660,11 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     if (inFlight.has(key)) return { ok: false as const, message: words.submitting }
     const storageKey = pendingKey(hostId, workspaceId)
     const existing = readPending(hostId, workspaceId)
+    const requestedPermission = existing === null ? permissionPreset : existing.permissionPreset
+    const authority = permissionState(requestedPermission)
+    if (requestedPermission !== undefined && authority !== 'ready') {
+      return { ok: false as const, message: draftPermissionMessage(authority, zh) }
+    }
     if (input.resume && existing === null) return { ok: false as const, message: words.writeFirstMessage }
     const text = existing?.text ?? input.text ?? drafts.read(hostId, workspaceId)
     const sessionCommand = existing === null ? bareSessionOnlyCommand(text) : undefined
@@ -751,8 +771,9 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
         if (code === 'draft-permission-denied' || code === 'draft-permissions-unsupported') {
           const rejected = existing === null && code === 'draft-permissions-unsupported'
           if (isCurrent()) {
-            if (rejected) selectPermission(undefined)
             loadPermissionCatalog(true)
+            invalidateFileCandidates()
+            publish()
           }
           const message = rejected
             ? (zh ? '所选 Host 无法应用该权限。请核对 Host 授权后再发送。' : 'This Host could not apply the selected permission. Review the Host grants before sending again.')
@@ -859,10 +880,14 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     },
     onSelectPermission: (value, generation) => {
       const current = target.state.getSnapshot()
-      if (disposed || !isOpen() || current.generation !== generation || permissionCatalog?.generation !== generation
-        || (value !== undefined && !permissionCatalog.options?.some(option => option.value === value))
+      if (disposed || !isOpen() || current.hostId === 'local' || current.generation !== generation
         || inFlight.has(draftKey(current.hostId, current.workspaceId)) || readPending(current.hostId, current.workspaceId) !== null) return
       selectPermission(value)
+      publish()
+    },
+    onRefreshPermission: () => {
+      loadPermissionCatalog(true)
+      invalidateFileCandidates()
       publish()
     },
     onTextChange: (text, expectedGeneration, expectedText, fileReferences, expectedFileCandidatesRevision) => {
@@ -900,6 +925,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       const requested = target.state.getSnapshot()
       if (disposed || !isOpen() || requested.generation !== generation || requested.workspaceId === undefined
         || (expectedRevision !== undefined && expectedRevision !== fileCandidatesRevision)) return []
+      if (permissionPreset !== undefined && permissionState(permissionPreset) !== 'ready') return []
       const requestSignal = AbortSignal.any([signal, fileCandidatesScope.signal])
       requestSignal.throwIfAborted()
       const candidates = await call<readonly DraftFileCandidate[]>(CREATE, {

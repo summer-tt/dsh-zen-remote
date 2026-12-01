@@ -3,8 +3,12 @@ export interface DraftPermissionOption {
     readonly name: string;
     readonly description?: string;
 }
-export declare function DraftPermissionPicker({ options, value, hostName, disabled, zh, onSelect }: {
+export type DraftPermissionState = 'workspace-required' | 'checking' | 'ready' | 'not-granted' | 'unsupported' | 'unavailable';
+export declare function draftPermissionMessage(state: DraftPermissionState, zh: boolean): string;
+export declare function DraftPermissionPicker({ options, value, hostName, disabled, zh, onSelect, state, onRefresh }: {
     options: readonly DraftPermissionOption[];
+    state: DraftPermissionState;
+    onRefresh?: (() => void) | undefined;
     value: string | undefined;
     hostName: string;
     disabled: boolean;

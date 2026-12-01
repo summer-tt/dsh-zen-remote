@@ -30,7 +30,7 @@
 import { type ReactNode } from 'react';
 import type { DraftSlotProps, RenderDraftEditor, NativeDraftPreset, NativeWorkspaceControl, RenderNativeDirectoryBrowser } from './register.ts';
 import { type RemoteWorkspaceActions } from './RemoteWorkspaceDialog.tsx';
-import { type DraftPermissionOption } from './DraftPermissionPicker.tsx';
+import { type DraftPermissionOption, type DraftPermissionState } from './DraftPermissionPicker.tsx';
 import { type DraftCompletionSession, type DraftFileCandidate, type DraftFileReference } from './completion.ts';
 import { type DraftTargetState, type HostDirectorySnapshot, type HostId, type WorkspaceId } from './target.ts';
 /** One image attached to the draft, as the wiring already holds it. */
@@ -181,7 +181,7 @@ export interface NewConversationView {
     }[];
     readonly agentPreset?: string | undefined;
     readonly permissionOptions?: readonly DraftPermissionOption[] | undefined;
-    readonly permissionLoading?: boolean | undefined;
+    readonly permissionState?: DraftPermissionState | undefined;
     readonly permissionPreset?: string | undefined;
     readonly fileCandidatesRevision?: number | undefined;
     /** The current target's draft text. */
@@ -257,6 +257,7 @@ export interface NewConversationPanelActions {
     readonly onSelectWorkspace: (workspaceId: WorkspaceId) => void;
     readonly remoteWorkspace?: (hostId: HostId, generation: number) => RemoteWorkspaceActions;
     readonly onSelectPreset?: (id: string) => void;
+    readonly onRefreshPermission?: () => void;
     readonly onSelectPermission?: (value: string | undefined, generation: number) => void;
     readonly onTextChange: (text: string, expectedGeneration?: number, expectedText?: string, fileReferences?: readonly DraftFileReference[], expectedFileCandidatesRevision?: number) => boolean;
     readonly loadSkillCandidates: (generation: number, preset: string | undefined, signal: AbortSignal) => Promise<readonly import('../../client-data/draft-skills.ts').DraftSkillCandidate[]>;

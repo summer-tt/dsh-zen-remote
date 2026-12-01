@@ -374,6 +374,7 @@ export const NEW_CONVERSATION_CSS = `
   color: var(--dsw-alias-label-secondary);
 }
 .zr-newc-picker.zr-newc-permission:disabled { color: var(--dsw-alias-label-tertiary); }
+.zr-newc-permissionGroup { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .zr-newc-permissionStatus { color: var(--dsw-alias-label-secondary); font-size: 12px; }
 .zr-newc-model {
   display: inline-flex;

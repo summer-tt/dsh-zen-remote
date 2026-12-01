@@ -33,7 +33,7 @@ import { fromVirtual } from '../../virtual-id.js'
 import { NativeRemoteWorkspaceDialog } from './NativeRemoteWorkspaceDialog.tsx'
 import { remoteWorkspaceCopy, type RemoteWorkspaceActions } from './RemoteWorkspaceDialog.tsx'
 import { useDraftCompletion } from './DraftCompletionMenu.tsx'
-import { DraftPermissionPicker, type DraftPermissionOption } from './DraftPermissionPicker.tsx'
+import { DraftPermissionPicker, draftPermissionMessage, type DraftPermissionOption, type DraftPermissionState } from './DraftPermissionPicker.tsx'
 import { draftSessionReferenceSpans, type DraftCompletionSession, type DraftFileCandidate, type DraftFileReference } from './completion.ts'
 import {
   Button, IconChevronLeftOutlineRegular, IconChevronRightOutlineRegular, IconCloseFillRegular,
@@ -191,7 +191,7 @@ export interface NewConversationView {
   readonly presets?: readonly { id: string; label: string; name?: string; description?: string }[]
   readonly agentPreset?: string | undefined
   readonly permissionOptions?: readonly DraftPermissionOption[] | undefined
-  readonly permissionLoading?: boolean | undefined
+  readonly permissionState?: DraftPermissionState | undefined
   readonly permissionPreset?: string | undefined
   readonly fileCandidatesRevision?: number | undefined
   /** The current target's draft text. */
@@ -270,6 +270,7 @@ export interface NewConversationPanelActions {
   readonly onSelectWorkspace: (workspaceId: WorkspaceId) => void
   readonly remoteWorkspace?: (hostId: HostId, generation: number) => RemoteWorkspaceActions
   readonly onSelectPreset?: (id: string) => void
+  readonly onRefreshPermission?: () => void
   readonly onSelectPermission?: (value: string | undefined, generation: number) => void
   readonly onTextChange: (text: string, expectedGeneration?: number, expectedText?: string, fileReferences?: readonly DraftFileReference[], expectedFileCandidatesRevision?: number) => boolean
   readonly loadSkillCandidates: (generation: number, preset: string | undefined, signal: AbortSignal) => Promise<readonly import('../../client-data/draft-skills.ts').DraftSkillCandidate[]>
@@ -335,6 +336,9 @@ function gateInput(view: NewConversationView): SubmitGateInput {
 /** The gate's reason as user-visible copy; null when the send may go. */
 function submitBlock(view: NewConversationView): string | null {
   const { copy } = view
+  if (view.permissionPreset !== undefined && view.permissionState !== undefined && view.permissionState !== 'ready') {
+    return draftPermissionMessage(view.permissionState, copy.title === '新会话')
+  }
   const reason = submitBlockOf(gateInput(view))
   switch (reason) {
     case undefined: return null
@@ -965,13 +969,9 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
           }} />
 
         <footer className="zr-newc-footer">
-          {view.permissionLoading === true && (
-            <span className="zr-newc-permissionStatus" role="status">
-              {copy.title === '新会话' ? '正在加载权限…' : 'Loading permissions…'}
-            </span>
-          )}
-          {view.permissionOptions !== undefined && view.permissionOptions.length > 0 && actions.onSelectPermission !== undefined && (
-            <DraftPermissionPicker key={target.generation} options={view.permissionOptions} value={view.permissionPreset}
+          {target.hostId !== LOCAL_HOST && actions.onSelectPermission !== undefined && (
+            <DraftPermissionPicker key={target.hostId} options={view.permissionOptions ?? []} value={view.permissionPreset}
+              state={view.permissionState ?? 'unavailable'} onRefresh={actions.onRefreshPermission}
               hostName={hostName(copy, directory, target.hostId)} zh={copy.title === '新会话'} disabled={locked || pending}
               onSelect={value => actions.onSelectPermission?.(value, target.generation)} />
           )}
