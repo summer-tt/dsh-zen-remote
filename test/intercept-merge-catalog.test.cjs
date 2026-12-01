@@ -1535,6 +1535,81 @@ test('T75: reconnect repairs missed activity and leaves unchanged or older times
   await iterator.return?.(undefined)
 })
 
+test('reconnect refreshes the renamed session by ID without replaying the roster or running flags', async () => {
+  const relay = offlineRelayWithRows()
+  const hint = (title, seq) => ({ kind: 'cached', asOfSeq: seq, values: { title } })
+  const sharedTitle = hint('same name', 10)
+  relay.invokeValues['session/list'] = { items: T75_ROWS.map(row => ({ ...row, projections: sharedTitle })) }
+  const { iterator, localGate } = await openMergedEvents(relay)
+  localGate.push(READY)
+  await readSome(iterator, 1)
+  relay.transition('online')
+  await readSome(iterator, 3)
+
+  relay.transition('offline')
+  relay.invokeValues['session/list'] = { items: [
+    { ...T75_ROWS[0], projections: hint('BDF', 12) },
+    { ...T75_ROWS[1], projections: sharedTitle },
+  ] }
+  relay.transition('online')
+  const [refresh, changed] = await readSome(iterator, 2)
+  assert.equal(refresh.event, 'llm/adapters-updated')
+  assert.deepEqual(changed, { type: 'emit', event: 'api-session/title-refreshed', args: [
+    toVirtual(SERVER_ID, T75_ROWS[0].sessionId), hint('BDF', 12),
+  ] })
+  localGate.push({ type: 'emit', event: 'test/sentinel', args: [] })
+  assert.equal((await readSome(iterator, 1))[0].event, 'test/sentinel')
+  await iterator.return?.(undefined)
+})
+
+test('pooled reconnect refreshes a title only for the owning Host and session ID', async () => {
+  const first = offlineRelayWithRows()
+  const second = offlineRelayWithRows()
+  const entries = [
+    { serverId: SERVER_ID, displayName: 'First', client: first },
+    { serverId: '22222222', displayName: 'Second', client: second },
+  ]
+  second.handshakeInfo = { ...first.handshakeInfo, serverId: entries[1].serverId }
+  const oldTitle = { kind: 'sequenced', asOfSeq: 10, values: { title: 'Same name' } }
+  const newTitle = { kind: 'sequenced', asOfSeq: 12, values: { title: 'BDF' } }
+  for (const relay of [first, second]) relay.invokeValues['session/list'] = { items: [{ ...T75_ROWS[0], projections: oldTitle }] }
+  const pool = {
+    entries: () => entries,
+    getByServerId: id => entries.find(entry => entry.serverId === id),
+  }
+  const controller = new AbortController()
+  const { gateway, localGate } = createMergeGateway(controller.signal)
+  const handle = installIntercept({ raw: gateway, pool, getServerId: () => undefined })
+  const events = await gateway.wireTap('$events', { args: {} }, undefined, gateway.operatorPeer(), controller.signal, { signal: controller.signal })
+  const iterator = events[Symbol.asyncIterator]()
+  try {
+    localGate.push(READY)
+    await readSome(iterator, 1)
+    first.transition('online')
+    await readSome(iterator, 2)
+    second.transition('online')
+    await readSome(iterator, 2)
+    first.transition('offline')
+    first.invokeValues['session/list'] = { items: [{
+      ...T75_ROWS[0],
+      projections: { ...oldTitle, kind: 'cached' },
+      titleSnapshot: { title: 'BDF', asOfSeq: 12 },
+    }] }
+    first.transition('online')
+    const [refresh, changed] = await readSome(iterator, 2)
+    assert.equal(refresh.event, 'llm/adapters-updated')
+    assert.deepEqual(changed, { type: 'emit', event: 'api-session/title-refreshed', args: [
+      toVirtual(SERVER_ID, T75_ROWS[0].sessionId), newTitle,
+    ] })
+    localGate.push({ type: 'emit', event: 'test/sentinel', args: [] })
+    assert.equal((await readSome(iterator, 1))[0].event, 'test/sentinel')
+  } finally {
+    controller.abort()
+    await iterator.return?.(undefined)
+    handle.uninstall()
+  }
+})
+
 test('T75: a session absent from a complete reconnect list gets a fresh baseline when shared again', async () => {
   const relay = offlineRelayWithRows()
   const { iterator, localGate } = await openMergedEvents(relay)
@@ -1583,11 +1658,16 @@ test('T75: a reconnect snapshot corrects an older first summary without fabricat
   await readSome(iterator, 1)
   await waitUntil(() => pending.length === 3)
 
-  // The newer status pull sees the formerly idle row now running. The first
-  // summary is still pending and must not announce it as idle afterwards.
+  // Discard the delayed first summary across reconnect. The new serving
+  // period pulls a new summary and still respects status arriving mid-pull.
   pending[2]({ items: T75_ROWS.map(row => ({ ...row, running: true, updatedAt: 20 })) })
   await flushAsync()
   pending[1]({ items: T75_ROWS })
+  await waitUntil(() => pending.length === 4)
+  await waitForStream(relay, 1)
+  for (const row of T75_ROWS) relay.streams.at(-1).gate.push({ type: 'emit', event: 'api-session/status', args: [row.sessionId, true] })
+  await readSome(iterator, 2)
+  pending[3]({ items: T75_ROWS })
   const added = await readSome(iterator, 2)
   assert.deepEqual(added.map(frame => [frame.event, frame.args[0].running, frame.args[0].updatedAt]), [
     ['api-session/added', true, 20], ['api-session/added', true, 20],

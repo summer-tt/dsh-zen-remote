@@ -1715,6 +1715,31 @@ function catalogRefreshFrame(): Record<string, unknown> {
   return { type: 'emit', event: 'llm/adapters-updated', args: [] }
 }
 
+/** Refresh title metadata independently of the summary's running and activity state. */
+function publishSummaryTitle(
+  rowId: string,
+  row: Record<string, unknown>,
+  previous: Map<string, string>,
+  push: (frame: unknown) => void,
+  alreadyAnnounced: boolean,
+): void {
+  const exact = row.titleSnapshot
+  const block = isPlainObject(exact)
+    ? { kind: 'sequenced', asOfSeq: exact.asOfSeq, values: { title: exact.title } }
+    : row.projections
+  if (!isPlainObject(block) || (block.kind !== 'cached' && block.kind !== 'sequenced') || !isPlainObject(block.values)) return
+  const title = block.values.title
+  const asOfSeq = block.asOfSeq
+  if (title !== null && (typeof title !== 'string' || title.length === 0)) return
+  if (typeof asOfSeq !== 'number' || !Number.isSafeInteger(asOfSeq) || asOfSeq < -1) return
+  const hints = { kind: block.kind, asOfSeq, values: { title } }
+  const revision = JSON.stringify(hints)
+  if (alreadyAnnounced && previous.get(rowId) !== revision) {
+    push({ type: 'emit', event: 'api-session/title-refreshed', args: [rowId, hints] })
+  }
+  previous.set(rowId, revision)
+}
+
 /** Longest closed-session registry kept for the status surface (T34). */
 const MAX_CLOSED_SESSIONS = 200
 
@@ -2422,7 +2447,7 @@ function reconcileRemoteRunning(
   value: unknown, serverId: string, seq: number,
   snapshots: Map<string, RemoteRunningSnapshot>,
   delivered: Map<string, boolean>, live: Map<string, boolean>, liveSeq: Map<string, number>,
-  announced: Map<string, number>, activity: Map<string, number>, push: (frame: unknown) => void,
+  announced: Map<string, number>, activity: Map<string, number>, summaryTitles: Map<string, string>, push: (frame: unknown) => void,
 ): void {
   if (!isPlainObject(value) || !Array.isArray(value.items)) return
   const running = new Map<string, boolean>()
@@ -2451,6 +2476,7 @@ function reconcileRemoteRunning(
     live.delete(id)
     liveSeq.delete(id)
     activity.delete(id)
+    summaryTitles.delete(id)
     if (announced.delete(id)) push({ type: 'emit', event: 'api-session/removed', args: [id] })
   }
 }
@@ -2510,7 +2536,10 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
   // A slower status pull must not remove a row confirmed by a newer request.
   let deferredSummarySync = false
   let summarySyncInFlight = false
+  let summaryServingPeriod = 0
+  let summaryFullPending = false
   const announced = new Map<string, number>()
+  const summaryTitles = new Map<string, string>()
   // T65-fix: the ask bookkeeping. `askAttempts` counts how many rounds have
   // ASKED about an id; an id the server keeps NOT returning is retried on a
   // growing backoff (2s, then 10s) up to `MAX_ASK_ATTEMPTS`, after which it
@@ -2577,13 +2606,15 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
       // T65-fix: NOT the same round — the in-flight answer predates these
       // ids, so marking them asked here would bury rows it could not serve.
       // They queue and run as the next round once this one lands.
-      midFlightBatches.push(...triggerIds)
+      if (triggerIds.length === 0) summaryFullPending = true
+      else midFlightBatches.push(...triggerIds)
       return
     }
     const identity = relayIdentityOf(relay)
     if (identity === undefined || relay.state !== 'online') return
     summarySyncInFlight = true
     const summarySeq = ++statusSeq
+    const servingPeriod = summaryServingPeriod
     askingNow = [...triggerIds]
     for (const id of askingNow) askAttempts.set(id, (askAttempts.get(id) ?? 0) + 1)
     // The wire shape is the host descriptor's, not the method's semantics:
@@ -2598,6 +2629,13 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         if (!alive) return
         const round = askingNow
         askingNow = []
+        if (servingPeriod !== summaryServingPeriod || relay.state !== 'online' || relayIdentityOf(relay)?.serverId !== identity.serverId) {
+          if (summaryFullPending) {
+            summaryFullPending = false
+            runSummarySync()
+          }
+          return
+        }
         const snapshot = statusSnapshots.get(identity.serverId)
         const frames = sessionSummaryAddedFrames(value, identity.serverId, deps.getRemoteDefault(identity.serverId))
         const returned = new Set<string>()
@@ -2614,6 +2652,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
           if (newerSnapshot?.complete === true && newerRunning === undefined) continue
           const alreadyAnnounced = announced.has(rowId)
           announced.set(rowId, summarySeq)
+          publishSummaryTitle(rowId, row, summaryTitles, channel.push, alreadyAnnounced)
           if (alreadyAnnounced) continue
           rememberRemoteActivity(activity, rowId, row.updatedAt)
           const updatedAt = activity.get(rowId) ?? row.updatedAt
@@ -2644,7 +2683,11 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         // snapshot, counted as THAT round's asked ids (T65-fix).
         const queued = midFlightBatches
         midFlightBatches = []
-        if (queued.length > 0) runSummarySync(queued)
+        if (summaryFullPending) {
+          summaryFullPending = false
+          midFlightBatches.push(...queued)
+          runSummarySync()
+        } else if (queued.length > 0) runSummarySync(queued)
       },
       (error: unknown) => {
         summarySyncInFlight = false
@@ -2653,6 +2696,10 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         midFlightBatches = []
         askingNow = []
         recordFailure('session/list', error instanceof RelayError ? error.code : 'internal')
+        if (summaryFullPending) {
+          summaryFullPending = false
+          runSummarySync()
+        }
       },
     )
   }
@@ -2707,7 +2754,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         if (!alive) return
         if (relay.state === 'online' && relayIdentityOf(relay)?.serverId === identity.serverId && !pendingStatusSync) {
           reconcileRemoteRunning(value, identity.serverId, startSeq, statusSnapshots, deliveredRunning,
-            latestLiveStatus, liveStatusSeq, announced, activity, channel.push)
+            latestLiveStatus, liveStatusSeq, announced, activity, summaryTitles, channel.push)
         }
         // The serving period that queued mid-fetch is still unserved by THIS
         // round (its snapshot predates it) — its own round runs now.
@@ -2769,12 +2816,14 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
    * may escape into the relay's listener loop. */
   const onState = (state: RelayState): void => {
     const firstOnline = state === 'online' && stateSeen !== 'online'
+    if (state !== stateSeen) summaryServingPeriod += 1
     stateSeen = state
     try {
       if (state === 'unpaired' || state === 'revoked') {
         currentController?.abort()
         // A new pairing must establish its own status baseline.
         announced.clear()
+        summaryTitles.clear()
         deliveredRunning.clear()
         activity.clear()
         latestLiveStatus.clear()
@@ -3920,6 +3969,7 @@ interface PoolEventSlot {
   statusInFlight: boolean
   statusPending: boolean
   statusDeferred: boolean
+  summaryServingPeriod: number
 }
 
 interface MergedEventsStreamMultiDeps {
@@ -4012,6 +4062,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   // unique across servers), per-slot fetch rounds. Same discipline as the
   // single-server stream — see mergedEventsStream for the full story.
   const announced = new Map<string, number>()
+  const summaryTitles = new Map<string, string>()
   const askAttempts = new Map<string, number>()
   const askedForGood = new Set<string>()
   const retryAt = new Map<string, number>()
@@ -4022,6 +4073,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   let midFlightBatches: string[] = []
   let askingNow: string[] = []
   let summarySyncInFlight = false
+  let summaryFullPending = false
   let deferredSummarySync = false
   const latestLiveStatus = new Map<string, boolean>()
   // The DSH client treats an idle status event before roster hydration as a
@@ -4064,13 +4116,14 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       return
     }
     if (summarySyncInFlight) {
-      midFlightBatches.push(...triggerIds)
+      if (triggerIds.length === 0) summaryFullPending = true
+      else midFlightBatches.push(...triggerIds)
       return
     }
-    const rounds: { slot: PoolEventSlot; ids: string[] }[] = []
+    const rounds: { slot: PoolEventSlot; ids: string[]; period: number }[] = []
     if (triggerIds.length === 0) {
       for (const slot of [...slots.values()]) {
-        if (slot.client.state === 'online') rounds.push({ slot, ids: [] })
+        if (slot.client.state === 'online') rounds.push({ slot, ids: [], period: slot.summaryServingPeriod })
       }
     } else {
       for (const id of triggerIds) {
@@ -4080,7 +4133,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         if (slot === undefined || slot.client.state !== 'online') continue
         let round = rounds.find((candidate) => candidate.slot === slot)
         if (round === undefined) {
-          round = { slot, ids: [] }
+          round = { slot, ids: [], period: slot.summaryServingPeriod }
           rounds.push(round)
         }
         round.ids.push(id)
@@ -4107,11 +4160,12 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       if (!alive) return
       askingNow = []
       for (const result of results) {
+        const { slot, period } = result.round
+        if (slot.removed || slots.get(slot.serverId) !== slot || slot.client.state !== 'online' || slot.summaryServingPeriod !== period) continue
         if (result.error !== undefined) {
           recordFailure('session/list', result.error instanceof RelayError ? result.error.code : 'internal')
           continue
         }
-        if (result.round.slot.removed || slots.get(result.round.slot.serverId) !== result.round.slot) continue
         const snapshot = statusSnapshots.get(result.round.slot.serverId)
         const frames = sessionSummaryAddedFrames(
           result.value,
@@ -4131,6 +4185,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
           if (newerSnapshot?.complete === true && newerRunning === undefined) continue
           const alreadyAnnounced = announced.has(rowId)
           announced.set(rowId, summarySeq)
+          publishSummaryTitle(rowId, row, summaryTitles, channel.push, alreadyAnnounced)
           if (alreadyAnnounced) continue
           rememberRemoteActivity(activity, rowId, row.updatedAt)
           const updatedAt = activity.get(rowId) ?? row.updatedAt
@@ -4155,7 +4210,11 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       scheduleRetry()
       const queued = midFlightBatches
       midFlightBatches = []
-      if (queued.length > 0) runSummarySync(queued)
+      if (summaryFullPending) {
+        summaryFullPending = false
+        midFlightBatches.push(...queued)
+        runSummarySync()
+      } else if (queued.length > 0) runSummarySync(queued)
     })
   }
   const handleForwardedBatch = (ids: readonly string[]): void => {
@@ -4185,7 +4244,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         if (!alive || slot.removed || slots.get(slot.serverId) !== slot) return
         if (slot.client.state === 'online' && !slot.statusPending) {
           reconcileRemoteRunning(value, slot.serverId, startSeq, statusSnapshots, deliveredRunning,
-            latestLiveStatus, liveStatusSeq, announced, activity, channel.push)
+            latestLiveStatus, liveStatusSeq, announced, activity, summaryTitles, channel.push)
           for (const id of statusSnapshots.get(slot.serverId)?.running.keys() ?? []) noteSessionSeen(id)
         }
         if (slot.statusPending) {
@@ -4593,6 +4652,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       if (belongsHere(id)) {
         toRemove.add(id)
         announced.delete(id)
+        summaryTitles.delete(id)
       }
     }
     for (const id of [...askAttempts.keys()]) {
@@ -4669,10 +4729,12 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         statusInFlight: false,
         statusPending: false,
         statusDeferred: false,
+        summaryServingPeriod: 0,
       }
       slot.offState = slot.client.subscribe((state) => {
         try {
           const firstOnline = state === 'online' && slot.stateSeen !== 'online'
+          if (state !== slot.stateSeen) slot.summaryServingPeriod += 1
           slot.stateSeen = state
           if (state === 'unpaired' || state === 'revoked') {
             // A hard wall: the credentials are gone or refused. Any
