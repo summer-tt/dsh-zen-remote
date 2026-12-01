@@ -1585,12 +1585,12 @@ test('T75: a reconnect snapshot corrects an older first summary without fabricat
 
   // The newer status pull sees the formerly idle row now running. The first
   // summary is still pending and must not announce it as idle afterwards.
-  pending[2]({ items: T75_ROWS.map(row => ({ ...row, running: true })) })
+  pending[2]({ items: T75_ROWS.map(row => ({ ...row, running: true, updatedAt: 20 })) })
   await flushAsync()
   pending[1]({ items: T75_ROWS })
   const added = await readSome(iterator, 2)
-  assert.deepEqual(added.map(frame => [frame.event, frame.args[0].running]), [
-    ['api-session/added', true], ['api-session/added', true],
+  assert.deepEqual(added.map(frame => [frame.event, frame.args[0].running, frame.args[0].updatedAt]), [
+    ['api-session/added', true, 20], ['api-session/added', true, 20],
   ])
   await iterator.return?.(undefined)
 })
