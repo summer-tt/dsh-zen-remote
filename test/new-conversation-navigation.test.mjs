@@ -32,7 +32,7 @@ const entry = '__modules["client/index.js"](__localRequire, module, module.expor
 assert.ok(wrapped.includes(entry))
 const wiring = wrapped.replace(entry, 'module.exports = { ...__localRequire("./client/new-conversation-wiring.js"), ...__localRequire("./client/new-conversation/NewConversationPanel.js"), ...__localRequire("./client/new-conversation/DraftPermissionPicker.js") };')
 
-async function bench(t, { legacy = false, permissionOptions = [], noWorkspace = false, oldHost = false, secondary = false } = {}) {
+async function bench(t, { legacy = false, permissionOptions = [], defaultPreset, noWorkspace = false, oldHost = false, secondary = false } = {}) {
   const posts = []
   const lookups = []
   const opens = []
@@ -119,7 +119,7 @@ async function bench(t, { legacy = false, permissionOptions = [], noWorkspace = 
       if (url === CREATE) {
         if (body.permissionCatalog) {
           if (oldHost) return { json: async () => ({ ok: false, error: { code: 'draft-permissions-unsupported' } }) }
-          return response({ options: body.hostId === HOST && body.permissionCatalog.workspaceId === WORKSPACE ? permissionOptions : [] })
+          return response({ options: body.hostId === HOST && body.permissionCatalog.workspaceId === WORKSPACE ? permissionOptions : [], ...(body.hostId === HOST && defaultPreset !== undefined ? { defaultPreset } : {}) })
         }
         if (body.fileCandidates) {
           const reply = Promise.withResolvers()
@@ -270,7 +270,7 @@ for (const oldHost of [false, true]) {
     const options = [{ value: 'custom', name: 'Custom preset' }]
     const compact = b.permissionPicker({ options: oldHost ? [] : options, state: b.view.getSnapshot().permissionState,
       value: undefined, hostName: 'cdev-x-v1.1', disabled: false, zh: false, onSelect() {} })
-    assert.equal(compact.props.children[0].props.items.length, oldHost ? 1 : 2)
+    assert.equal(compact.props.children[0].props.items.length, oldHost ? 0 : 1)
     assert.equal(compact.props.children[0].props.footer, undefined)
     const sending = b.submit()
     b.announce()
@@ -279,6 +279,28 @@ for (const oldHost of [false, true]) {
     assert.equal('permissionPreset' in b.posts[0].request, false)
   })
 }
+
+test('the selected Host default is displayed and used for lookup and submission', async t => {
+  const full = 'danger-full-access'
+  const b = await bench(t, { noWorkspace: true, defaultPreset: full, permissionOptions: [{ value: full, name: 'Full access' }] })
+  assert.equal(b.view.getSnapshot().permissionPreset, undefined)
+  assert.equal((await b.actions.onSubmit({ generation: b.generation() })).ok, false)
+  b.actions.onSelectWorkspace(WORKSPACE)
+  await tick()
+  assert.equal(b.view.getSnapshot().permissionPreset, full)
+  const lookup = b.actions.loadFileCandidates(b.generation(), '/outside/', new AbortController().signal, b.view.getSnapshot().fileCandidatesRevision)
+  assert.equal(b.lookups[0].body.fileCandidates.permissionPreset, full)
+  b.lookups[0].reply.resolve([])
+  await lookup
+  const sending = b.submit()
+  b.announce()
+  b.settle()
+  assert.equal((await sending).ok, true)
+  assert.equal(b.posts[0].request.permissionPreset, full)
+  b.openDraft(OTHER)
+  await tick()
+  assert.equal(b.view.getSnapshot().permissionPreset, undefined)
+})
 
 test('a durable receipt waits for the exact virtual summary before opening the conversation', async t => {
   const b = await bench(t)

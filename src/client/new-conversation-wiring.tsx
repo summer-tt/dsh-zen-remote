@@ -55,6 +55,7 @@ interface PermissionCatalogRequest {
   generation: number
   controller: AbortController
   options?: readonly DraftPermissionOption[]
+  defaultPreset?: string | undefined
   error?: 'unsupported' | 'unavailable'
 }
 interface PickerProps {
@@ -278,11 +279,12 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     const controller = new AbortController()
     const request: PermissionCatalogRequest = { generation, controller }
     permissionCatalog = request
-    void call<{ options: readonly DraftPermissionOption[] }>(CREATE, {
+    void call<{ options: readonly DraftPermissionOption[]; defaultPreset?: string }>(CREATE, {
       hostId, permissionCatalog: { workspaceId },
     }, controller.signal).then(result => {
       if (permissionCatalog !== request) return
       request.options = Array.isArray(result?.options) ? result.options : []
+      request.defaultPreset = request.options.find(option => option.value === result?.defaultPreset)?.value
       invalidateFileCandidates()
       publish()
     }, error => {
@@ -292,6 +294,10 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       invalidateFileCandidates()
       publish()
     })
+  }
+
+  function effectivePermission(): string | undefined {
+    return permissionPreset ?? permissionCatalog?.defaultPreset
   }
 
   function permissionState(preset: string | undefined): DraftPermissionState {
@@ -412,8 +418,8 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       ...(imageFailure === undefined ? {} : { imageFailure }),
       imageSubmitUnavailable: state.hostId !== 'local' && host?.state === 'online' && host.supportsCreateDraftImages !== true,
       permissionOptions: permissionCatalog?.options,
-      permissionState: permissionState(pending === null ? permissionPreset : pending.permissionPreset),
-      permissionPreset: pending === null ? permissionPreset : pending.permissionPreset,
+      permissionState: permissionState(pending === null ? effectivePermission() : pending.permissionPreset),
+      permissionPreset: pending === null ? effectivePermission() : pending.permissionPreset,
       fileCandidatesRevision,
       pendingSubmission: pending !== null,
       pendingImages: pending?.imageIds !== undefined,
@@ -664,7 +670,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     if (inFlight.has(key)) return { ok: false as const, message: words.submitting }
     const storageKey = pendingKey(hostId, workspaceId)
     const existing = readPending(hostId, workspaceId)
-    const requestedPermission = existing === null ? permissionPreset : existing.permissionPreset
+    const requestedPermission = existing === null ? effectivePermission() : existing.permissionPreset
     const authority = permissionState(requestedPermission)
     if (requestedPermission !== undefined && authority !== 'ready') {
       return { ok: false as const, message: draftPermissionMessage(authority, zh) }
@@ -697,7 +703,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       workspaceId, text, model: staged,
       clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       ...(preset === undefined ? {} : { agentPreset: preset }),
-      ...(permissionPreset === undefined ? {} : { permissionPreset }),
+      ...(requestedPermission === undefined ? {} : { permissionPreset: requestedPermission }),
       ...(modelControls === undefined ? {} : { modelControls }),
       ...(currentImages.length === 0 ? {} : { imageIds: currentImages.map(image => image.id) }),
       creationRequestId: crypto.randomUUID(), requestId: crypto.randomUUID(),
@@ -928,12 +934,13 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       const requested = target.state.getSnapshot()
       if (disposed || !isOpen() || requested.generation !== generation || requested.workspaceId === undefined
         || (expectedRevision !== undefined && expectedRevision !== fileCandidatesRevision)) return []
-      if (permissionPreset !== undefined && permissionState(permissionPreset) !== 'ready') return []
+      const preset = effectivePermission()
+      if (preset !== undefined && permissionState(preset) !== 'ready') return []
       const requestSignal = AbortSignal.any([signal, fileCandidatesScope.signal])
       requestSignal.throwIfAborted()
       const candidates = await call<readonly DraftFileCandidate[]>(CREATE, {
         hostId: requested.hostId,
-        fileCandidates: { workspaceId: requested.workspaceId, query, ...(permissionPreset === undefined ? {} : { permissionPreset }) },
+        fileCandidates: { workspaceId: requested.workspaceId, query, ...(preset === undefined ? {} : { permissionPreset: preset }) },
       }, requestSignal)
       requestSignal.throwIfAborted()
       return candidates

@@ -369,7 +369,11 @@ export const NEW_CONVERSATION_CSS = `
   padding: 2px 8px 6px;
 }
 /* The draft uses the same permission chip dimensions as Core's InputBar. */
-.zr-newc-footerTools { flex: 1 1 0; min-width: 0; }
+.zr-newc-footerTools { display: flex; align-items: center; gap: 4px; flex: 1 1 0; min-width: 0; }
+.zr-newc-attach { display: grid; place-items: center; flex: none; width: 28px; height: 28px; padding: 0; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; }
+.zr-newc-attach:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.zr-newc-attach:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); }
+.zr-newc-attach:disabled { color: var(--dsw-alias-label-dimmed); cursor: default; }
 .zr-newc-permission[data-picker="permission"] {
   display: inline-flex;
   align-items: center;

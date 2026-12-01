@@ -786,6 +786,8 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
    * message at all. Text-only pending requests are included for that reason.
    */
   const pasteLocked = locked || pending
+  const [attachmentMenu, setAttachmentMenu] = useState(false)
+  useEffect(() => { setAttachmentMenu(false) }, [target.generation])
   const pickImages = pasteLocked || view.imageSubmitUnavailable === true ? undefined : () => {
     imagePickerTarget.current = target.generation
     imagePicker.current?.click()
@@ -970,6 +972,15 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
 
         <footer className="zr-newc-footer">
           <div className="zr-newc-footerTools">
+            {target.hostId !== LOCAL_HOST && <Menu open={attachmentMenu && pickImages !== undefined} portal side="top"
+              items={[{ id: 'image', label: copy.title === '新会话' ? '添加图片' : 'Add images' }]}
+              onClose={() => setAttachmentMenu(false)} onSelect={() => { setAttachmentMenu(false); pickImages?.() }}
+              anchor={<button type="button" className="zr-newc-attach" aria-label={copy.ariaOpenFiles} aria-haspopup="menu"
+                aria-expanded={attachmentMenu && pickImages !== undefined} disabled={pickImages === undefined}
+                onMouseDown={event => event.preventDefault()} onClick={() => setAttachmentMenu(open => !open)}>
+                <IconPlusOutlineRegular size={14} />
+              </button>} />}
+
             {target.hostId !== LOCAL_HOST && actions.onSelectPermission !== undefined && (
               <DraftPermissionPicker key={target.hostId} options={view.permissionOptions ?? []} value={view.permissionPreset}
                 state={view.permissionState ?? 'unavailable'}
@@ -1003,7 +1014,7 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
             aria-label={submitting ? copy.submitting : bareModel ? copy.openModelPicker : bareFile ? copy.ariaOpenFiles : pending ? copy.retrySubmission : copy.submit}
             aria-busy={submitting}
             disabled={block !== null || (bareFile && pickImages === undefined) || submitting}
-            {...(block !== null && block !== copy.writeFirstMessage && !submitting ? { 'aria-describedby': hintId } : {})}
+            {...(block !== null && block !== copy.writeFirstMessage && block !== copy.pickWorkspaceFirst && !submitting ? { 'aria-describedby': hintId } : {})}
             onClick={activate}
           >
             {submitting ? (
@@ -1025,7 +1036,7 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
           )}
 
       </div>
-      {block !== null && block !== copy.writeFirstMessage && !submitting && (
+      {block !== null && block !== copy.writeFirstMessage && block !== copy.pickWorkspaceFirst && !submitting && (
         <p id={hintId} className="zr-newc-hint" data-zen-remote="new-conversation-hint">{block}</p>
       )}
       {/* The resume hint names what the action will do, so the user does not

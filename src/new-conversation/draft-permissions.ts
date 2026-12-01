@@ -33,6 +33,13 @@ export function parseDraftPermissionOptions(value: unknown): readonly DraftPermi
   })
 }
 
+export function parseDraftPermissionCatalog(value: unknown) {
+  const options = parseDraftPermissionOptions(value)
+  const defaultPreset = value !== null && typeof value === 'object' && 'defaultPreset' in value && options.some(option => option.value === value.defaultPreset)
+    ? value.defaultPreset as string : undefined
+  return { options, ...(defaultPreset === undefined ? {} : { defaultPreset }) }
+}
+
 interface HostPresets {
   catalog(): unknown
   resolve(preset: string): { sandbox: string; approval: string }
@@ -53,12 +60,12 @@ export function createDraftPermissionPolicy(getPresets: () => unknown, hasWorksp
       || typeof service.current !== 'function' || typeof service.set !== 'function') {
       throw new NewConversationError(409, 'draft-permissions-unsupported', 'The selected Host does not support explicit draft permissions')
     }
-    return { service, options: parseDraftPermissionOptions(service.catalog()) }
+    return { service, ...parseDraftPermissionCatalog(service.catalog()) }
   }
   return {
     async catalog(device: string, workspaceId: string) {
-      const { service, options } = discover(device, workspaceId)
-      return { options: options.map(option => option.value !== 'danger-full-access' && isFullAccess(service.resolve(option.value))
+      const { service, options, defaultPreset } = discover(device, workspaceId)
+      return { ...(defaultPreset === undefined ? {} : { defaultPreset }), options: options.map(option => option.value !== 'danger-full-access' && isFullAccess(service.resolve(option.value))
         ? { ...option, fullAccess: true as const } : option) }
     },
     async resolve(device: string, workspaceId: string, preset: string) {

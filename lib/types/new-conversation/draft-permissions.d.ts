@@ -10,9 +10,14 @@ export declare function parseDraftPermissionAddress(value: unknown): {
     workspaceId: string;
 };
 export declare function parseDraftPermissionOptions(value: unknown): readonly DraftPermissionOption[];
+export declare function parseDraftPermissionCatalog(value: unknown): {
+    defaultPreset?: string | undefined;
+    options: readonly DraftPermissionOption[];
+};
 export declare function createDraftPermissionPolicy(getPresets: () => unknown, hasWorkspace: (id: string) => boolean): {
     catalog(device: string, workspaceId: string): Promise<{
         options: DraftPermissionOption[];
+        defaultPreset?: string | undefined;
     }>;
     resolve(device: string, workspaceId: string, preset: string): Promise<{
         fullAccess: boolean;

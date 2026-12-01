@@ -1,4 +1,4 @@
-import { DRAFT_PERMISSION_CATALOG, parseDraftPermissionAddress, parseDraftPermissionOptions } from './new-conversation/draft-permissions.js'
+import { DRAFT_PERMISSION_CATALOG, parseDraftPermissionAddress, parseDraftPermissionCatalog } from './new-conversation/draft-permissions.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { AdminAdmission } from './admin-routes.js'
 import { ClientRouteError, requireSessionHostRelay } from './client-routes.js'
@@ -204,7 +204,7 @@ export function createNewConversationRoute(options: Options) {
       if (permissionCatalog !== undefined) {
         const request = parseDraftPermissionAddress(permissionCatalog)
         await lookupDraftCandidates(options, hostId, DRAFT_PERMISSION_CATALOG, request, res,
-          async () => ({ options: [] }), value => ({ options: parseDraftPermissionOptions(value) }),
+          async () => ({ options: [] }), parseDraftPermissionCatalog,
           () => new NewConversationError(409, 'draft-permissions-unsupported', 'The selected Host does not support explicit draft permissions'))
         return
       }

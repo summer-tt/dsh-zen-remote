@@ -2255,7 +2255,7 @@ test('paired devices use native draft presets and independent directory grants o
   const extra = path.join(root, 'outside')
   fs.mkdirSync(extra)
   fs.writeFileSync(path.join(extra, 'file.txt'), '')
-  const hostCatalog = { options: ctx.permissionPresets.catalog().options }
+  const hostCatalog = { options: ctx.permissionPresets.catalog().options, defaultPreset: ctx.permissionPresets.defaultPreset }
   assert.deepEqual(await catalog(first.serverId), { ok: true, value: hostCatalog })
   assert.deepEqual(await post(first.serverId, { permissionCatalog: { workspaceId: 'missing' } }), { ok: false, error: { code: 'workspace-not-found' } })
   assert.deepEqual(await post(first.serverId, { fileCandidates: { workspaceId: 'missing', query: extra + '/', permissionPreset: full } }), { ok: false, error: { code: 'workspace-not-found' } })

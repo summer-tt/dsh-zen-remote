@@ -17,8 +17,8 @@ export function draftPermissionMessage(state: DraftPermissionState, zh: boolean)
   switch (state) {
     case 'workspace-required': return zh ? '选择工作区后核对权限。' : 'Choose a workspace to check permissions.'
     case 'checking': return zh ? '正在加载 Host 权限预设…' : 'Loading Host permission presets…'
-    case 'preset-unavailable': return zh ? '所选权限预设在此 Host 上不可用。请选择其他预设或 Host 默认权限。' : 'The selected preset is unavailable on this Host. Choose another preset or Host default.'
-    case 'unsupported': return zh ? '此 Host 版本不支持选择权限。请更新 Zen Remote，或明确选择 Host 默认权限。' : 'This Host version cannot apply a selected preset. Update Zen Remote or choose Host default.'
+    case 'preset-unavailable': return zh ? '所选权限预设在此 Host 上不可用。请选择其他预设。' : 'The selected preset is unavailable on this Host. Choose another preset.'
+    case 'unsupported': return zh ? '此 Host 版本不支持选择权限。请更新 Zen Remote，。' : 'This Host version cannot apply a selected preset. Update Zen Remote.'
     case 'unavailable': return zh ? '暂时无法加载 Host 权限预设。请确认 Host 在线。' : 'Could not load Host permission presets. Confirm the Host is online.'
     case 'ready': return zh ? '所选权限预设可用。' : 'The selected preset is available.'
   }
@@ -52,8 +52,7 @@ export function DraftPermissionPicker({ options, value, hostName, disabled, zh, 
   }, [canConfirm, disabled])
 
   // Numeric menu IDs leave the protocol's permission values opaque, including custom names.
-  const defaultId = 'host-default'
-  const defaultLabel = zh ? 'Host 默认权限' : 'Host default'
+  const placeholder = zh ? '权限' : 'Permissions'
   const label = (option: DraftPermissionOption) => {
     switch (option.value) {
       case 'read-only': return option.name === option.value || option.name === 'Read Only' ? (zh ? '仅可查看' : 'Read Only') : option.name
@@ -64,29 +63,29 @@ export function DraftPermissionPicker({ options, value, hostName, disabled, zh, 
   }
   const index = modes.findIndex(option => option.value === value)
   const selected = modes[index] ?? (value === undefined ? undefined : { value, name: value })
-  const currentLabel = selected === undefined ? defaultLabel : label(selected)
+  const currentLabel = selected === undefined ? placeholder : label(selected)
   const Icon = selected === undefined ? undefined : glyphs.get(selected.value)
-  const items: MenuEntry[] = [{ id: defaultId, label: defaultLabel }, ...modes.map((option, i) => {
+  const items: MenuEntry[] = modes.map((option, i) => {
     const OptionIcon = glyphs.get(option.value)
     return {
       id: String(i),
       label: <span title={option.description}>{label(option)}</span>,
       ...(OptionIcon === undefined ? {} : { icon: <OptionIcon /> }),
     }
-  })]
+  })
   const closeConfirmation = () => {
     setConfirming(undefined)
     setAcknowledged(false)
   }
   return <div className="zr-newc-permissionGroup">
-    <Menu open={open && !disabled} items={items} selectedId={index < 0 ? defaultId : String(index)}
+    <Menu open={open && !disabled} items={items} selectedId={index < 0 ? undefined : String(index)}
       onClose={() => setOpen(false)} side="top" portal
       onSelect={id => {
         setOpen(false)
         if (disabled) return
-        const option = id === defaultId ? undefined : modes[Number(id)]
+        const option = modes[Number(id)]
         const next = option?.value
-        if (next === value) return
+        if (next === undefined || next === value) return
         if (next !== undefined && (next === FULL_ACCESS || next === 'auto' || option?.fullAccess === true)) setConfirming(next)
         else onSelect(next)
       }}
@@ -94,7 +93,7 @@ export function DraftPermissionPicker({ options, value, hostName, disabled, zh, 
         <button type="button" className="zr-newc-permission" data-zen-remote="new-conversation-picker"
           data-picker="permission" aria-label={zh ? `权限模式：${currentLabel}` : `Permission mode: ${currentLabel}`}
           aria-haspopup="menu" aria-expanded={open && !disabled} title={state === 'ready' ? selected?.description ?? currentLabel : draftPermissionMessage(state, zh)}
-          disabled={disabled} onClick={() => setOpen(previous => !previous)}>
+          disabled={disabled || items.length === 0} onClick={() => setOpen(previous => !previous)}>
           {Icon !== undefined && <Icon size={14} />}
           <span className="zr-newc-pickerLabel">{currentLabel}</span>
           <IconChevronDownOutlineRegular className="zr-newc-permissionChevron" size={12} />
