@@ -2926,7 +2926,6 @@ test('async compact: admission is device-shaped — a peer is admitted on a shar
     { namespace: 'commands', method: 'execute', args: { agentId: 'session-shared', line: '/compact', submittedAttachments: [] } },
   )
   compact.pending[0].resolve({ commandId: 'cmd-peer', result: { kind: 'success' } })
-  await waitFor(() => compact.pending.length === 1)
   const status = await invoke('compactStatus', 'session-shared')
   const settled = await status.json()
   assert.equal(settled.value.status, 'succeeded')
@@ -2985,14 +2984,17 @@ test('async compact: one operation per session, per-device budget, global budget
     post('/i', { namespace: 'zenRemote', method, args: { agentId, requestId } }, { ...AUTH, 'x-zen-remote-device': device }),
   )
 
-  assert.equal((await invoke('submitCompact', sessions[0], COMPACT_ID(4))).status, 200)
+  // The same receipt id is reused on purpose three times below: the original
+  // submission, the idempotent replay, and the post-close status query.
+  const receiptId = COMPACT_ID(4)
+  assert.equal((await invoke('submitCompact', sessions[0], receiptId)).status, 200)
   const duplicate = await invoke('submitCompact', sessions[0], COMPACT_ID(5))
   assert.equal(duplicate.status, 409, 'a second operation on the same session is refused while one runs')
   assert.deepEqual(await duplicate.json(), { ok: false, error: { code: 'compact-already-running' } })
 
   // The SAME receipt id for the same device is idempotent, not a new operation.
-  const replay = await invoke('submitCompact', sessions[0], COMPACT_ID(4))
-  assert.deepEqual(await replay.json(), { ok: true, value: { accepted: true, operationId: COMPACT_ID(4) } })
+  const replay = await invoke('submitCompact', sessions[0], receiptId)
+  assert.deepEqual(await replay.json(), { ok: true, value: { accepted: true, operationId: receiptId } })
   assert.equal(compact.pending.length, 1)
 
   // Sessions 1..3 fill device-9's remaining budget of four.
@@ -3022,7 +3024,7 @@ test('async compact: one operation per session, per-device budget, global budget
   // to its HTTP response. closeAll aborts every one through its own signal.
   parts.handler.closeAll('row reload')
   await waitFor(() => compact.pending.every(({ call }) => call.signal.aborted), 2000, 'closeAll aborts admitted compacts')
-  const afterClose = await invoke('compactStatus', sessions[0], COMPACT_ID(4))
+  const afterClose = await invoke('compactStatus', sessions[0], receiptId)
   assert.equal(afterClose.status, 503, 'a closed handler refuses to look like a live one')
   assert.deepEqual(await afterClose.json(), { ok: false, error: { code: 'server-restart' } })
   for (const { resolve } of compact.pending) resolve({ commandId: 'cmd-late', result: { kind: 'success' } })
