@@ -31,7 +31,9 @@ type CommandUi = {
   }): () => void
 }
 type CompactInput = {
-  state: { getSnapshot(): { attachmentIds: readonly unknown[] } }
+  // Optional on purpose: an older Core publishes the input facade without a
+  // state store, and that build must decline the decoration, not throw.
+  state?: { getSnapshot?(): { attachmentIds?: readonly unknown[] } }
   notify(level: 'info' | 'error', text: string): void
 }
 type NativeResult = { ok: true; value?: { result: { kind: string; text?: string } } } |
@@ -162,13 +164,26 @@ export function registerAsyncCompact(ctx: ClientContext): void {
         else reportStatus(id, status)
       }
     }
+    /**
+     * The draft's attachment count, or `undefined` when this Core build's
+     * input facade has no readable state store. Absence is a SHAPE verdict,
+     * not an error to swallow: the caller then declines the decoration and
+     * the native `/compact` keeps its own behaviour.
+     */
+    const attachmentCount = (id: SessionId): number | undefined => {
+      const snapshot = inputFor(id)?.state?.getSnapshot?.()
+      const ids = snapshot?.attachmentIds
+      return Array.isArray(ids) ? ids.length : undefined
+    }
     scope.effect(() => commandUi.decorate({
       name: 'compact',
       available: ({ sessionId }) => {
         if (fromVirtual(sessionId) === undefined) return false
         // Core's action decoration bypasses its attachment check. Decline
-        // while attachments are present to preserve native draft semantics.
-        return inputFor(sessionId)?.state.getSnapshot().attachmentIds.length === 0
+        // while attachments are present to preserve native draft semantics,
+        // and decline too when the shape cannot be read at all — claiming the
+        // command while the count is unknown would strip that check.
+        return attachmentCount(sessionId) === 0
       },
       ui: {
         kind: 'action',

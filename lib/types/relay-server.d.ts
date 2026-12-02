@@ -122,7 +122,14 @@ export interface RelayHandlerOptions {
     getHistoryWindowService?: () => object | undefined;
     /** Whether the current SessionController enforces an exact turn on prompt admission. */
     supportsExpectedPromptTurn?: () => boolean;
-    /** Whether the Host has the native command runtime needed by detached compact. */
+    /** Whether the Host has the native command runtime needed by detached compact.
+     *  Authenticated callers are peers (`peer:<nodeId>`) and paired desktop
+     *  devices alike: the admission below only requires a device id plus this
+     *  capability, and the access boundary stays the SHARE table through
+     *  {@link decideInvoke} on the `agentId` field. Never widen that by
+     *  exempting peers from the share check, and never narrow it by requiring
+     *  an `ordinaryDevice`: a peer that can reach a shared session over the
+     *  relay can compact it too. */
     supportsAsyncCompact?: () => boolean;
     /** Create and submit on behalf of an authenticated paired device. */
     describeDraftModelControls?: (address: DraftControlsAddress) => Promise<DraftModelControls>;

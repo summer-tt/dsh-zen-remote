@@ -298,7 +298,14 @@ export interface RelayHandlerOptions {
   getHistoryWindowService?: () => object | undefined
   /** Whether the current SessionController enforces an exact turn on prompt admission. */
   supportsExpectedPromptTurn?: () => boolean
-  /** Whether the Host has the native command runtime needed by detached compact. */
+  /** Whether the Host has the native command runtime needed by detached compact.
+   *  Authenticated callers are peers (`peer:<nodeId>`) and paired desktop
+   *  devices alike: the admission below only requires a device id plus this
+   *  capability, and the access boundary stays the SHARE table through
+   *  {@link decideInvoke} on the `agentId` field. Never widen that by
+   *  exempting peers from the share check, and never narrow it by requiring
+   *  an `ordinaryDevice`: a peer that can reach a shared session over the
+   *  relay can compact it too. */
   supportsAsyncCompact?: () => boolean
   /** Create and submit on behalf of an authenticated paired device. */
   describeDraftModelControls?: (address: DraftControlsAddress) => Promise<DraftModelControls>
@@ -1858,6 +1865,9 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         ...(options.supportsWorkspaceAdd?.() === true ? { supportsWorkspaceAdd: true } : {}),
         ...(ordinaryDevice && options.getHistoryWindowService?.() !== undefined ? { supportsVerifiedHistoryWindow: true } : {}),
         ...(ordinaryDevice && options.supportsExpectedPromptTurn?.() === true ? { supportsExpectedPromptTurn: true } : {}),
+        // Async compact is gated on ANY authenticated device, peers included:
+        // the admission below keeps the share check, so `peer:<nodeId>` gets
+        // the same capability a paired desktop does (see supportsAsyncCompact).
         ...(deviceHeader !== '' && options.supportsAsyncCompact?.() === true ? { supportsAsyncCompact: true } : {}),
         // T42: the server's own interface fingerprints (empty when the wiring
         // had nothing to compute — the client judges group by group).
@@ -2056,6 +2066,14 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         if (namespace === ASYNC_COMPACT_NAMESPACE && (method === SUBMIT_COMPACT || method === COMPACT_STATUS || method === CANCEL_COMPACT)) {
           if (hangUp.signal.aborted) return
           const request = parseCompactRequest(args)
+          // Admission is deliberately device-shaped, not role-shaped: a
+          // gateway-paired desktop (`<id>`) and an E2EE peer (`peer:<nodeId>`,
+          // whose mux stamps the same marking headers after cryptographic
+          // authentication) both count. What keeps that safe is upstream of
+          // here — `decideInvoke` on the `agentId` field already refused
+          // anything outside the share table, so a peer reaching this line
+          // can already read and prompt the same session over the relay.
+          // Excluding peers here would only invent a capability gap.
           if (device === '' || request === undefined || options.supportsAsyncCompact?.() !== true) {
             const status = device === '' ? 403 : request === undefined ? 400 : 501
             const code = status === 403 ? 'forbidden' : status === 400 ? 'bad-request' : 'async-compact-unsupported'

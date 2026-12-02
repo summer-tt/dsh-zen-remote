@@ -74,6 +74,7 @@ function makeParts(name, overrides = {}) {
     ...(overrides.drainDeadlineMs !== undefined ? { drainDeadlineMs: overrides.drainDeadlineMs } : {}),
     ...(overrides.drainSlackBytes !== undefined ? { drainSlackBytes: overrides.drainSlackBytes } : {}),
     ...(overrides.compressFrame !== undefined ? { compressFrame: overrides.compressFrame } : {}),
+    ...(overrides.supportsAsyncCompact !== undefined ? { supportsAsyncCompact: overrides.supportsAsyncCompact } : {}),
   })
   return { handler, calls, streamCalls, gateway, store, home }
 }
@@ -2879,4 +2880,171 @@ test('workspace registration filters unshared session IDs when reusing a directo
     ok: true, value: { ...value, workspace: { ...value.workspace, sessionIds: ['shared'] } },
   })
   assert.deepEqual(calls.map(({ namespace, method, args }) => ({ namespace, method, args })), [body])
+})
+
+// ---- async compact: admission, capacity and handler lifetime ----------------------
+
+/** A UUID v4 the compact admission accepts; the index keeps ids distinct. */
+const COMPACT_ID = (n) => `000000${n.toString(16).padStart(2, '0')}-0000-4000-8000-0000000000${n.toString(16).padStart(2, '0')}`
+
+/** A pending `/compact` execute that settles only through `settle`. */
+function pausableCompact() {
+  const pending = []
+  const execute = (call) => new Promise((resolve) => { pending.push({ call, resolve }) })
+  return { pending, execute }
+}
+
+test('async compact: admission is device-shaped — a peer is admitted on a shared session and refused on an unshared one', async (t) => {
+  const compact = pausableCompact()
+  const parts = makeParts('compact-peer', { supportsAsyncCompact: () => true })
+  parts.gateway.invoke = compact.execute
+  parts.store.share('session-shared')
+  const server = await startServer(parts.handler)
+  t.after(() => server.stop())
+  const peerAuth = { ...AUTH, 'x-zen-remote-device': 'peer:abcd1234' }
+  const invoke = (method, agentId, auth = peerAuth, requestId = COMPACT_ID(1)) => server.fetch(
+    '/_dsh/zen-remote/relay/v1/invoke',
+    post('/i', { namespace: 'zenRemote', method, args: { agentId, requestId } }, auth),
+  )
+
+  // The handshake advertises the capability to a peer exactly as to a paired
+  // desktop — the boundary is the share table, not the device flavour.
+  const handshake = await server.fetch('/_dsh/zen-remote/relay/v1/handshake', post('/h', {}, peerAuth))
+  assert.equal((await handshake.json()).supportsAsyncCompact, true)
+
+  const refused = await invoke('submitCompact', 'session-private')
+  assert.equal(refused.status, 403, 'a peer still cannot compact a session outside the share table')
+  assert.deepEqual(await refused.json(), { ok: false, error: { code: 'not-shared' } })
+  assert.equal(compact.pending.length, 0, 'the refusal happened before any command ran')
+
+  const accepted = await invoke('submitCompact', 'session-shared')
+  assert.equal(accepted.status, 200)
+  assert.deepEqual(await accepted.json(), { ok: true, value: { accepted: true, operationId: COMPACT_ID(1) } })
+  assert.equal(compact.pending.length, 1)
+  assert.deepEqual(
+    { namespace: compact.pending[0].call.namespace, method: compact.pending[0].call.method, args: compact.pending[0].call.args },
+    { namespace: 'commands', method: 'execute', args: { agentId: 'session-shared', line: '/compact', submittedAttachments: [] } },
+  )
+  compact.pending[0].resolve({ commandId: 'cmd-peer', result: { kind: 'success' } })
+  await waitFor(() => compact.pending.length === 1)
+  const status = await invoke('compactStatus', 'session-shared')
+  const settled = await status.json()
+  assert.equal(settled.value.status, 'succeeded')
+  assert.equal(settled.value.commandId, 'cmd-peer')
+})
+
+test('async compact: an unpaired device and an unsupported host answer before any command runs', async (t) => {
+  const compact = pausableCompact()
+  const parts = makeParts('compact-refusals', { supportsAsyncCompact: () => true })
+  parts.gateway.invoke = compact.execute
+  parts.store.share('session-shared')
+  const server = await startServer(parts.handler)
+  t.after(() => server.stop())
+  const invoke = (method, args, headers) => server.fetch(
+    '/_dsh/zen-remote/relay/v1/invoke',
+    post('/i', { namespace: 'zenRemote', method, args }, headers),
+  )
+
+  const anonymous = await invoke('submitCompact', { agentId: 'session-shared', requestId: COMPACT_ID(2) }, { ...AUTH, 'x-zen-remote-device': '' })
+  assert.equal(anonymous.status, 403)
+  assert.deepEqual(await anonymous.json(), { ok: false, error: { code: 'forbidden' } })
+
+  const malformed = await invoke('submitCompact', { agentId: 'session-shared', requestId: 'not-a-uuid' }, AUTH)
+  assert.equal(malformed.status, 400)
+  assert.deepEqual(await malformed.json(), { ok: false, error: { code: 'bad-request' } })
+
+  assert.equal(compact.pending.length, 0, 'no refusal reached the command runtime')
+
+  const unsupported = makeParts('compact-unsupported', { supportsAsyncCompact: () => false })
+  unsupported.store.share('session-shared')
+  const unsupportedServer = await startServer(unsupported.handler)
+  t.after(() => unsupportedServer.stop())
+  const refused = await unsupportedServer.fetch(
+    '/_dsh/zen-remote/relay/v1/invoke',
+    post('/i', { namespace: 'zenRemote', method: 'submitCompact', args: { agentId: 'session-shared', requestId: COMPACT_ID(3) } }, AUTH),
+  )
+  assert.equal(refused.status, 501)
+  assert.deepEqual(await refused.json(), { ok: false, error: { code: 'async-compact-unsupported' } })
+  assert.equal(unsupported.calls.length, 0)
+  const handshake = await unsupportedServer.fetch('/_dsh/zen-remote/relay/v1/handshake', post('/h', {}, AUTH))
+  assert.equal('supportsAsyncCompact' in await handshake.json(), false, 'an unsupported host never advertises the capability')
+})
+
+test('async compact: one operation per session, per-device budget, global budget, and closeAll aborts every admitted command', async (t) => {
+  const compact = pausableCompact()
+  const parts = makeParts('compact-capacity', { supportsAsyncCompact: () => true })
+  parts.gateway.invoke = compact.execute
+  // Four devices x four sessions fill the per-device budget (4) exactly; the
+  // global budget (16) then refuses the seventeenth operation.
+  const sessions = Array.from({ length: 20 }, (_, index) => `capacity-${index.toString().padStart(2, '0')}`)
+  for (const id of sessions) parts.store.share(id)
+  const server = await startServer(parts.handler)
+  t.after(() => server.stop())
+  const invoke = (method, agentId, requestId, device = 'device-9') => server.fetch(
+    '/_dsh/zen-remote/relay/v1/invoke',
+    post('/i', { namespace: 'zenRemote', method, args: { agentId, requestId } }, { ...AUTH, 'x-zen-remote-device': device }),
+  )
+
+  assert.equal((await invoke('submitCompact', sessions[0], COMPACT_ID(4))).status, 200)
+  const duplicate = await invoke('submitCompact', sessions[0], COMPACT_ID(5))
+  assert.equal(duplicate.status, 409, 'a second operation on the same session is refused while one runs')
+  assert.deepEqual(await duplicate.json(), { ok: false, error: { code: 'compact-already-running' } })
+
+  // The SAME receipt id for the same device is idempotent, not a new operation.
+  const replay = await invoke('submitCompact', sessions[0], COMPACT_ID(4))
+  assert.deepEqual(await replay.json(), { ok: true, value: { accepted: true, operationId: COMPACT_ID(4) } })
+  assert.equal(compact.pending.length, 1)
+
+  // Sessions 1..3 fill device-9's remaining budget of four.
+  for (const index of [1, 2, 3]) {
+    assert.equal((await invoke('submitCompact', sessions[index], COMPACT_ID(6 + index))).status, 200, sessions[index])
+  }
+  const overDevice = await invoke('submitCompact', sessions[4], COMPACT_ID(10))
+  assert.equal(overDevice.status, 429, 'the fifth concurrent operation on one device is refused')
+  assert.deepEqual(await overDevice.json(), { ok: false, error: { code: 'too-many-compactions' } })
+
+  // Three more devices at four operations each reach the global budget of 16.
+  let admitted = 4
+  for (const deviceIndex of [1, 2, 3]) {
+    for (const index of [0, 1, 2, 3]) {
+      const sessionId = sessions[deviceIndex * 4 + index]
+      assert.equal((await invoke('submitCompact', sessionId, COMPACT_ID(11 + admitted), `device-${deviceIndex}`)).status, 200, sessionId)
+      admitted += 1
+    }
+  }
+  assert.equal(admitted, 16)
+  const overGlobal = await invoke('submitCompact', sessions[16], COMPACT_ID(31), 'device-4')
+  assert.equal(overGlobal.status, 429, 'the global budget refuses the seventeenth operation')
+  assert.deepEqual(await overGlobal.json(), { ok: false, error: { code: 'too-many-compactions' } })
+  assert.equal(compact.pending.length, 16, 'exactly the admitted operations reached the command runtime')
+
+  // The point of the detached design: an admitted command must not be pinned
+  // to its HTTP response. closeAll aborts every one through its own signal.
+  parts.handler.closeAll('row reload')
+  await waitFor(() => compact.pending.every(({ call }) => call.signal.aborted), 2000, 'closeAll aborts admitted compacts')
+  const afterClose = await invoke('compactStatus', sessions[0], COMPACT_ID(4))
+  assert.equal(afterClose.status, 503, 'a closed handler refuses to look like a live one')
+  assert.deepEqual(await afterClose.json(), { ok: false, error: { code: 'server-restart' } })
+  for (const { resolve } of compact.pending) resolve({ commandId: 'cmd-late', result: { kind: 'success' } })
+})
+
+test('async compact: an unshared session aborts only its own operation', async (t) => {
+  const compact = pausableCompact()
+  const parts = makeParts('compact-unshare', { supportsAsyncCompact: () => true })
+  parts.gateway.invoke = compact.execute
+  parts.store.share('unshare-a')
+  parts.store.share('unshare-b')
+  const server = await startServer(parts.handler)
+  t.after(() => server.stop())
+  const invoke = (agentId, requestId) => server.fetch(
+    '/_dsh/zen-remote/relay/v1/invoke',
+    post('/i', { namespace: 'zenRemote', method: 'submitCompact', args: { agentId, requestId } }, AUTH),
+  )
+  assert.equal((await invoke('unshare-a', COMPACT_ID(7))).status, 200)
+  assert.equal((await invoke('unshare-b', COMPACT_ID(8))).status, 200)
+  const unshare = await server.fetch('/_dsh/zen-remote/relay/v1/unshare', post('/u', { sessionId: 'unshare-a' }, AUTH))
+  assert.equal(unshare.status, 200)
+  await waitFor(() => compact.pending.find(({ call }) => call.args.agentId === 'unshare-a')?.call.signal.aborted === true)
+  assert.equal(compact.pending.find(({ call }) => call.args.agentId === 'unshare-b').call.signal.aborted, false, 'the unrelated operation keeps running')
+  for (const { resolve } of compact.pending) resolve({ commandId: 'cmd-unshare', result: { kind: 'success' } })
 })

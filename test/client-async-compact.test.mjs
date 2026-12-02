@@ -15,8 +15,13 @@ function fixture(t, reply, { enabled = true } = {}) {
   let attachments = []
   let decoration
   let dictionaries
+  let stateShape = 'full'
   const input = {
-    state: { getSnapshot: () => ({ attachmentIds: attachments }) },
+    get state() {
+      if (stateShape === 'missing') return undefined
+      if (stateShape === 'partial') return { getSnapshot: () => ({}) }
+      return { getSnapshot: () => ({ attachmentIds: attachments }) }
+    },
     notify: (level, text) => notices.push([level, text]),
   }
   const services = {
@@ -45,7 +50,14 @@ function fixture(t, reply, { enabled = true } = {}) {
   })
   t.after(() => { for (const dispose of disposers.reverse()) dispose() })
   registerAsyncCompact(ctx)
-  return { notices, calls, nativeCalls, decoration, setAttachments(value) { attachments = value } }
+  return {
+    notices,
+    calls,
+    nativeCalls,
+    decoration,
+    setAttachments(value) { attachments = value },
+    breakInputState(shape = 'missing') { stateShape = shape },
+  }
 }
 
 async function flush() {
@@ -121,4 +133,14 @@ test('an admission failure without a native command is surfaced through the comp
   t.mock.timers.tick(500)
   await flush()
   assert.deepEqual(f.notices.at(-1), ['error', 'Compaction could not start (compact-unavailable).'])
+})
+
+test('an older Core without a readable input state declines the decoration instead of claiming it', t => {
+  const f = fixture(t, () => assert.fail('no request expected'))
+  assert.equal(f.decoration.available(remote), true)
+  // The shape an older Core publishes: the facade exists, its state store does not.
+  f.breakInputState()
+  assert.equal(f.decoration.available(remote), false, 'an unreadable attachment count must not claim the command')
+  f.breakInputState('partial')
+  assert.equal(f.decoration.available(remote), false, 'a store without attachmentIds is equally unreadable')
 })
