@@ -58,6 +58,99 @@ test('e2e: connect() handshakes through the real gateway and lands online', asyn
   } finally { await env.stop() }
 })
 
+test('async compact returns before execution completes and survives relay reconnection', async (t) => {
+  const request = { agentId: 'session-a', requestId: '0bd2459c-568a-41c5-be41-ce1836c80a7a' }
+  const completion = Promise.withResolvers()
+  const env = await boot({
+    shared: [request.agentId],
+    supportsAsyncCompact: () => true,
+    invoke: () => completion.promise,
+  })
+  t.after(() => { completion.resolve(); return env.stop() })
+  assert.equal((await env.client.connect()).supportsAsyncCompact, true)
+  const losingClient = env.tunedClient({
+    async fetchImpl(url, init) {
+      const response = await fetch(url, init)
+      if (String(url).endsWith('/v1/invoke')) {
+        await response.body?.cancel()
+        throw new Error('receipt connection lost')
+      }
+      return response
+    },
+  })
+  await losingClient.connect()
+  await assert.rejects(losingClient.invoke('zenRemote', 'submitCompact', request), { code: 'offline' })
+  assert.deepEqual(env.invokeCalls[0].args, { agentId: request.agentId, line: '/compact', submittedAttachments: [] })
+  assert.equal(env.invokeCalls[0].namespace, 'commands')
+  assert.equal(env.invokeCalls[0].method, 'execute')
+  env.client.stop()
+  env.dropUpstreams()
+  const reconnected = env.tunedClient()
+  await reconnected.connect()
+  assert.equal(env.invokeCalls[0].signal.aborted, false)
+  assert.equal((await reconnected.invoke('zenRemote', 'compactStatus', request)).status, 'running')
+  assert.deepEqual(await reconnected.invoke('zenRemote', 'submitCompact', request), {
+    accepted: true, operationId: request.requestId,
+  })
+  await assert.rejects(
+    reconnected.invoke('zenRemote', 'submitCompact', { ...request, requestId: '0bd2459c-568a-41c5-be41-ce1836c80a7b' }),
+    { code: 'compact-already-running' },
+  )
+  completion.resolve({ commandId: 'cmd-e2e-1', result: { kind: 'success' } })
+  assert.deepEqual(await reconnected.invoke('zenRemote', 'compactStatus', request), {
+    operationId: request.requestId, status: 'succeeded', commandId: 'cmd-e2e-1',
+  })
+  await reconnected.invoke('zenRemote', 'submitCompact', request)
+  assert.equal(env.invokeCalls.length, 1)
+})
+
+test('async compact checks sharing, drops extra arguments, and aborts only the admitted operation', async (t) => {
+  const request = { agentId: 'session-a', requestId: '0bd2459c-568a-41c5-be41-ce1836c80a7a' }
+  const env = await boot({
+    shared: [request.agentId],
+    supportsAsyncCompact: () => true,
+    invoke: ({ signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })),
+  })
+  t.after(env.stop)
+  const invoke = (method, args = request) => env.client.invoke('zenRemote', method, args)
+  await assert.rejects(invoke('submitCompact', { ...request, line: '/other' }), { code: 'bad-request' })
+  await assert.rejects(invoke('submitCompact', { ...request, agentId: 'session-private' }), { code: 'not-shared' })
+  assert.equal(env.invokeCalls.length, 0)
+  await invoke('submitCompact')
+  await invoke('cancelCompact')
+  assert.equal(env.invokeCalls[0].signal.aborted, true)
+  assert.equal((await invoke('compactStatus')).status, 'cancelled')
+  const replacement = { ...request, requestId: '0bd2459c-568a-41c5-be41-ce1836c80a7b' }
+  await invoke('submitCompact', replacement)
+  env.store.unshare(request.agentId, 'manual')
+  assert.equal(env.invokeCalls[1].signal.aborted, true)
+  await assert.rejects(invoke('compactStatus', replacement), { code: 'not-shared' })
+  await assert.rejects(invoke('cancelCompact', replacement), { code: 'not-shared' })
+})
+
+test('async compact receipts are device-scoped and the gateway revokes further access', async (t) => {
+  const args = { agentId: 'session-gone', requestId: '0bd2459c-568a-41c5-be41-ce1836c80a7a' }
+  const env = await bootIsolated({
+    shared: [args.agentId],
+    supportsAsyncCompact: () => true,
+    invoke() { throw Object.assign(new Error('Session removed'), { code: 'session/not-found' }) },
+  })
+  t.after(env.stop)
+  const other = await pairDesktop(env.gwPort, 'Other compact device')
+  const otherClient = env.tunedClient({ getToken: () => other.token })
+  assert.deepEqual(await env.client.invoke('zenRemote', 'submitCompact', args), { accepted: true, operationId: args.requestId })
+  assert.deepEqual(await env.client.invoke('zenRemote', 'compactStatus', args), {
+    operationId: args.requestId, status: 'failed', code: 'compact-session-not-found',
+  })
+  await assert.rejects(otherClient.invoke('zenRemote', 'compactStatus', args), { code: 'compact-operation-unknown' })
+  await assert.rejects(otherClient.invoke('zenRemote', 'cancelCompact', args), { code: 'compact-operation-unknown' })
+  const revoke = await request(env.gwPort, { method: 'POST', path: '/lan-gate/action', body: { action: 'revoke', id: env.deviceId } })
+  assert.equal(revoke.status, 200)
+  await assert.rejects(env.client.invoke('zenRemote', 'compactStatus', args), { code: 'revoked' })
+  await assert.rejects(env.client.invoke('zenRemote', 'submitCompact', args), { code: 'revoked' })
+  assert.equal(env.invokeCalls.length, 1)
+})
+
 // ---- 2. invoke: shared passes, unshared is refused before the fake gateway ----
 
 test('e2e: a shared session invoke returns the fake gateway value, an unshared one is not-shared', async () => {

@@ -273,6 +273,9 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   // slash commands + the preset switches they drive (T41a) — top-level agentId
   'commands/list': { fields: ['agentId'] },
   'commands/execute': { fields: ['agentId'] },
+  'zenRemote/submitCompact': { fields: ['agentId'] },
+  'zenRemote/compactStatus': { fields: ['agentId'] },
+  'zenRemote/cancelCompact': { fields: ['agentId'] },
   'agentPresets/select': { fields: ['agentId'] },
   // The @ resolver's answer lists EVERY server session with title, cwd and a
   // ready-made mention — it travels only through the row filter that drops

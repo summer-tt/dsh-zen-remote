@@ -1,0 +1,1 @@
+{"version":3,"file":"async-compact.d.ts","sourceRoot":"","sources":["../../../src/client/async-compact.ts"],"names":[],"mappings":"AAAA,OAAO,KAAK,EAAE,aAAa,EAAa,MAAM,mBAAmB,CAAA;AAKjE,QAAA,MAAM,EAAE;;;;;CAKP,CAAA;AAQD,OAAO,QAAQ,kCAAkC,CAAC;IAChD,UAAU,kBAAkB;QAC1B,gBAAgB,EAAE,MAAM,OAAO,EAAE,CAAA;KAClC;CACF;AAgED,wFAAwF;AACxF,wBAAgB,oBAAoB,CAAC,GAAG,EAAE,aAAa,GAAG,IAAI,CA+F7D"}

@@ -238,6 +238,7 @@ export interface RelayHandshake {
   supportsWorkspaceAdd?: true
   supportsVerifiedHistoryWindow?: true
   supportsExpectedPromptTurn?: true
+  supportsAsyncCompact?: true
   /**
    * The SERVER's record of THIS device's name (T59) — what the pairing
    * registered and renames have since made of it. `undefined` from an older
@@ -1283,12 +1284,15 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     if (supportsVerifiedHistoryWindow !== previous.supportsVerifiedHistoryWindow) changed = true
     const supportsExpectedPromptTurn = payload.supportsExpectedPromptTurn === true ? true : undefined
     if (supportsExpectedPromptTurn !== previous.supportsExpectedPromptTurn) changed = true
+    const supportsAsyncCompact = payload.supportsAsyncCompact === true ? true : undefined
+    if (supportsAsyncCompact !== previous.supportsAsyncCompact) changed = true
     if (!changed) return
-    const { supportsExpectedPromptTurn: _previousPromptSupport, ...previousInfo } = previous
+    const { supportsExpectedPromptTurn: _previousPromptSupport, supportsAsyncCompact: _previousCompactSupport, ...previousInfo } = previous
     handshakeInfo = {
       ...previousInfo,
       supportsVerifiedHistoryWindow,
       ...(supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
+      ...(supportsAsyncCompact === true ? { supportsAsyncCompact: true } : {}),
       serverName,
       ...(deviceName !== undefined ? { deviceName } : {}),
       ...(plugins !== previous.plugins ? { plugins } : {}),
@@ -1669,6 +1673,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         ...(payload.supportsWorkspaceAdd === true ? { supportsWorkspaceAdd: true } : {}),
         ...(payload.supportsVerifiedHistoryWindow === true ? { supportsVerifiedHistoryWindow: true } : {}),
         ...(payload.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
+        ...(payload.supportsAsyncCompact === true ? { supportsAsyncCompact: true } : {}),
         // T59: the gateway's record of THIS device's name, when the server
         // speaks the field at all (an older server omits it and the client
         // keeps whatever it had).

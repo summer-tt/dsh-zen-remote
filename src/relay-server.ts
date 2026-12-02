@@ -28,6 +28,7 @@ import { DRAFT_PERMISSION_CATALOG, parseDraftPermissionAddress, type DraftPermis
  */
 
 import { withPeer } from './owner-peer.js'
+import { ASYNC_COMPACT_NAMESPACE, CANCEL_COMPACT, COMPACT_STATUS, SUBMIT_COMPACT, createAsyncCompact, parseCompactRequest } from './async-compact.js'
 import { controlProjectionFrame } from './merge-streams.js'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { Readable, Transform } from 'node:stream'
@@ -297,6 +298,8 @@ export interface RelayHandlerOptions {
   getHistoryWindowService?: () => object | undefined
   /** Whether the current SessionController enforces an exact turn on prompt admission. */
   supportsExpectedPromptTurn?: () => boolean
+  /** Whether the Host has the native command runtime needed by detached compact. */
+  supportsAsyncCompact?: () => boolean
   /** Create and submit on behalf of an authenticated paired device. */
   describeDraftModelControls?: (address: DraftControlsAddress) => Promise<DraftModelControls>
   createWithFirstMessage?: (device: string, request: unknown, authorize: (phase: 'admission' | 'share') => void) => Promise<{ sessionId: string }>
@@ -1423,6 +1426,9 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
   const parentOf = options.parentOf ?? (() => undefined)
   const compressFrame = options.compressFrame ?? ((input: Buffer) => gzipAsync(input, { level: 1 }))
   const isAccessible = (sessionId: string): boolean => store.isAccessible(sessionId, parentOf)
+  const asyncCompact = createAsyncCompact((agentId, signal) => gateway.invoke(withPeer({
+    namespace: 'commands', method: 'execute', args: { agentId, line: '/compact', submittedAttachments: [] }, signal,
+  }, options.getPeer)))
 
   /**
    * The server display name as of the last second (T59-fix): every stream's
@@ -1545,6 +1551,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       if (event.type === 'unshared') {
         recentJobs.delete(event.sessionId)
         shareEpoch = randomBytes(16).toString('hex')
+        asyncCompact.cancelUnshared(isAccessible)
       }
     }),
   )
@@ -1851,6 +1858,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         ...(options.supportsWorkspaceAdd?.() === true ? { supportsWorkspaceAdd: true } : {}),
         ...(ordinaryDevice && options.getHistoryWindowService?.() !== undefined ? { supportsVerifiedHistoryWindow: true } : {}),
         ...(ordinaryDevice && options.supportsExpectedPromptTurn?.() === true ? { supportsExpectedPromptTurn: true } : {}),
+        ...(deviceHeader !== '' && options.supportsAsyncCompact?.() === true ? { supportsAsyncCompact: true } : {}),
         // T42: the server's own interface fingerprints (empty when the wiring
         // had nothing to compute — the client judges group by group).
         fingerprints,
@@ -2045,6 +2053,20 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       res.on('close', onClientGone)
       if (res.destroyed) onClientGone()
       try {
+        if (namespace === ASYNC_COMPACT_NAMESPACE && (method === SUBMIT_COMPACT || method === COMPACT_STATUS || method === CANCEL_COMPACT)) {
+          if (hangUp.signal.aborted) return
+          const request = parseCompactRequest(args)
+          if (device === '' || request === undefined || options.supportsAsyncCompact?.() !== true) {
+            const status = device === '' ? 403 : request === undefined ? 400 : 501
+            const code = status === 403 ? 'forbidden' : status === 400 ? 'bad-request' : 'async-compact-unsupported'
+            responseJson(res, status, { ok: false, error: { code } })
+            return
+          }
+          const result = asyncCompact.invoke(method, request, device)
+          if (result.ok) responseJson(res, 200, result)
+          else responseJson(res, result.status, { ok: false, error: { code: result.code } })
+          return
+        }
         if (isMagpieControls) {
           if (device === '') {
             responseJson(res, 403, { ok: false, error: { code: 'forbidden' } })
@@ -4085,6 +4107,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
 
   handle.viewerCount = (sessionId: string): number => viewers.get(sessionId) ?? 0
   handle.closeAll = (reason: string): void => {
+    asyncCompact.close()
     // Detach EVERY share-table listener first (T43-B): after this point the
     // dead handler must not be reached by any share/unshare — not even by a
     // stream whose pump is parked on a full socket buffer and whose own

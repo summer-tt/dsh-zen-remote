@@ -53,6 +53,7 @@ import { installRemoteWorkspaceVisibility } from './effects/remote-workspace-vis
 import { mountLegacyGatewayUpgradePrompt } from './effects/legacy-gateway-prompt.ts'
 import { DeliverableDownload, DocumentDownload } from './RemoteFileDownload.tsx'
 import { createSaveRemoteFile } from './remote-file-save.ts'
+import { registerAsyncCompact } from './async-compact.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -130,6 +131,7 @@ export function apply(ctx: ClientContext): void {
   // 数组，否则没有该服务的环境整个界面半边都加载不了）。
   const hostAppearance = createHostAppearanceStore()
   registerSettingsPage(ctx, SettingsSection, hostAppearance)
+  registerAsyncCompact(ctx)
   registerSessionHostIcons(ctx, hostAppearance, SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover, WorkspaceHostIdentity)
 
   // GW-10 网关配置引导「让手机连上来」：同样在桌面门之前注册——桌面端 App

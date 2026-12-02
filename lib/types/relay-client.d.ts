@@ -107,6 +107,7 @@ export interface RelayHandshake {
     supportsWorkspaceAdd?: true;
     supportsVerifiedHistoryWindow?: true;
     supportsExpectedPromptTurn?: true;
+    supportsAsyncCompact?: true;
     /**
      * The SERVER's record of THIS device's name (T59) — what the pairing
      * registered and renames have since made of it. `undefined` from an older

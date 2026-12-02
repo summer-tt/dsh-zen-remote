@@ -958,6 +958,8 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
     'userQuestions/answer',
     'actionCards/act',
     'commands/execute',
+    'zenRemote/submitCompact',
+    'zenRemote/cancelCompact',
     'agentPresets/select',
     'sessionFeedback/record',
     'terminal/create',

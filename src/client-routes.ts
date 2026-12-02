@@ -49,6 +49,7 @@ import {
 import type { PeerEngine, PeerEngineStatus } from './peer/engine.js'
 import type { PeerMemberPath, PeerMemberState } from './peer/engine.js'
 import { responseJson, sameOriginPost } from './http.js'
+import { ASYNC_COMPACT_NAMESPACE, CANCEL_COMPACT, COMPACT_STATUS, parseCompactRequest, SUBMIT_COMPACT } from './async-compact.js'
 import { createHash } from 'node:crypto'
 import { compareBridges, isT3FavoritesBridge, parseFavoriteUpdate, T3_FAVORITES_PATH, T3_FAVORITES_PLUGIN, T3_FAVORITES_SET_PATH } from './plugin-bridge.js'
 import type { BridgeRegistry, BridgeStatus, FavoriteUpdate } from './plugin-bridge.js'
@@ -133,6 +134,9 @@ export const CLIENT_DEBUG_REPORT_ROUTE = `${CLIENT_ROUTE_PREFIX}/debug-report`
  * (T34) — the backend forwards the ORIGINAL id through the relay's
  * `POST relay/v1/unshare`, so the server closes it with reason `'client'`. */
 export const CLIENT_UNSHARE_ROUTE = `${CLIENT_ROUTE_PREFIX}/unshare`
+
+/** POST a compact submission, status query or cancellation for one remote session. */
+export const CLIENT_COMPACT_ROUTE = `${CLIENT_ROUTE_PREFIX}/compact`
 
 /** POST `{sessionId: string | null}`: the browser's report of which session
  * the host UI currently has open (T62) — the intercept layer runs in this
@@ -536,6 +540,39 @@ async function invokeSessionHost(
   return parts === undefined
     ? relay.invoke('session', 'modelCatalog', {}, signal)
     : relay.invoke('session', 'modelCatalogForSession', { request: { sessionId: parts.id } }, signal)
+}
+
+async function invokeRemoteCompact(
+  pool: RelayPool | undefined,
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<unknown> {
+  const { sessionId, requestId, action, ...extra } = body
+  const parts = fromVirtual(sessionId)
+  const request = parts === undefined ? undefined : parseCompactRequest({ agentId: parts.id, requestId })
+  if (parts === undefined || request === undefined || Object.keys(extra).length > 0 ||
+      (action !== undefined && action !== 'status' && action !== 'cancel')) {
+    throw new ClientRouteError(400, 'bad-request', 'Provide a remote session id, UUID v4 request id and an optional compact action')
+  }
+  if (pool?.getByServerId(parts.serverId)?.identityPending === true) {
+    throw new ClientRouteError(503, 'remote-connecting', 'Waiting for the selected Host to complete its handshake')
+  }
+  const relay = requireSessionHostRelay(pool, parts.serverId)
+  const handshake = relay.handshakeInfo
+  if (handshake === undefined) throw new ClientRouteError(503, 'remote-connecting', 'Waiting for the selected Host to complete its handshake')
+  if (handshake.supportsAsyncCompact !== true) {
+    // Only this pre-dispatch refusal permits the browser to use the native command.
+    throw new ClientRouteError(409, 'async-compact-unsupported', 'The selected Host does not support asynchronous compact')
+  }
+  const method = action === 'status' ? COMPACT_STATUS : action === 'cancel' ? CANCEL_COMPACT : SUBMIT_COMPACT
+  const credentials = relay.lastHandshakeDigest
+  signal.throwIfAborted()
+  const value = await relay.invoke(ASYNC_COMPACT_NAMESPACE, method, request, signal)
+  const current = pool?.getByServerId(parts.serverId)
+  if (current?.client !== relay || current.identityPending === true || relay.lastHandshakeDigest !== credentials) {
+    throw new ClientRouteError(502, 'async-compact-outcome-unknown', 'The selected Host connection changed during the request')
+  }
+  return value
 }
 
 /**
@@ -1230,6 +1267,36 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
       // host. Remote status and diagnostics are available in every role.
       if (options.remoteStatusOnly === true && route !== CLIENT_REMOTE_STATUS_ROUTE && route !== CLIENT_DEBUG_REPORT_ROUTE) {
         responseJson(res, 404, { ok: false, error: { code: 'not-found', message: 'Unknown client route' } })
+        return
+      }
+      if (route === CLIENT_COMPACT_ROUTE) {
+        if (method !== 'POST') {
+          res.setHeader('Allow', 'POST')
+          throw new ClientRouteError(405, 'method-not-allowed', 'Use POST')
+        }
+        if (!sameOriginPost(req)) {
+          throw new ClientRouteError(403, 'origin-rejected', 'The request must originate from this DSH Web application')
+        }
+        const controller = new AbortController()
+        const onClose = (): void => { if (!res.writableEnded) controller.abort() }
+        res.once('close', onClose)
+        if (res.destroyed) onClose()
+        try {
+          const body = await readJsonBody(req)
+          const value = await invokeRemoteCompact(options.pool, body, controller.signal)
+          if (!res.destroyed) responseJson(res, 200, { ok: true, value })
+        } catch (error) {
+          if (res.destroyed) return
+          if (!(error instanceof RelayError)) throw error
+          // Use an explicit transport code so the browser never retries via the
+          // native command when the target Host may already have accepted.
+          const ambiguous = error.status === undefined || error.status >= 500
+          const code = ambiguous ? 'async-compact-outcome-unknown' :
+            error.code === 'async-compact-unsupported' ? 'remote-unsupported' : error.code
+          responseJson(res, ambiguous ? 502 : error.status ?? 502, { ok: false, error: { code } })
+        } finally {
+          res.off('close', onClose)
+        }
         return
       }
       if (route === CLIENT_CLAIM_ROUTE) {

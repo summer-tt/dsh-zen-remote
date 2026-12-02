@@ -212,6 +212,9 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   // slash commands + the preset switches they drive (T41a)
   'commands/list': ['agentId'],
   'commands/execute': ['agentId'],
+  'zenRemote/submitCompact': ['agentId'],
+  'zenRemote/compactStatus': ['agentId'],
+  'zenRemote/cancelCompact': ['agentId'],
   'agentPresets/select': ['agentId'],
   'sessionReferenceResolver/candidates': ['agentId'],
   // session feedback (T41a) — plain request.sessionId
@@ -446,6 +449,7 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   'pluginRecommendations/describe',
   'toolResults/watch',
   'commands/list',
+  'zenRemote/compactStatus',
   'sessionReferenceResolver/candidates',
   'directoryPicker/list',
   'workspaceFiles/list',

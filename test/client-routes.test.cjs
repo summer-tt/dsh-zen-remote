@@ -2402,6 +2402,52 @@ test('session-hosts renews a missing handshake before advertising draft support'
   assert.equal(JSON.parse((await readCatalog()).body).error.code, 'remote-mismatch')
 })
 
+test('remote compact uses the paired Host, the original id and explicit capability gating', async (t) => {
+  const calls = []
+  const old = makeEntry('a', 'abcd1234', gwUrl, 'Old', { invoke: () => assert.fail('unsupported Host must not be invoked') })
+  const target = makeEntry('b', 'ffffffff', gwUrl, 'Target', { invoke: async (namespace, method, args) => {
+    calls.push({ namespace, method, args })
+    if (args.agentId === 'unshared') throw new RelayError('not-shared', '', 403)
+    if (args.agentId === 'stale-capability') throw new RelayError('async-compact-unsupported', '', 409)
+    if (args.agentId === 'lost-reply') throw new RelayError('request-timeout', '')
+    if (args.agentId === 'changed-binding') target.identityPending = true
+    return method === 'submitCompact' ? { accepted: true, operationId: args.requestId } : { status: 'running', operationId: args.requestId }
+  } })
+  target.client.handshakeInfo.supportsAsyncCompact = true
+  const pool = fakePool([old, target])
+  const { server, port } = await startClientServer(makeRow(), { pool })
+  t.after(() => closeServer(server))
+  const requestId = '00000000-0000-4000-8000-000000000000'
+  const input = { sessionId: toVirtual('ffffffff', 'shared'), requestId }
+  const call = (body, headers = sameOrigin(port), method = 'POST', address = port) =>
+    request(address, { method, path: routes.CLIENT_COMPACT_ROUTE, headers, ...(body === undefined ? {} : { body }) })
+  const code = response => JSON.parse(response.body).error.code
+  assert.equal((await call(undefined, {}, 'GET')).status, 405)
+  assert.equal(code(await call(input, { 'sec-fetch-site': 'cross-site' })), 'origin-rejected')
+  assert.equal(code(await call(input, { 'x-zen-remote-via': 'gateway' })), 'via-gateway')
+  const blocked = await startClientServer(makeRow(), { pool, admit: () => ({ rejection: 401 }) })
+  t.after(() => closeServer(blocked.server))
+  assert.equal((await call(input, sameOrigin(blocked.port), 'POST', blocked.port)).status, 401)
+  assert.equal(code(await call({ ...input, requestId: 'invalid' })), 'bad-request')
+  assert.equal(code(await call({ ...input, agentId: 'ignored' })), 'bad-request')
+  assert.equal(code(await call({ ...input, sessionId: 'session-local' })), 'bad-request')
+  assert.equal(code(await call({ ...input, sessionId: toVirtual('abcd1234', 'shared') })), 'async-compact-unsupported')
+  assert.deepEqual(calls, [])
+
+  assert.deepEqual(JSON.parse((await call(input, {})).body), { ok: true, value: { accepted: true, operationId: requestId } })
+  for (const action of ['status', 'cancel']) {
+    assert.deepEqual(JSON.parse((await call({ ...input, action })).body), { ok: true, value: { status: 'running', operationId: requestId } })
+  }
+  assert.deepEqual(calls, ['submitCompact', 'compactStatus', 'cancelCompact'].map(method => ({
+    namespace: 'zenRemote', method, args: { agentId: 'shared', requestId },
+  })))
+  assert.equal(code(await call({ ...input, sessionId: toVirtual('ffffffff', 'unshared') })), 'not-shared')
+  assert.equal(code(await call({ ...input, sessionId: toVirtual('ffffffff', 'stale-capability') })), 'remote-unsupported')
+  assert.equal(code(await call({ ...input, sessionId: toVirtual('ffffffff', 'lost-reply') })), 'async-compact-outcome-unknown')
+  assert.equal(code(await call({ ...input, sessionId: toVirtual('ffffffff', 'changed-binding') })), 'async-compact-outcome-unknown')
+  assert.equal(code(await call(input)), 'remote-connecting')
+})
+
 test('session-host scopes reads and original-provider model selection to one paired Host', async (t) => {
   const catalog = (model) => ({
     default: { provider: 'magpie', model },

@@ -269,7 +269,7 @@ function startReverseProxy(getGwPort) {
 }
 
 function buildRelayParts(home, opts = {}) {
-  const { shared = [], workspaces, heartbeatMs, invoke, fingerprints, plugins, pluginBridge, apiFetch, parentOf, getHistoryWindowService, supportsExpectedPromptTurn } = opts
+  const { shared = [], workspaces, heartbeatMs, invoke, fingerprints, plugins, pluginBridge, apiFetch, parentOf, getHistoryWindowService, supportsExpectedPromptTurn, supportsAsyncCompact } = opts
   const store = createShareStore({ file: path.join(home, 'shares.json'), idleHours: 48 })
   for (const id of shared) store.share(id)
   const invokeCalls = []
@@ -316,6 +316,7 @@ function buildRelayParts(home, opts = {}) {
     ...(parentOf !== undefined ? { parentOf } : {}),
     ...(getHistoryWindowService !== undefined ? { getHistoryWindowService } : {}),
     ...(supportsExpectedPromptTurn !== undefined ? { supportsExpectedPromptTurn } : {}),
+    ...(supportsAsyncCompact !== undefined ? { supportsAsyncCompact } : {}),
     ...(apiFetch !== undefined
       ? {
           getApiFetch: () => async (request) => {

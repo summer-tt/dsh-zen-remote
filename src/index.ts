@@ -1548,6 +1548,10 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             const controller = proxy?.[symbols.original] as { supportsExpectedPromptTurn?: unknown } | undefined
             return controller?.supportsExpectedPromptTurn === true
           },
+          supportsAsyncCompact() {
+            const commands = relayCtx.reflect.get('commands') as { execute?: unknown } | undefined
+            return typeof commands?.execute === 'function'
+          },
           supportsWorkspaceAdd() {
             const picker = relayCtx.reflect.get('directoryPicker') as { capability(): { kind: string } } | undefined
             return picker?.capability().kind === 'browse'

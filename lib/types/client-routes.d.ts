@@ -92,6 +92,8 @@ export declare const CLIENT_DEBUG_REPORT_ROUTE = "/_dsh/zen-remote/client/debug-
  * (T34) — the backend forwards the ORIGINAL id through the relay's
  * `POST relay/v1/unshare`, so the server closes it with reason `'client'`. */
 export declare const CLIENT_UNSHARE_ROUTE = "/_dsh/zen-remote/client/unshare";
+/** POST a compact submission, status query or cancellation for one remote session. */
+export declare const CLIENT_COMPACT_ROUTE = "/_dsh/zen-remote/client/compact";
 /** POST `{sessionId: string | null}`: the browser's report of which session
  * the host UI currently has open (T62) — the intercept layer runs in this
  * backend process and cannot read the browser's localStorage itself. `null`
