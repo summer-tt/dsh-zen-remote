@@ -547,6 +547,7 @@ async function openHistoryBrowser(t, env, poolExtra = {}) {
   await client.connect()
   const controller = new AbortController()
   const peer = { principal: { kind: 'owner' } }
+  let currentPeer = peer
   let gate = makeLocalGate(controller.signal)
   // Per-test gateway whose `$events` open answers with the CURRENT gate, so a
   // local-leg reopen (Core's RemoteStream on a new Web generation) gets a
@@ -556,7 +557,7 @@ async function openHistoryBrowser(t, env, poolExtra = {}) {
     if (endpoint === '$events') return gate.iterable
     return (async function* () { yield { type: 'baseline', value: { items: [] } } })()
   }
-  const handle = installIntercept({ raw: gateway, pool, getHistoryBrowserPeer: () => peer, prewarm: false })
+  const handle = installIntercept({ raw: gateway, pool, getHistoryBrowserPeer: () => currentPeer, prewarm: false })
   wiring.notePoolEvent = () => handle.notePoolEvent()
   t.after(async () => {
     controller.abort()
@@ -565,6 +566,7 @@ async function openHistoryBrowser(t, env, poolExtra = {}) {
     await env.stop()
   })
   const frames = []
+  let reopen = true
   // Core's RemoteStream owns a per-generation AbortController: a carrier
   // loss or `stream.stop()` aborts it, and the ConnectionController opens
   // the next generation under the SAME peer with a fresh one. Mirror that
@@ -584,7 +586,7 @@ async function openHistoryBrowser(t, env, poolExtra = {}) {
   }
   openGeneration()
   const reading = (async () => {
-    while (!controller.signal.aborted) {
+    while (reopen && !controller.signal.aborted) {
       const mine = legController
       try {
         const events = await gateway.wireStream.open('$events', { args: {} }, undefined, peer, mine.signal)
@@ -621,7 +623,25 @@ async function openHistoryBrowser(t, env, poolExtra = {}) {
   const page = (epoch, request = {}) => gateway.rpcBridge('session/page', { args: { request: {
     address, beforeSeq: 3, throughSeq: 8, ...marker(epoch), ...request,
   } } }, controller.signal, peer)
-  return { abortLocalLeg, address, client, follow, frames, gateway, handle, nextRoute, page, peer, pool, serverId, serverUrl }
+  const openWindow = (windowPeer = currentPeer) => {
+    const signal = new AbortController()
+    gate = makeLocalGate(signal.signal)
+    gate.push({ type: 'ready', clientId: 'another-window' })
+    gate.push({ type: 'emit', event: 'api-session/history-owner', args: [{ ownerEpoch: 'e2e-owner', supportsHistoryWindowStart: true }] })
+    const frames = []
+    const reading = (async () => {
+      const events = await gateway.wireStream.open('$events', { args: {} }, undefined, windowPeer, signal.signal)
+      for await (const frame of events) frames.push(frame)
+    })()
+    const close = () => { signal.abort(); return reading }
+    t.after(close)
+    return { frames, close }
+  }
+  return {
+    abortLocalLeg, address, client, follow, frames, gateway, handle, nextRoute, openWindow, page, peer, pool, serverId, serverUrl,
+    closeInitialWindow() { reopen = false; abortLocalLeg(); return reading },
+    changePeer() { currentPeer = { principal: { kind: 'owner' } } },
+  }
 }
 
 test('verified history reads use the live session service and bypass populated legacy caches', async (t) => {
@@ -735,12 +755,22 @@ test('verified history rejects a delayed page after a standalone event leg loss 
   assert.equal((await afterPair).error.code, 'history-route-changed')
   releasePage({ records: [{ value: 'old credentials' }] })
   const replacedEpoch = await browser.nextRoute(epoch, nextEpoch)
+  const beforeReplacement = routeFrames(browser).find(frame => frame.routeEpoch === nextEpoch)
+  const afterReplacement = routeFrames(browser).find(frame => frame.routeEpoch === replacedEpoch)
+  assert.notEqual(afterReplacement.cacheEpoch, beforeReplacement.cacheEpoch)
+  assert.ok(afterReplacement.cacheRevision > beforeReplacement.cacheRevision)
+  assert.ok(routeFrames(browser).some(frame => frame.revokedCacheEpoch === beforeReplacement.cacheEpoch))
   assert.equal((await browser.page(nextEpoch)).error.code, 'history-route-changed')
   releasePage = undefined
   const freshPage = browser.page(replacedEpoch)
   await waitFor(() => releasePage !== undefined)
   releasePage({ records: [] })
   assert.equal((await freshPage).ok, true)
+
+  assert.equal(browser.pool.unpair(replaced.entry.entryId), true)
+  await waitFor(() => routeFrames(browser).some(frame => frame.revokedCacheEpoch === afterReplacement.cacheEpoch))
+  const revoked = routeFrames(browser).find(frame => frame.revokedCacheEpoch === afterReplacement.cacheEpoch)
+  assert.equal(revoked.cacheRevision, afterReplacement.cacheRevision)
 })
 
 test('verified history replaces an idle event leg when the capable Core service changes', async (t) => {
@@ -818,6 +848,103 @@ async function routeFramesAtLeast(browser, n) {
 }
 const isUuid = (value) => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(value)
 
+test('history cache authorization is shared across windows and revoked on unshare and peer change', async (t) => {
+  const service = {}
+  const env = await boot({
+    shared: ['session-a', 'session-b'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }),
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const first = (await routeFramesAtLeast(browser, 1))[0]
+  const second = browser.openWindow()
+  const [other] = await routeFramesAtLeast(second, 1)
+  assert.ok(isUuid(first.cacheEpoch))
+  assert.ok(Number.isSafeInteger(first.cacheRevision))
+  assert.equal(other.cacheEpoch, first.cacheEpoch)
+  assert.equal(other.cacheRevision, first.cacheRevision)
+  assert.notEqual(other.routeEpoch, first.routeEpoch)
+  assert.notEqual(other.continuityEpoch, first.continuityEpoch)
+
+  env.store.unshare('session-b', 'manual')
+  const stillAuthorized = (window) => routeFrames(window).find(frame => frame.available && frame.cacheEpoch !== first.cacheEpoch)
+  await waitFor(() => stillAuthorized(browser) !== undefined && stillAuthorized(second) !== undefined)
+  const renewed = stillAuthorized(browser)
+  assert.ok(renewed.cacheRevision > first.cacheRevision)
+  assert.equal(stillAuthorized(second).cacheEpoch, renewed.cacheEpoch)
+  for (const window of [browser, second]) {
+    const revoked = routeFrames(window).find(frame => frame.revokedCacheEpoch === first.cacheEpoch && !frame.available)
+    assert.equal(revoked?.cacheRevision, first.cacheRevision)
+  }
+  assert.equal((await browser.page(other.routeEpoch)).error.code, 'history-route-changed')
+  assert.equal((await browser.page(renewed.routeEpoch)).ok, true)
+
+  browser.changePeer()
+  const newOwner = browser.openWindow()
+  const [newOwnerRoute] = await routeFramesAtLeast(newOwner, 1)
+  assert.notEqual(newOwnerRoute.cacheEpoch, renewed.cacheEpoch)
+  assert.ok(newOwnerRoute.cacheRevision > renewed.cacheRevision)
+  assert.ok(routeFrames(browser).some(frame => frame.revokedCacheEpoch === renewed.cacheEpoch))
+  assert.equal((await browser.page(renewed.routeEpoch)).error.code, 'history-route-changed')
+})
+
+test('history cache authorization survives the last window closing and checks for unshare on reopen', async (t) => {
+  const service = {}
+  const env = await boot({
+    shared: ['session-a', 'session-b'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }),
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const [first] = await routeFramesAtLeast(browser, 1)
+  await browser.closeInitialWindow()
+  const reopened = browser.openWindow()
+  await waitFor(() => routeFrames(reopened).some(frame => frame.available))
+  const same = routeFrames(reopened).find(frame => frame.available)
+  assert.equal(same.cacheEpoch, first.cacheEpoch)
+  assert.equal(same.cacheRevision, first.cacheRevision)
+  assert.notEqual(same.routeEpoch, first.routeEpoch)
+  await reopened.close()
+  env.store.unshare('session-b', 'manual')
+
+  const refreshed = browser.openWindow()
+  await waitFor(() => routeFrames(refreshed).some(frame => frame.available))
+  const frames = routeFrames(refreshed)
+  const fresh = frames.find(frame => frame.available)
+  assert.ok(fresh.cacheRevision > first.cacheRevision)
+  assert.notEqual(fresh.cacheEpoch, first.cacheEpoch)
+  const revoke = frames.find(frame => frame.revokedCacheEpoch === first.cacheEpoch)
+  assert.ok(revoke !== undefined && frames.indexOf(revoke) < frames.indexOf(fresh))
+})
+
+test('history cache authorization retries a delayed ready from a superseded share generation', async (t) => {
+  const service = {}
+  const env = await boot({
+    shared: ['session-a', 'session-b'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }),
+  })
+  let holdNext = false
+  let releaseReady
+  const fetchImpl = async (url, init) => {
+    if (!holdNext || typeof url !== 'string' || !url.endsWith('/relay/v1/stream')) return fetch(url, init)
+    holdNext = false
+    const response = await fetch(url, init)
+    return holdHistoryReady(response, (release) => { releaseReady = release })
+  }
+  const browser = await openHistoryBrowser(t, env, { fetchImpl })
+  const [first] = await routeFramesAtLeast(browser, 1)
+  holdNext = true
+  const delayed = browser.openWindow()
+  await waitFor(() => releaseReady !== undefined)
+  t.after(() => releaseReady())
+
+  env.store.unshare('session-b', 'manual')
+  const next = await browser.nextRoute(first.routeEpoch)
+  const current = routeFrames(browser).find(frame => frame.routeEpoch === next)
+  assert.ok(current.cacheRevision > first.cacheRevision)
+  releaseReady()
+  await waitFor(() => routeFrames(delayed).some(frame => frame.available))
+  const ready = routeFrames(delayed).find(frame => frame.available)
+  assert.equal(ready.cacheEpoch, current.cacheEpoch)
+  assert.equal(ready.cacheRevision, current.cacheRevision)
+  assert.equal((await browser.page(ready.routeEpoch)).ok, true)
+})
+
 test('continuity: a transport death of the Zen leg suspends with the same continuityEpoch and the resume keeps it', async (t) => {
   const service = {}
   const env = await boot({
@@ -892,7 +1019,8 @@ test('continuity: an unshare rotates the Host leg and the next route mints a fre
   assert.equal(browser.handle.historyCacheStats().pageCount, 1)
 
   env.store.unshare('session-a', 'manual')
-  const afterUnshare = await routeFramesAtLeast(browser, 3)
+  await browser.nextRoute(first.routeEpoch)
+  const afterUnshare = routeFrames(browser).filter(frame => frame.revokedCacheEpoch === undefined)
   const closed = afterUnshare[1]
   assert.equal(closed.available, false)
   assert.equal(closed.suspended, undefined, 'an unshare is terminal — never a suspend')
@@ -936,6 +1064,7 @@ test('continuity: a suspend followed by an unshare before any resume never resum
   const terminalFrames = routeFrames(browser).slice(2).filter(frame => !frame.available && !frame.suspended)
   // …names the SUSPENDED entry's epochs, never the fresh route's.
   for (const frame of terminalFrames) {
+    if (frame.revokedCacheEpoch !== undefined) continue
     assert.equal(frame.continuityEpoch, first.continuityEpoch, 'the terminal frame closes the suspended continuity')
     assert.equal(frame.routeEpoch, suspended.routeEpoch, "the terminal frame names the dead leg's routeEpoch")
   }
@@ -1021,6 +1150,8 @@ test('continuity: a LEGACY Host (no shareEpoch) never suspends and emits the pre
   assert.equal(first.available, true)
   // Pre-continuity wire: no continuityEpoch, no staged-send capability.
   assert.equal(first.continuityEpoch, undefined, 'legacy route carries no continuityEpoch')
+  assert.equal(first.cacheEpoch, undefined)
+  assert.equal(first.cacheRevision, undefined)
   assert.equal(first.supportsExpectedPromptTurn, undefined, 'legacy route advertises no staged-send capability')
   assert.ok(isUuid(first.routeEpoch))
 
@@ -2081,14 +2212,26 @@ function makePool(stateFile, extra = {}) {
   return { pool, wiring }
 }
 
-/**
- * A pool `fetchImpl` that makes the real relay look like a LEGACY Host on
- * the wire: every NDJSON line of a `…/relay/v1/stream` response that names a
- * `history-ready` / `history-unshared` frame has its `shareEpoch` removed.
- * Everything else passes through untouched. The continuity code must then
- * treat the route as un-suspendable (no `continuityEpoch`, no `suspended`,
- * no `supportsExpectedPromptTurn` on any frame) — the pre-continuity wire.
- */
+/** Hold the actual Host's history-ready frame while another window advances. */
+function holdHistoryReady(response, onHold) {
+  const decode = new TextDecoder()
+  const encode = new TextEncoder()
+  let rest = ''
+  const body = response.body.pipeThrough(new TransformStream({
+    async transform(chunk, controller) {
+      rest += decode.decode(chunk, { stream: true })
+      const lines = rest.split('\n')
+      rest = lines.pop()
+      for (const line of lines) {
+        if (line.includes('"history-ready"')) await new Promise(onHold)
+        controller.enqueue(encode.encode(`${line}\n`))
+      }
+    },
+  }))
+  return new Response(body, { status: response.status, headers: response.headers })
+}
+
+/** Simulate an older Host by stripping shareEpoch from its history frames. */
 function makeLegacyHostFetch() {
   return async (url, init) => {
     const response = await fetch(url, init)

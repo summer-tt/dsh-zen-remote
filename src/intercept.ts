@@ -3879,7 +3879,26 @@ async function* mergedMultiSnapshotStream(deps: MultiSnapshotStreamDeps): AsyncG
   }
 }
 
+interface HistoryCacheAuthorization {
+  readonly pairing: object
+  readonly peer: unknown
+  readonly shareEpoch: string
+  readonly cacheEpoch: string
+  readonly cacheRevision: number
+}
+
+// Retain only the counter across plugin reloads in the same Host process.
+const historyCacheRevisionKey = Symbol.for('dsh-zen-remote.historyCacheRevision')
+function nextHistoryCacheRevision(): number {
+  const host = globalThis as typeof globalThis & { [historyCacheRevisionKey]?: number }
+  const revision = (host[historyCacheRevisionKey] ?? 0) + 1
+  host[historyCacheRevisionKey] = revision
+  return revision
+}
+
 interface HistoryRoute {
+  readonly cacheAuthorization: HistoryCacheAuthorization | undefined
+  readonly cacheObservationRevision: number
   readonly serverId: string
   /** Per-leg in-flight request fence: a fresh randomUUID for EVERY `$zr/events` leg. */
   readonly epoch: string
@@ -3924,9 +3943,7 @@ interface HistoryRoute {
  * so the Core can line the re-announcement up with the suspend it saw.
  */
 interface SuspendedContinuity {
-  readonly pairing: object
-  readonly peer: unknown
-  readonly shareEpoch: string
+  readonly cacheAuthorization: HistoryCacheAuthorization
   readonly continuityEpoch: string
   readonly routeEpoch: string
   /** Carried so the re-announcement after a Web-carrier reopen still tells the browser whether staged strict-steer sends may resume. */
@@ -3985,6 +4002,10 @@ interface MergedEventsStreamMultiDeps {
   watchUninstall(fn: () => void): () => void
   history?: {
     peer: unknown
+    readonly cacheAuthorizations: ReadonlyMap<string, HistoryCacheAuthorization>
+    cacheObservationRevision(pairing: object): number
+    observeCacheAuthorization(slot: PoolEventSlot, shareEpoch: string | undefined, observedRevision: number): { authorization?: HistoryCacheAuthorization; revision: number } | undefined
+    watchCacheRevocation(fn: (serverId: string, authorization: HistoryCacheAuthorization) => void): () => void
     /**
      * @param suspended - the route closed on a PROVEN transient loss and its
      * continuity is retained: the Zen history cache stays warm and the Core
@@ -4327,14 +4348,15 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
    */
   const announceSuspended = (): void => {
     if (suspendedContinuity === undefined) return
-    const peer = deps.history?.peer
     for (const [serverId, suspended] of [...suspendedContinuity]) {
       const slot = slots.get(serverId)
       // A slot that already reopened its leg has its live route; the pump
       // emits the resume itself and the entry was consumed on resume.
       if (slot !== undefined && slot.historyRoute !== undefined) continue
-      const stillVouched = peer !== undefined && suspended.peer === peer &&
-        slot !== undefined && slot.historyPairing !== undefined && suspended.pairing === slot.historyPairing &&
+      const authorization = suspended.cacheAuthorization
+      const stillVouched = deps.history?.liveOwner() === true && authorization.peer === deps.history.peer &&
+        slot !== undefined && authorization.pairing === slot.historyPairing &&
+        authorization === deps.history.cacheAuthorizations.get(serverId) &&
         slot.client.state !== 'unpaired' && slot.client.state !== 'revoked'
       if (!stillVouched) {
         dropSuspendedContinuity(serverId)
@@ -4363,6 +4385,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     }
     if (!alive || !localOpened || historyRoutesReplayed) return
     historyRoutesReplayed = true
+    for (const frame of pendingCacheRevocations.splice(0)) channel.push(frame)
     announceSuspended()
     for (const slot of [...slots.values()]) {
       if (slot.historyRoute !== undefined) historyRouteFrame(slot.historyRoute, true)
@@ -4377,6 +4400,15 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     }, HISTORY_OWNER_FALLBACK_MS)
   }
   let historyRoutesReplayed = false
+  const pendingCacheRevocations: unknown[] = []
+  const offCacheRevocation = deps.history?.watchCacheRevocation((serverId, authorization) => {
+    const frame = { type: 'emit', event: 'api-session/history-route', args: [{
+      serverId, routeEpoch: randomUUID(), available: false,
+      revokedCacheEpoch: authorization.cacheEpoch, cacheRevision: authorization.cacheRevision,
+    }] }
+    if (historyRoutesReplayed) channel.push(frame)
+    else pendingCacheRevocations.push(frame)
+  })
   const historyRouteFrame = (route: HistoryRoute, available: boolean, suspended = false): void => {
     // Before this generation's owner notice, the Core would drop the frame;
     // the live route is already in `historyRoutes` (reads work), and the
@@ -4390,6 +4422,9 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     const entry: Record<string, unknown> = {
       serverId: route.serverId, routeEpoch: route.epoch, available,
       ...(continuous ? { continuityEpoch: route.continuityEpoch } : {}),
+      ...(available && route.cacheAuthorization !== undefined ? {
+        cacheEpoch: route.cacheAuthorization.cacheEpoch, cacheRevision: route.cacheAuthorization.cacheRevision,
+      } : {}),
       ...(suspended && continuous ? { suspended: true } : {}),
       ...(continuous && route.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
     }
@@ -4418,17 +4453,17 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     delete slot.historyRoute
     // A legacy Host (no share epoch on the ready) can never suspend: without
     // the epoch the client cannot prove no unshare happened while detached.
+    const authorization = route.cacheAuthorization
     const keep = transient && alive && !slot.removed && suspendedContinuity !== undefined &&
-      route.shareEpoch !== undefined &&
-      route.peer !== undefined && route.peer === deps.history?.peer &&
-      route.client.state !== 'unpaired' && route.client.state !== 'revoked'
+      authorization !== undefined && authorization === deps.history?.cacheAuthorizations.get(slot.serverId) &&
+      deps.history?.liveOwner() === true && route.client.state !== 'unpaired' && route.client.state !== 'revoked'
     if (keep) {
-      suspendedContinuity!.set(slot.serverId, {
-        pairing: route.pairing, peer: route.peer, shareEpoch: route.shareEpoch!,
+      suspendedContinuity.set(slot.serverId, {
+        cacheAuthorization: authorization,
         continuityEpoch: route.continuityEpoch, routeEpoch: route.epoch,
         supportsExpectedPromptTurn: route.supportsExpectedPromptTurn,
       })
-    } else if (!preserveSuspended) {
+    } else if (!preserveSuspended && suspendedContinuity?.get(slot.serverId)?.cacheAuthorization === authorization) {
       dropSuspendedContinuity(slot.serverId, route.epoch)
     }
     deps.history?.change(route, false, keep)
@@ -4443,28 +4478,23 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
    * legacy Host (no share epoch) never matches. The Host leg is deliberately
    * NOT compared: it rotates on every stream open by Host design.
    */
-  const continuityEpochFor = (slot: PoolEventSlot, shareEpoch: string | undefined): { continuityEpoch: string; resumed: boolean } => {
-    const suspended = suspendedContinuity?.get(slot.serverId)
-    const peer = deps.history?.peer
-    if (suspended !== undefined && peer !== undefined && slot.historyPairing !== undefined && shareEpoch !== undefined &&
-      suspended.pairing === slot.historyPairing && suspended.peer === peer && suspended.shareEpoch === shareEpoch) {
-      suspendedContinuity?.delete(slot.serverId)
-      return { continuityEpoch: suspended.continuityEpoch, resumed: true }
+  const continuityEpochFor = (serverId: string, authorization: HistoryCacheAuthorization | undefined): string => {
+    const suspended = suspendedContinuity?.get(serverId)
+    if (suspended !== undefined && suspended.cacheAuthorization === authorization) {
+      suspendedContinuity?.delete(serverId)
+      return suspended.continuityEpoch
     }
-    dropSuspendedContinuity(slot.serverId)
-    return { continuityEpoch: randomUUID(), resumed: false }
+    dropSuspendedContinuity(serverId)
+    return randomUUID()
   }
-  const acceptHistoryEvent = (slot: PoolEventSlot, frame: unknown): boolean => {
+  const acceptHistoryEvent = (slot: PoolEventSlot, frame: unknown, openingRevision: number): boolean => {
     if (!isPlainObject(frame) || (frame.type !== 'history-ready' && frame.type !== 'history-unshared')) return false
-    if (deps.history === undefined || slot.historyPairing === undefined ||
+    if (deps.history === undefined || !deps.history.liveOwner() || slot.historyPairing === undefined ||
       slot.client.handshakeInfo?.supportsVerifiedHistoryWindow !== true ||
       typeof frame.leg !== 'string' || !/^[a-f0-9]{32}$/u.test(frame.leg)) return true
     const previous = slot.historyRoute
     if (frame.type === 'history-unshared') {
       if (previous === undefined || previous.leg === frame.leg || typeof frame.sessionId !== 'string' || frame.sessionId === '') return true
-      if (localOpened) channel.push({ type: 'emit', event: 'api-session/history-invalidated', args: [{
-        serverId: slot.serverId, routeEpoch: previous.epoch, sessionId: toVirtual(slot.serverId, frame.sessionId),
-      }] })
     } else if (previous !== undefined) return true
     // The share epoch this leg is authorized under. Both frame types carry
     // it on a current Host (`history-ready` at open, `history-unshared`
@@ -4475,17 +4505,31 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     const shareEpoch = typeof frame.shareEpoch === 'string' && /^[a-f0-9]{32}$/u.test(frame.shareEpoch)
       ? frame.shareEpoch
       : undefined
+    const observedRevision = previous?.cacheObservationRevision ?? openingRevision
+    const observation = deps.history.observeCacheAuthorization(slot, shareEpoch, observedRevision)
+    if (observation === undefined) {
+      // The Host's opaque epochs cannot order delayed frames across legs.
+      // Reopen from the latest observation instead of reinstating the old one.
+      slot.controller?.abort()
+      return true
+    }
+    const { authorization: cacheAuthorization } = observation
+    if (previous !== undefined && localOpened && typeof frame.sessionId === 'string') {
+      channel.push({ type: 'emit', event: 'api-session/history-invalidated', args: [{
+        serverId: slot.serverId, routeEpoch: previous.epoch, sessionId: toVirtual(slot.serverId, frame.sessionId),
+      }] })
+    }
     // Resolve the continuity BEFORE the terminal close below (which drops
     // the suspended entry): a resume needs the identity match first. On the
     // `history-unshared` path the Host has rotated `shareEpoch`, so a
     // suspended entry from before the unshare never matches — it is purged
     // here (terminal frame + cache wipe) and the new route starts fresh.
-    const { continuityEpoch } = continuityEpochFor(slot, shareEpoch)
+    const continuityEpoch = continuityEpochFor(slot.serverId, cacheAuthorization)
     closeHistoryRoute(slot)
     const route = {
       serverId: slot.serverId, epoch: randomUUID(), leg: frame.leg, client: slot.client,
       peer: deps.history.peer, pairing: slot.historyPairing, controller: new AbortController(),
-      continuityEpoch, shareEpoch,
+      continuityEpoch, shareEpoch, cacheAuthorization, cacheObservationRevision: observation.revision,
       // Staged sends need a Host-proven share epoch; a legacy Host has none,
       // so its route must not advertise the capability even if some other
       // handshake field says yes (no false positive for the composer gate).
@@ -4512,6 +4556,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         try {
           slot.historyEvents = deps.history !== undefined && slot.historyPairing !== undefined &&
             slot.client.handshakeInfo?.supportsVerifiedHistoryWindow === true
+          const openingRevision = slot.historyPairing === undefined ? 0 : deps.history?.cacheObservationRevision(slot.historyPairing) ?? 0
           const stream = slot.historyEvents
             ? slot.client.openStream('$zr', 'events', {}, controller.signal, { historyEvents: true })
             : slot.client.openStream('$zr', 'events', {}, controller.signal)
@@ -4522,7 +4567,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
               served = true
               slot.reopenDelayMs = REMOTE_REOPEN_FIRST_MS
             }
-            if (acceptHistoryEvent(slot, frame)) continue
+            if (acceptHistoryEvent(slot, frame, openingRevision)) continue
             const rewritten = rewriteRemoteEventFrame(frame, slot.serverId)
             if (rewritten === null) continue
             if (
@@ -4906,7 +4951,9 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       if (result.done === true) break
       if (isPlainObject(result.value) && historySignals.has(result.value)) {
         const args = result.value.args as { serverId: string; routeEpoch: string }[]
-        if (slots.get(args[0].serverId)?.historyRoute?.epoch !== args[0].routeEpoch) continue
+        const route = slots.get(args[0].serverId)?.historyRoute
+        if (route?.epoch !== args[0].routeEpoch || deps.history?.liveOwner() !== true ||
+          (route.cacheAuthorization !== undefined && route.cacheAuthorization !== deps.history.cacheAuthorizations.get(route.serverId))) continue
       }
       yield result.value
     }
@@ -4922,6 +4969,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     }
     offSyncRequest()
     offPool()
+    offCacheRevocation?.()
     offUninstall()
     offServerRemoved()
     if (signal !== undefined) signal.removeEventListener('abort', onCallerAbort)
@@ -5001,9 +5049,36 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
    */
   const suspendedContinuities = new Map<string, SuspendedContinuity>()
   const isHistoryBrowser = (peer: unknown): boolean => peer !== undefined && peer === options.getHistoryBrowserPeer?.()
+  const cacheAuthorizations = new Map<string, HistoryCacheAuthorization>()
+  // Fence pending opens even if an intervening observation removed the grant.
+  const cacheObservationRevisions = new WeakMap<object, number>()
+  const cacheObservationRevision = (pairing: object): number => cacheObservationRevisions.get(pairing) ?? 0
+  const cacheRevocationListeners = new Set<(serverId: string, authorization: HistoryCacheAuthorization) => void>()
+  const revokeCacheAuthorization = (serverId: string): void => {
+    const previous = cacheAuthorizations.get(serverId)
+    if (previous === undefined) return
+    cacheAuthorizations.delete(serverId)
+    cacheObservationRevisions.set(previous.pairing, nextHistoryCacheRevision())
+    for (const route of historyRoutes.values()) {
+      if (route.cacheAuthorization === previous) route.controller.abort()
+    }
+    historyCache?.deleteServer(serverId)
+    for (const notify of cacheRevocationListeners) notify(serverId, previous)
+  }
+  const checkCacheAuthorizations = (): void => {
+    for (const [serverId, authorization] of cacheAuthorizations) {
+      const target = pool?.getByServerId(serverId)
+      if (!isHistoryBrowser(authorization.peer) || target?.historyPairing !== authorization.pairing ||
+        target.client.state === 'unpaired' || target.client.state === 'revoked' ||
+        (target.client.state === 'online' && target.client.handshakeInfo?.supportsVerifiedHistoryWindow !== true)) {
+        revokeCacheAuthorization(serverId)
+      }
+    }
+  }
   const isCurrentHistoryRoute = (route: HistoryRoute): boolean => {
     const target = pool?.getByServerId(route.serverId)
     return installed && isHistoryBrowser(route.peer) && !route.controller.signal.aborted &&
+      (route.cacheAuthorization === undefined || route.cacheAuthorization === cacheAuthorizations.get(route.serverId)) &&
       historyRoutes.get(route.epoch) === route && target?.historyPairing === route.pairing &&
       target.client === route.client && route.client.state === 'online' &&
       route.client.handshakeInfo?.supportsVerifiedHistoryWindow === true
@@ -5354,6 +5429,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     foregroundBusyListeners.add((sid, busy) => prewarmScheduler.notifyForegroundBusy(sid, busy))
   }
   const purgeRemovedServer = (oldServerId: string): void => {
+    revokeCacheAuthorization(oldServerId)
     const drained = new Set<string>()
     const known = knownVirtualSessionsByServer.get(oldServerId)
     if (known !== undefined) {
@@ -7210,6 +7286,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         const local = await open.call(raw, endpoint, payload, uplink, peer, signal, control, uplinkWindow)
         if (!isAsyncIterable(local)) return local
         if (pool !== undefined) {
+          checkCacheAuthorizations()
           return mergedEventsStreamMulti({
             local,
             pool,
@@ -7223,6 +7300,33 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             watchUninstall,
             ...(isHistoryBrowser(peer) ? { history: {
               peer,
+              cacheAuthorizations,
+              cacheObservationRevision,
+              observeCacheAuthorization(slot, shareEpoch, observedRevision) {
+                checkCacheAuthorizations()
+                const { serverId, historyPairing } = slot
+                const target = pool.getByServerId(serverId)
+                if (historyPairing === undefined || target?.historyPairing !== historyPairing ||
+                  target.client !== slot.client || target.client.state !== 'online' || !isHistoryBrowser(peer)) return undefined
+                const current = cacheAuthorizations.get(serverId)
+                const revision = cacheObservationRevision(historyPairing)
+                if (current !== undefined && current.shareEpoch === shareEpoch) return { authorization: current, revision }
+                // Two outstanding opens may report different opaque Host epochs.
+                // Only a leg started against the still-current observation can
+                // replace it. A stale leg must round-trip to the Host again.
+                if (revision !== observedRevision) return undefined
+                revokeCacheAuthorization(serverId)
+                if (shareEpoch === undefined) return { revision: cacheObservationRevision(historyPairing) }
+                const cacheRevision = nextHistoryCacheRevision()
+                const authorization = { pairing: historyPairing, peer, shareEpoch, cacheEpoch: randomUUID(), cacheRevision }
+                cacheObservationRevisions.set(historyPairing, cacheRevision)
+                cacheAuthorizations.set(serverId, authorization)
+                return { authorization, revision: cacheRevision }
+              },
+              watchCacheRevocation(notify) {
+                cacheRevocationListeners.add(notify)
+                return () => { cacheRevocationListeners.delete(notify) }
+              },
               // Install-scoped: survives each merged stream's own teardown
               // (a Web-carrier generation change) and is cleared on uninstall.
               suspended: suspendedContinuities,
@@ -7549,6 +7653,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     uninstall() {
       if (!installed) return
       installed = false
+      for (const serverId of cacheAuthorizations.keys()) revokeCacheAuthorization(serverId)
       for (const route of historyRoutes.values()) route.controller.abort()
       historyRoutes.clear()
       suspendedContinuities.clear()
@@ -7611,6 +7716,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (virtualIds.length > 0) summarySync.noteForwardedSessionIds(virtualIds)
     },
     notePoolEvent() {
+      checkCacheAuthorizations()
       // MS-3: broadcast to every pool watcher — the live merged streams'
       // re-scans and the pool-mode catalog watcher (already registered as
       // one of the listeners in pool mode). No-op in single-server mode.
