@@ -256,6 +256,7 @@ export function describeRemoteStatus(
 /** The locale keys `bannerText` needs. */
 export type RemoteBannerTextKey =
   | 'remoteBannerOffline'
+  | 'remoteBannerOfflineDraft'
   | 'remoteBannerRevoked'
   | 'remoteBannerUnpaired'
   | 'remoteBannerClosedIdle'
@@ -267,18 +268,15 @@ export type RemoteBannerFormatter = (key: RemoteBannerTextKey) => string
 /**
  * The composer banner copy for one virtual session (T34): the session's
  * closed reason — if the server closed this session — outranks the
- * link-level lines (offline, T41a-fix2's revoked / unpaired); a merely
- * offline link reads the temporarily-readonly copy, and a revoked token or
- * an unpaired client reads the "not coming back on its own" copy — both
- * stand a banner AND disable the input (the component raises its composer
- * block from whatever this returns), since neither recovers without the
- * settings page. `undefined` when nothing applies (online and not closed):
- * no banner.
+ * link-level lines (offline, revoked or unpaired). The native offline banner
+ * describes draft retention because Core may permit editing and staging. The
+ * legacy dock keeps its existing copy. An open, online session has no banner.
  */
 export function bannerText(
   view: RemoteStatusView | undefined | null,
   sessionId: string,
   t: RemoteBannerFormatter = (key) => zh[key],
+  nativeBanner = false,
 ): string | undefined {
   // The closed map is SESSION-keyed (virtual ids embed their server, so one
   // global dict cannot collide) and outranks every link-level line.
@@ -292,7 +290,7 @@ export function bannerText(
   // first-entry mirror.
   const status = resolveServerStatusView(view, sessionId)
   if (status !== undefined) {
-    if (status.state === 'offline') return t('remoteBannerOffline')
+    if (status.state === 'offline') return t(nativeBanner ? 'remoteBannerOfflineDraft' : 'remoteBannerOffline')
     // T41a-fix2: a revoked token / an unpaired client is not "reconnecting"
     // — the composer must not sit disabled on a promise no reconnect keeps.
     if (status.state === 'revoked') return t('remoteBannerRevoked')

@@ -320,18 +320,11 @@ test('T34: desktop shell — the status icon and composer banner register and re
     const share = icon.options.inject()
     assert.equal(typeof share.status.subscribe, 'function')
     assert.equal(typeof share.status.getSnapshot, 'function')
+    assert.equal(banner.component, bannerComponent)
     const bannerShare = banner.options.inject('zr~abcd1234~session-a')
-    assert.equal(typeof bannerShare.setComposerBlock, 'function')
-    const blocks = []
-    ctx.get = (name) => name === 'conversation' ? { blocks: { set: (...args) => blocks.push(args) } } : undefined
-    bannerShare.setComposerBlock('reason')
-    bannerShare.setComposerBlock('offline', true)
-    bannerShare.setComposerBlock(undefined)
-    assert.deepEqual(blocks, [
-      ['zr~abcd1234~session-a', { reason: 'reason' }],
-      ['zr~abcd1234~session-a', { reason: 'offline', allowOfflineStaging: true }],
-      ['zr~abcd1234~session-a', undefined],
-    ])
+    assert.equal(typeof bannerShare.holdComposerBlock, 'function')
+    assert.equal(bannerShare.supportsComposerBanner(), false)
+    assert.equal(bannerShare.holdComposerBlock('reason'), undefined)
   } finally {
     delete globalThis.dshDesktop
   }
@@ -348,12 +341,50 @@ test('T34: desktop shell — the status icon and composer banner register and re
   const icon = readFileSync(join(ROOT, 'src', 'client', 'RemoteStatusIcon.tsx'), 'utf8')
   assert.match(icon, /<span\b[^>]*\brole="img"[^>]*\baria-label=/s)
   assert.doesNotMatch(icon, /<button\b|\b(?:tabIndex|onClick|onKeyDown|onKeyUp)\s*=|\.unshare\(/)
-  const banner = readFileSync(join(ROOT, 'src', 'client', 'RemoteComposerBanner.tsx'), 'utf8')
-  assert.ok(banner.includes('setComposerBlock(text, transient ? true : undefined)'))
-  assert.ok(banner.includes('setComposerBlock(undefined)'))
   const css = readFileSync(join(ROOT, 'src', 'client', 'remote-status-css.ts'), 'utf8')
   assert.ok(!css.includes('data-zr-remote-readonly'))
   assert.ok(!css.includes('width: 100%'))
+})
+
+test('remote composer uses the native banner only on capable Core and keeps each occurrence blocked until release', async () => {
+  const { registerRemoteStatusUi } = await import('../src/client/remote-status-register.ts')
+  const { ctx, calls } = fakeCtx()
+  registerRemoteStatusUi(ctx, () => null, () => null)
+  const { options } = calls.slotsRegistered.find(({ options }) => options.name === 'conversation.input.dock')
+  const remote = 'zr~abcd1234~session-a'
+  const other = 'zr~abcd1234~session-b'
+  const dock = options.inject(remote)
+  const otherDock = options.inject(other)
+  const active = new Map()
+  const registry = {
+    set(sessionId, block) {
+      if (block === undefined) active.delete(sessionId)
+      else active.set(sessionId, block)
+    },
+  }
+  ctx.get = (name) => name === 'conversation' ? { blocks: registry } : undefined
+
+  assert.equal(dock.supportsComposerBanner(), false)
+  const releaseLegacy = dock.holdComposerBlock('legacy offline', true)
+  assert.deepEqual(active.get(remote), { reason: 'legacy offline', allowOfflineStaging: true })
+  releaseLegacy()
+  assert.equal(active.has(remote), false)
+
+  registry.supportsBanner = true
+  assert.equal(dock.supportsComposerBanner(), true)
+  // Two occurrences use the same session-scoped inject face in Core.
+  const releaseMain = dock.holdComposerBlock('offline', true)
+  const releaseEmbedded = dock.holdComposerBlock('offline', true)
+  const releaseOther = otherDock.holdComposerBlock('closed')
+  assert.deepEqual(active.get(remote), { reason: 'offline', allowOfflineStaging: true, presentation: 'banner' })
+  assert.deepEqual(active.get(other), { reason: 'closed', presentation: 'banner' })
+  releaseMain()
+  assert.equal(active.get(remote).reason, 'offline')
+  releaseEmbedded()
+  assert.equal(active.has(remote), false)
+  assert.equal(active.get(other).reason, 'closed')
+  releaseOther()
+  assert.equal(active.size, 0)
 })
 
 test('T53 & CP5: better-sidebar rules stay out of compat.css.ts; RemoteHeaderIcon uses subscribeIfNotPhoneShell', () => {
