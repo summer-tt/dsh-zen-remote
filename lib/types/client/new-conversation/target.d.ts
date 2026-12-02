@@ -286,12 +286,10 @@ export declare class DraftTarget implements DraftTargetController {
     readonly state: Source<DraftTargetState>;
     selectHost(hostId: HostId): void;
     /**
-     * Select a Workspace on the current Host. During a preference read started
-     * by {@link resetToPreferredHost} this is a manual choice: it marks the
-     * target as the user's, so the read's eventual answer ends the resolving
-     * phase without moving the Host out from under the chosen Workspace.
+     * Select a Workspace on the current Host. An explicit selection keeps that
+     * Host even when a pending preference or roster later resolves.
      */
-    selectWorkspace(workspaceId: WorkspaceId | undefined): void;
+    selectWorkspace(workspaceId: WorkspaceId | undefined, explicit?: boolean): void;
     /**
      * Start a generic new conversation over: clear the Workspace and resolve
      * the target afresh from the stored preference.

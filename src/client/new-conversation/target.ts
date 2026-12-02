@@ -462,16 +462,14 @@ export class DraftTarget implements DraftTargetController {
   }
 
   /**
-   * Select a Workspace on the current Host. During a preference read started
-   * by {@link resetToPreferredHost} this is a manual choice: it marks the
-   * target as the user's, so the read's eventual answer ends the resolving
-   * phase without moving the Host out from under the chosen Workspace.
+   * Select a Workspace on the current Host. An explicit selection keeps that
+   * Host even when a pending preference or roster later resolves.
    */
-  selectWorkspace(workspaceId: WorkspaceId | undefined): void {
+  selectWorkspace(workspaceId: WorkspaceId | undefined, explicit = true): void {
     if (this.disposed) return
     const current = this.current
+    if (explicit && workspaceId !== undefined) this.origin = 'user'
     if (current.workspaceId === workspaceId) return
-    if (current.phase === 'resolving' && workspaceId !== undefined) this.origin = 'user'
     this.move({ hostId: current.hostId, workspaceId }, { hostChanged: false, reason: current.defaultHostReason })
   }
 
@@ -567,12 +565,10 @@ export class DraftTarget implements DraftTargetController {
       if (this.disposed || token !== this.readToken) return
       this.warn('last Host preference read failed:', error)
       this.stored = { kind: 'failed' }
-      // The stored value is unknown, so `local` is a preselection the next
-      // start can replace; the store itself is left untouched.
+      if (this.origin === 'user') return
+      // `local` is a preselection the next start can replace.
       this.origin = 'fallback'
-      this.current = { ...this.current, phase: 'ready', hostId: LOCAL_HOST }
-      this.reconcile()
-      this.notify()
+      this.move({ hostId: LOCAL_HOST, workspaceId: undefined }, { hostChanged: this.current.hostId !== LOCAL_HOST, reason: undefined })
       return
     }
     if (this.disposed || token !== this.readToken) return

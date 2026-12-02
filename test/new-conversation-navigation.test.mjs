@@ -12,6 +12,7 @@ const MODEL = { provider: 'provider', model: 'model' }
 const DRAFT = `dsh.zen.newConversation.${draftKey(HOST, WORKSPACE)}`
 const PENDING = `dsh.zen.newConversation.submit.${draftKey(HOST, WORKSPACE)}`
 const CREATE = '/_dsh/zen-remote/new-conversation'
+const RECENT = 'dsh.zen.newConversation.recentTargets'
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
 function observable(initial) {
@@ -32,10 +33,14 @@ const entry = '__modules["client/index.js"](__localRequire, module, module.expor
 assert.ok(wrapped.includes(entry))
 const wiring = wrapped.replace(entry, 'module.exports = { ...__localRequire("./client/new-conversation-wiring.js"), ...__localRequire("./client/new-conversation/NewConversationPanel.js"), ...__localRequire("./client/new-conversation/DraftPermissionPicker.js") };')
 
-async function bench(t, { legacy = false, permissionOptions = [], defaultPreset, noWorkspace = false, oldHost = false, secondary = false } = {}) {
+async function bench(t, {
+  legacy = false, permissionOptions = [], defaultPreset, noWorkspace = false, oldHost = false, secondary = false,
+  nativeDesktopUi = false, desktop = true, preference, legacyLastHost = HOST, hostsGate, skipOpen = false,
+} = {}) {
   const posts = []
   const lookups = []
   const opens = []
+  const starts = []
   const storage = new Map()
   const registrations = new Map()
   const effects = []
@@ -53,6 +58,8 @@ async function bench(t, { legacy = false, permissionOptions = [], defaultPreset,
   let api
   let mainSession
   let components
+  let nativeOpen
+  if (preference !== undefined) storage.set(RECENT, JSON.stringify(preference))
   const workspace = {
     openSession(id) {
       if (openError !== undefined) throw openError
@@ -63,8 +70,9 @@ async function bench(t, { legacy = false, permissionOptions = [], defaultPreset,
       navigation?.abort()
       panels.set({ activePanelId: null })
     },
+    startSession(workspaceId) { starts.push(workspaceId) },
     ...legacy ? {} : {
-      registerNewSessionDraft: () => () => {},
+      registerNewSessionDraft: open => { nativeOpen = open; return () => {} },
       openSessionDraft() {
         navigation?.abort()
         navigation = new AbortController()
@@ -92,7 +100,7 @@ async function bench(t, { legacy = false, permissionOptions = [], defaultPreset,
   const timeout = (callback) => { timers.set(++timerId, callback); return timerId }
   const clear = id => { timers.delete(id) }
   const browser = {
-    dshDesktop: { isSecondaryWindow: secondary },
+    ...(desktop ? { dshDesktop: { isSecondaryWindow: secondary } } : {}),
     __ModuleLoader__: { load({ factory }) {
       const element = (type, props) => ({ type, props })
       components = api = factory(() => ({ createElement: element, jsx: element, jsxs: element, useState: value => [value, () => {}], useEffect() {} }))
@@ -113,8 +121,8 @@ async function bench(t, { legacy = false, permissionOptions = [], defaultPreset,
       removeItem: key => storage.delete(key),
     },
     async fetch(url, init) {
-      if (url.endsWith('/session-hosts')) return response([HOST, OTHER].map(hostId => ({ hostId, displayName: hostId, state: 'online', supportsCreateDraft: true })))
-      if (url === CREATE && init === undefined) return response({ lastHost: HOST })
+      if (url.endsWith('/session-hosts')) { await hostsGate; return response([HOST, OTHER].map(hostId => ({ hostId, displayName: hostId, state: 'online', supportsCreateDraft: true }))) }
+      if (url === CREATE && init === undefined) return response({ lastHost: legacyLastHost })
       const body = JSON.parse(init.body)
       if (url === CREATE) {
         if (body.permissionCatalog) {
@@ -134,23 +142,37 @@ async function bench(t, { legacy = false, permissionOptions = [], defaultPreset,
       throw new Error(`Unexpected fixture request: ${url}`)
     },
   })
-  const open = api.mountNewConversation(ctx, false)
+  const open = api.mountNewConversation(ctx, nativeDesktopUi)
   t.after(() => { for (const dispose of effects.reverse()) dispose?.() })
   await tick()
   const openDraft = hostId => open(`zr~${hostId}~${WORKSPACE}`)
-  assert.equal(noWorkspace ? open(undefined, HOST) : openDraft(HOST), true)
-  await tick()
+  // `skipOpen` leaves the draft closed: a case that drives the generic desktop
+  // opener itself (or needs the roster to stay pending) opens it on its own.
+  if (!skipOpen) {
+    assert.equal(noWorkspace ? open(undefined, HOST) : openDraft(HOST), true)
+    await tick()
+  }
   const { actions, hooks: { view } } = registrations.get(legacy ? 'main' : 'conversation.hero.draftComposer').inject()
   const active = registrations.get('conversation.hero.draftTarget')?.inject().hooks.active
   const generation = () => view.getSnapshot().target.generation
+  const target = () => view.getSnapshot().target
   return {
-    list, workspaces, storage, posts, opens, panels, openDraft, view, actions, generation, lookups,
+    list, workspaces, storage, posts, opens, starts, panels, openDraft, view, actions, generation, lookups, target,
     permissionPicker: props => components.DraftPermissionPicker(props),
-    setMain(id) { mainSession = id; list.set({ ids: [], byId: {} }) },
+    setMain(id) { mainSession = id; list.set({ ...list.getSnapshot() }) },
     renderTarget(id, renderWorkspace, renderNativeTarget) {
       return components.NativeDraftTarget({ useView: select => select(view.getSnapshot()), useActive: select => select(active.getSnapshot()),
         draftAvailable: id === undefined, targetSessionId: id, actions, renderWorkspace, renderNativeTarget })
     },
+    /** The callback handed to `registerNewSessionDraft`: the desktop generic New Conversation entry. */
+    nativeOpen: workspaceId => nativeOpen(workspaceId),
+    seed(items, archivedSessionIds = []) { workspaces.set({ items: items.map(row => ({ sessionIds: [], ...row })), archivedSessionIds }) },
+    /** Publish session rows (`{ id, updatedAt?, blank? }`); remote ids must also be in `ids`, as the Host list reports them. */
+    sessions(rows) {
+      const byId = Object.fromEntries(rows.map(row => [row.id, { blank: false, updatedAt: 1, ...row }]))
+      list.set({ ids: [...list.getSnapshot().ids, ...Object.keys(byId)].filter((id, index, all) => all.indexOf(id) === index), byId: { ...list.getSnapshot().byId, ...byId } })
+    },
+    recent: () => JSON.parse(storage.get(RECENT) ?? 'null'),
     settle: () => receipt.resolve({ ok: true, value: { sessionId: ID, preferenceSaved: true } }),
     reject: code => receipt.resolve({ ok: false, error: { code } }),
     announce: (id = ID) => list.set({ ids: [id], byId: { [id]: { id, blank: false } } }),
@@ -426,4 +448,267 @@ test('an uncertain create failure still retains the frozen submission identity',
   assert.equal(b.posts[1].request.creationRequestId, frozen.creationRequestId)
   assert.equal(b.posts[1].request.requestId, frozen.requestId)
   assert.equal(b.refreshes(), 0)
+})
+
+// Remembered new-conversation targets. The desktop generic opener (the
+// callback registered through `registerNewSessionDraft`) prefers the last
+// successfully submitted Host+workspace; a Host switch restores the last
+// workspace used on THAT Host; an explicit workspace entry wins over both;
+// a remembered workspace that is not in the merged inventory stays
+// unselected rather than silently picking another one.
+
+const ROW = (hostId, workspaceId, title = workspaceId) => ({ workspaceId: hostId === 'local' ? workspaceId : `zr~${hostId}~${workspaceId}`, title, sessionIds: [] })
+
+test('the desktop generic opener reuses the remembered remote Host and workspace', async t => {
+  const b = await bench(t, { nativeDesktopUi: true, skipOpen: true, preference: { lastHost: HOST, workspaces: { [HOST]: WORKSPACE } } })
+  b.seed([ROW('local', 'lws', 'Local'), ROW(HOST, WORKSPACE, 'same'), ROW(HOST, 'second')])
+  assert.equal(b.nativeOpen(), true)
+  await tick()
+  assert.equal(b.target().hostId, HOST)
+  assert.equal(b.target().workspaceId, WORKSPACE)
+  assert.deepEqual(b.starts, [], 'a remembered remote target opens the draft, never the native local default')
+})
+
+test('the remembered target is a desktop-shell feature: without the Electron marker the browser preference is neither restored nor written', async t => {
+  const before = { lastHost: HOST, workspaces: { [HOST]: WORKSPACE } }
+  const b = await bench(t, { nativeDesktopUi: true, desktop: false, skipOpen: true, legacyLastHost: 'local', preference: before })
+  b.seed([ROW('local', 'lws', 'Local'), ROW(HOST, WORKSPACE, 'same'), ROW(OTHER, 'other-ws')])
+  assert.equal(b.nativeOpen(), true)
+  await tick()
+  assert.equal(b.target().hostId, 'local', 'a plain browser page with a fine pointer keeps the plain default instead of restoring the browser preference')
+  assert.deepEqual(b.recent(), before)
+  b.openDraft(HOST)
+  await tick()
+  const submit = b.submit()
+  b.settle()
+  await tick()
+  b.seed([ROW(HOST, WORKSPACE, '', [ID])])
+  b.announce()
+  assert.equal((await submit).ok, true)
+  assert.deepEqual(b.recent(), before, 'and a successful submit from such a page does not write it either')
+})
+
+test('the desktop generic opener falls back to the legacy Host GET and completes it from the Host\'s most recent conversation', async t => {
+  const b = await bench(t, { nativeDesktopUi: true, skipOpen: true, legacyLastHost: OTHER })
+  const SESSION = (hostId, name) => `zr~${hostId}~${name}`
+  b.seed([
+    ROW(OTHER, 'first-listed', 'first-listed'),
+    { ...ROW(OTHER, 'empty-ws', 'empty-ws'), sessionIds: [SESSION(OTHER, 'blank')] },
+    { ...ROW(OTHER, 'archived-ws', 'archived-ws'), sessionIds: [SESSION(OTHER, 'archived')] },
+    { ...ROW(OTHER, 'other-ws', 'other-ws'), sessionIds: [SESSION(OTHER, 'old'), SESSION(OTHER, 'recent')] },
+    ROW(HOST, WORKSPACE),
+  ], [SESSION(OTHER, 'archived')])
+  b.sessions([
+    { id: SESSION(OTHER, 'recent'), updatedAt: 30 },
+    { id: SESSION(OTHER, 'old'), updatedAt: 10 },
+    { id: SESSION(OTHER, 'blank'), blank: true, updatedAt: 40 },
+    { id: SESSION(OTHER, 'archived'), updatedAt: 50 },
+  ])
+  assert.equal(b.nativeOpen(), true)
+  await tick()
+  assert.equal(b.target().hostId, OTHER)
+  assert.equal(b.target().workspaceId, 'other-ws',
+    'the legacy record names only the Host: its most recent non-blank, unarchived conversation decides the workspace, not the first listed one')
+  assert.deepEqual(b.starts, [])
+})
+
+test('the legacy Host GET leaves a Host without any conversation history unselected', async t => {
+  const b = await bench(t, { nativeDesktopUi: true, skipOpen: true, legacyLastHost: OTHER })
+  b.seed([ROW(HOST, WORKSPACE), ROW(OTHER, 'never-used'), ROW(OTHER, 'also-unused')])
+  assert.equal(b.nativeOpen(), true)
+  await tick()
+  assert.equal(b.target().hostId, OTHER)
+  assert.equal(b.target().workspaceId, undefined, 'a Host the user never worked in has no workspace to restore, and the first listed one is not picked in its place')
+  assert.deepEqual(b.starts, [])
+})
+
+test('the desktop generic opener keeps the native local default when only local workspaces are remembered', async t => {
+  const b = await bench(t, { nativeDesktopUi: true, skipOpen: true, legacyLastHost: 'local' })
+  b.seed([
+    { ...ROW('local', 'lws', 'Local'), createdAt: '2026-11-01T00:00:00Z' },
+    { ...ROW('local', 'second', 'Second'), createdAt: '2026-11-02T00:00:00Z' },
+  ])
+  assert.equal(b.nativeOpen(), true)
+  assert.deepEqual(b.starts, ['second'], 'the local default is the most recent local workspace, handed to the native startSession')
+})
+
+test('a late local workspace opens through native navigation and is remembered after its first message', async t => {
+  const b = await bench(t, { nativeDesktopUi: true, skipOpen: true,
+    preference: { lastHost: 'local', workspaces: { local: 'lws', [HOST]: WORKSPACE } } })
+  assert.equal(b.nativeOpen(), true)
+  assert.deepEqual(b.starts, [])
+  b.seed([ROW('local', 'lws')])
+  assert.deepEqual(b.starts, ['lws'])
+  b.sessions([{ id: 'local-session', blank: true }])
+  b.setMain('local-session')
+  b.sessions([{ id: 'local-session', blank: false }])
+  b.seed([{ ...ROW('local', 'new-local'), sessionIds: ['local-session'] }])
+  assert.deepEqual(b.recent(), { lastHost: 'local', workspaces: { local: 'new-local', [HOST]: WORKSPACE } })
+  assert.equal(b.nativeOpen(), true)
+  assert.deepEqual(b.starts, ['lws', 'new-local'])
+})
+
+test('a Host switch restores the workspace last used on that Host, and switching back restores the first', async t => {
+  const b = await bench(t, { nativeDesktopUi: true, preference: { lastHost: HOST, workspaces: { [HOST]: WORKSPACE, [OTHER]: 'other-ws' } } })
+  b.seed([ROW(HOST, WORKSPACE), ROW(HOST, 'host-second'), ROW(OTHER, 'other-ws'), ROW(OTHER, 'other-second')])
+  assert.equal(b.target().hostId, HOST)
+  assert.equal(b.target().workspaceId, WORKSPACE)
+  b.actions.onSelectHost(OTHER)
+  await tick()
+  assert.equal(b.target().hostId, OTHER)
+  assert.equal(b.target().workspaceId, 'other-ws')
+  b.actions.onSelectHost(HOST)
+  await tick()
+  assert.equal(b.target().hostId, HOST)
+  assert.equal(b.target().workspaceId, WORKSPACE)
+})
+
+test('switching to a Host without a remembered workspace does not guess one from its history', async t => {
+  const b = await bench(t, { nativeDesktopUi: true, preference: { lastHost: HOST, workspaces: { [HOST]: WORKSPACE } } })
+  const SESSION = `zr~${OTHER}~recent`
+  b.seed([ROW(HOST, WORKSPACE), { ...ROW(OTHER, 'other-ws', 'other-ws'), sessionIds: [SESSION] }])
+  b.sessions([{ id: SESSION, updatedAt: 30 }])
+  assert.equal(b.target().hostId, HOST)
+  assert.equal(b.target().workspaceId, WORKSPACE)
+  b.actions.onSelectHost(OTHER)
+  await tick()
+  assert.equal(b.target().hostId, OTHER)
+  assert.equal(b.target().workspaceId, undefined,
+    'history completes a Host only for the generic open; a Host switched to by hand without a stored workspace stays unselected')
+  b.actions.onSelectHost(HOST)
+  await tick()
+  assert.equal(b.target().hostId, HOST)
+  assert.equal(b.target().workspaceId, WORKSPACE, 'the Host the user came back to still restores its own stored workspace')
+})
+
+test('an explicit workspace entry takes precedence over the remembered target', async t => {
+  const b = await bench(t, { nativeDesktopUi: true, preference: { lastHost: HOST, workspaces: { [HOST]: WORKSPACE } } })
+  b.seed([ROW(HOST, WORKSPACE), ROW(HOST, 'picked'), ROW(OTHER, 'other-ws')])
+  assert.equal(b.openDraft(HOST), true)
+  assert.equal(b.target().workspaceId, WORKSPACE)
+  assert.equal(b.nativeOpen(`zr~${HOST}~picked`), true)
+  await tick()
+  assert.equal(b.target().hostId, HOST)
+  assert.equal(b.target().workspaceId, 'picked')
+  assert.equal(b.nativeOpen(`zr~${OTHER}~other-ws`), true)
+  await tick()
+  assert.equal(b.target().hostId, OTHER)
+  assert.equal(b.target().workspaceId, 'other-ws', 'an explicit remote workspace entry switches the Host too')
+  assert.deepEqual(b.recent(), { lastHost: HOST, workspaces: { [HOST]: WORKSPACE } },
+    'explicit entries do not write the preference; only a successful submit does')
+})
+
+test('a remembered workspace missing from the inventory stays unselected instead of picking another', async t => {
+  const b = await bench(t, { nativeDesktopUi: true, skipOpen: true, preference: { lastHost: HOST, workspaces: { [HOST]: 'gone-ws' } } })
+  b.seed([ROW(HOST, WORKSPACE), ROW(HOST, 'second')])
+  assert.equal(b.nativeOpen(), true)
+  await tick()
+  assert.equal(b.target().hostId, HOST)
+  assert.equal(b.target().workspaceId, undefined)
+  assert.equal(b.view.getSnapshot().workspaces.length, 2, 'the picker still lists what the Host has, for the user to choose')
+  assert.deepEqual(b.starts, [])
+})
+
+test('a delayed workspace inventory preselects the remembered workspace when it arrives', async t => {
+  const b = await bench(t, { nativeDesktopUi: true, skipOpen: true, preference: { lastHost: HOST, workspaces: { [HOST]: WORKSPACE } } })
+  assert.equal(b.nativeOpen(), true)
+  await tick()
+  assert.equal(b.target().hostId, HOST)
+  assert.equal(b.target().workspaceId, undefined, 'nothing to preselect from an empty inventory')
+  b.seed([ROW(HOST, 'second'), ROW(HOST, WORKSPACE, 'same')])
+  await tick()
+  assert.equal(b.target().workspaceId, WORKSPACE)
+})
+
+test('a delayed workspace inventory never overrides a manual selection', async t => {
+  const before = { lastHost: HOST, workspaces: { [HOST]: WORKSPACE } }
+  const b = await bench(t, { nativeDesktopUi: true, skipOpen: true, preference: before })
+  assert.equal(b.nativeOpen(), true)
+  await tick()
+  assert.equal(b.target().workspaceId, undefined)
+  b.actions.onSelectWorkspace('picked')
+  await tick()
+  assert.equal(b.target().workspaceId, 'picked')
+  b.seed([ROW(HOST, WORKSPACE), ROW(HOST, 'picked')])
+  await tick()
+  assert.equal(b.target().workspaceId, 'picked')
+  assert.deepEqual(b.recent(), before, 'a manual pick is not a successful submit and leaves the preference as it was')
+})
+
+test('a late workspace does not replace text entered while the workspace was loading', async t => {
+  const b = await bench(t, { nativeDesktopUi: true, skipOpen: true,
+    preference: { lastHost: HOST, workspaces: { [HOST]: WORKSPACE } } })
+  assert.equal(b.nativeOpen(), true)
+  await tick()
+  b.actions.onTextChange('text typed while loading')
+  b.seed([ROW(HOST, WORKSPACE)])
+  assert.equal(b.target().workspaceId, undefined)
+  assert.equal(b.view.getSnapshot().text, 'text typed while loading')
+  b.actions.onSelectWorkspace(WORKSPACE)
+  assert.equal(b.view.getSnapshot().text, 'text typed while loading')
+  const sending = b.submit()
+  b.announce()
+  b.settle()
+  assert.equal((await sending).ok, true)
+  assert.equal(b.nativeOpen(), true)
+  await tick()
+  assert.equal(b.target().workspaceId, WORKSPACE)
+  assert.equal(b.view.getSnapshot().text, '')
+})
+
+test('a delayed Host roster still restores the remembered remote target', async t => {
+  const gate = Promise.withResolvers()
+  const b = await bench(t, { nativeDesktopUi: true, hostsGate: gate.promise, skipOpen: true, preference: { lastHost: HOST, workspaces: { [HOST]: WORKSPACE } } })
+  b.seed([ROW('local', 'lws', 'Local'), ROW(HOST, WORKSPACE)])
+  assert.equal(b.nativeOpen(), true)
+  assert.equal(b.view.getSnapshot().directory.phase, 'pending')
+  gate.resolve()
+  await tick()
+  await tick()
+  assert.equal(b.target().hostId, HOST)
+  assert.equal(b.target().workspaceId, WORKSPACE)
+  assert.deepEqual(b.starts, [])
+})
+
+test('a successful remote submit persists the preference even when navigation was superseded', async t => {
+  const b = await bench(t, { nativeDesktopUi: true })
+  const submit = b.submit()
+  b.settle()
+  assert.equal(b.openDraft(OTHER), true, 'the user switched Host before the receipt could open the conversation')
+  await tick()
+  assert.equal((await submit).ok, true)
+  assert.deepEqual(b.opens, [])
+  assert.deepEqual(b.recent(), { lastHost: HOST, workspaces: { [HOST]: WORKSPACE } })
+})
+
+test('a successful remote submit merges the new Host into the existing per-Host workspace records', async t => {
+  const b = await bench(t, { nativeDesktopUi: true, preference: { lastHost: OTHER, workspaces: { [OTHER]: 'other-ws', [HOST]: 'stale-ws' } } })
+  const submit = b.submit()
+  b.settle()
+  await tick()
+  b.seed([ROW(HOST, WORKSPACE, '', [ID])])
+  b.announce()
+  assert.equal((await submit).ok, true)
+  assert.deepEqual(b.recent(), { lastHost: HOST, workspaces: { [OTHER]: 'other-ws', [HOST]: WORKSPACE } })
+})
+
+test('a rejected remote submit does not touch the preference', async t => {
+  const before = { lastHost: OTHER, workspaces: { [OTHER]: 'other-ws' } }
+  const b = await bench(t, { nativeDesktopUi: true, preference: before })
+  const submit = b.submit()
+  b.reject('workspace-not-found')
+  assert.equal((await submit).ok, false)
+  assert.deepEqual(b.recent(), before)
+})
+
+test('a preference naming a Host without a workspace record stays unselected whatever the inventory holds', async t => {
+  const b = await bench(t, { nativeDesktopUi: true, skipOpen: true, preference: { lastHost: HOST, workspaces: {} } })
+  assert.equal(b.nativeOpen(), true)
+  await tick()
+  assert.equal(b.target().hostId, HOST)
+  assert.equal(b.target().workspaceId, undefined)
+  b.seed([ROW(HOST, WORKSPACE), ROW(HOST, 'second')])
+  await tick()
+  assert.equal(b.target().workspaceId, undefined, 'no stored record for the Host means nothing to restore; the first listed workspace is not chosen in its place')
+  assert.equal(b.view.getSnapshot().workspaces.length, 2, 'the picker still offers the Host\'s workspaces for a manual choice')
 })
