@@ -104,12 +104,20 @@ export type RenderDraftEditor = (props: import('react').HTMLAttributes<HTMLDivEl
     readonly onTextChange: (text: string, fileReferences?: readonly import('./completion.ts').DraftFileReference[]) => void;
     readonly onSelectionChange: () => void;
 }) => ReactNode;
+export type RenderCommandTrigger = (props: {
+    label: string;
+    open: boolean;
+    disabled: boolean;
+    onToggle: () => void;
+    controls?: string | undefined;
+}) => ReactNode;
 export type DraftSlotProps = NewConversationPanelProps & {
     supportsWorkspaceAddAction?: true;
     renderWorkspace?: NativeWorkspaceControl;
     renderDraftPreset?: NativeDraftPreset;
     targetSessionId?: string;
     renderNativeTarget?: NativeTarget;
+    renderCommandTrigger?: RenderCommandTrigger;
     renderDraftEditor?: RenderDraftEditor;
     draftAvailable: boolean;
     children?: ReactNode;
@@ -135,6 +143,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
             owner: {
                 readonly draftAvailable: boolean;
                 readonly renderDraftEditor?: RenderDraftEditor;
+                readonly renderCommandTrigger?: RenderCommandTrigger;
             };
         };
     }

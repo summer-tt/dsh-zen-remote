@@ -3,6 +3,8 @@ import type { NewConversationPanelActions, NewConversationView } from './NewConv
 import type { DraftEditorHandle } from './register.ts';
 export declare function useDraftCompletion(view: NewConversationView, actions: NewConversationPanelActions, editor: RefObject<DraftEditorHandle>, disabled: boolean, legacy: boolean, pickImages?: () => void): {
     readCaret: () => void;
+    toggleCommandMenu: () => void;
+    commandMenuOpen: boolean;
     onKeyDown: (event: KeyboardEvent<HTMLElement>) => boolean;
     onBlur: () => void;
     onCompositionStart: () => void;

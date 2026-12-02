@@ -111,14 +111,20 @@ export function useDraftCompletion(
   const id = useId()
   const composing = useRef(false)
   const pickedWithEnter = useRef(false)
+  const [launcher, setLauncher] = useState<EditorSnapshot | null>(null)
   const [snapshot, setSnapshot] = useState<EditorSnapshot | null>(null)
   const [dismissed, setDismissed] = useState<EditorSnapshot | null>(null)
   const [highlight, setHighlight] = useState<{ request: EditorSnapshot; id: string } | null>(null)
   const [result, setResult] = useState<FileResult | null>(null)
   const [restore, setRestore] = useState<(EditorSnapshot & { readonly keepOpen: boolean }) | null>(null)
-  const active = !disabled && snapshot !== dismissed && snapshot?.text === text
-    && snapshot.generation === generation && snapshot.catalogGeneration === catalogGeneration ? snapshot : null
-  const token = active === null ? null : detectDraftCompletion(active.text, active.caret, view.fileReferences)
+  const launched = !disabled && launcher?.text === text && launcher.generation === generation
+    && launcher.catalogGeneration === catalogGeneration ? launcher : null
+  const active = launched ?? (!disabled && snapshot !== dismissed && snapshot?.text === text
+    && snapshot.generation === generation && snapshot.catalogGeneration === catalogGeneration ? snapshot : null)
+  const token: DraftCompletionToken | null = launched !== null
+    ? { trigger: '/', query: '', quoted: false, position: launched.text.slice(0, launched.caret).trim() === '' ? 'leading' : 'inline',
+      span: { start: launched.caret, end: launched.caret } }
+    : active === null ? null : detectDraftCompletion(active.text, active.caret, view.fileReferences)
   const query = token?.query ?? ''
   const online = target.hostId === LOCAL_HOST || (view.directory.phase === 'ready'
     && view.directory.hosts.find(host => host.hostId === target.hostId)?.status === 'paired')
@@ -126,7 +132,7 @@ export function useDraftCompletion(
   const { fileCandidatesRevision } = view
   const fileRequest = useMemo<FileRequest | null>(() => fileActive === null ? null : { snapshot: fileActive }, [fileActive, fileCandidatesRevision])
   const currentFiles = result?.request === fileRequest ? result?.rows : undefined
-  const skillActive = token?.trigger === '/' && online
+  const skillActive = token?.trigger === '/' && online && (launched === null || target.workspaceId !== undefined)
   const skillRequest = useMemo(() => skillActive ? { generation, catalogGeneration, preset: view.agentPreset } : null,
     [skillActive, generation, catalogGeneration, view.agentPreset])
   const [skillResult, setSkillResult] = useState<{ request: NonNullable<typeof skillRequest>; rows: readonly DraftSkillCandidate[] | null } | null>(null)
@@ -161,6 +167,7 @@ export function useDraftCompletion(
 
   useLayoutEffect(() => {
     if (disabled) setSnapshot(null)
+    setLauncher(null)
   }, [disabled, generation, catalogGeneration])
 
   useLayoutEffect(() => {
@@ -188,7 +195,9 @@ export function useDraftCompletion(
   if (token?.trigger === '/') {
     rows.push(...slashRows(query).map(row => ({ ...row, id: row.name })))
     if (sessionCommands.length > 0) statuses.push(`${words.conversationOnly} · ${sessionCommands.map(row => `/${zh && query !== '' && row.label.includes(query) ? row.label : row.name}`).join(' · ')}`)
-    if (!online || skillRows === null) statuses.push(words.skillsUnavailable)
+    if (skillRequest === null) {
+      if (!online) statuses.push(words.skillsUnavailable)
+    } else if (skillRows === null) statuses.push(words.skillsUnavailable)
     else if (skillRows === undefined) statuses.push(words.skillLoading)
     else {
       const ranked = rankByName(skillRows.filter(skill => !isDraftSkillReserved(skill.name)), query)
@@ -246,6 +255,19 @@ export function useDraftCompletion(
     const next = { text: live.text, caret: live.start, generation, catalogGeneration }
     setSnapshot(previous => sameEditor(previous, next) ? previous : next)
   }
+  const toggleCommandMenu = (): void => {
+    if (disabled) return
+    if (launched !== null) { setLauncher(null); setDismissed(snapshot); return }
+    const handle = editor.current
+    if (handle === null) return
+    handle.focus()
+    const live = handle.read()
+    // A selection belongs to the user. A menu action inserts at its end.
+    const caret = live.end ?? live.text.length
+    handle.select(caret)
+    setLauncher({ text: live.text, caret, generation, catalogGeneration })
+    setHighlight(null)
+  }
   const pick = (row: Row, drill: boolean): boolean => {
     const live = editor.current?.read()
     if (active === null || token === null || composing.current || live?.focused !== true
@@ -262,8 +284,10 @@ export function useDraftCompletion(
       files.sort((a, b) => a.offset - b.offset)
     }
     const fileRevision = row.kind === 'file' || row.kind === 'folder' ? fileCandidatesRevision : undefined
-    if (!actions.onTextChange(next.text, active.generation, active.text, files, fileRevision)) return false
-    setDismissed(active)
+    // Toolbar commands such as File and Model do not rewrite the draft.
+    if (!(launched !== null && action) && !actions.onTextChange(next.text, active.generation, active.text, files, fileRevision)) return false
+    setLauncher(null)
+    setDismissed(snapshot ?? active)
     setRestore({ ...next, generation, catalogGeneration, keepOpen: descent !== undefined })
     if (row.kind === 'model') actions.onOpenModelPicker()
     if (row.kind === 'attach') pickImages?.()
@@ -280,7 +304,8 @@ export function useDraftCompletion(
     }
     if (event.altKey || event.metaKey || event.ctrlKey) return false
     if (event.key === 'Escape' && active !== null && token !== null) {
-      setDismissed(active)
+      setLauncher(null)
+      setDismissed(snapshot ?? active)
       return true
     }
     if (disabled || event.shiftKey) return false
@@ -315,9 +340,11 @@ export function useDraftCompletion(
   const open = token !== null
   return {
     readCaret,
+    toggleCommandMenu,
+    commandMenuOpen: launched !== null,
     onKeyDown,
-    onBlur: () => { composing.current = false; pickedWithEnter.current = false; setSnapshot(null) },
-    onCompositionStart: () => { composing.current = true; setSnapshot(null) },
+    onBlur: () => { composing.current = false; pickedWithEnter.current = false; setSnapshot(null); setLauncher(null) },
+    onCompositionStart: () => { composing.current = true; setSnapshot(null); setLauncher(null) },
     onCompositionEnd: () => { composing.current = false; readCaret() },
     listId: open ? id : undefined,
     activeId: open && activeIndex >= 0 ? optionId(id, activeIndex) : undefined,

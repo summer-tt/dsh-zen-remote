@@ -28,7 +28,7 @@
  * verdict is given whether an image arrives by paste or is restored.
  */
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
-import type { DraftEditorHandle, DraftSlotProps, RenderDraftEditor, NativeDraftPreset, NativeWorkspaceControl, RenderNativeDirectoryBrowser } from './register.ts'
+import type { DraftEditorHandle, DraftSlotProps, RenderCommandTrigger, RenderDraftEditor, NativeDraftPreset, NativeWorkspaceControl, RenderNativeDirectoryBrowser } from './register.ts'
 import { fromVirtual } from '../../virtual-id.js'
 import { NativeRemoteWorkspaceDialog } from './NativeRemoteWorkspaceDialog.tsx'
 import { remoteWorkspaceCopy, type RemoteWorkspaceActions } from './RemoteWorkspaceDialog.tsx'
@@ -37,7 +37,7 @@ import { DraftPermissionPicker, draftPermissionMessage, type DraftPermissionOpti
 import { draftSessionReferenceSpans, type DraftCompletionSession, type DraftFileCandidate, type DraftFileReference } from './completion.ts'
 import {
   Button, IconChevronLeftOutlineRegular, IconChevronRightOutlineRegular, IconCloseFillRegular,
-  IconFolderCloseRegular, IconPlusOutlineRegular, ImageLightbox, Menu, observeComposition, type ImageLightboxLabels, type MenuEntry,
+  IconFolderCloseRegular, IconPlusOutlineMedium, IconPlusOutlineRegular, ImageLightbox, Menu, observeComposition, type ImageLightboxLabels, type MenuEntry,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { DRAFT_IMAGE_LIMIT } from '../../client-data/draft-images.ts'
 import { MAX_DRAFT_IMAGE_BYTES } from '../../upload-limits.ts'
@@ -726,7 +726,7 @@ export function NewConversationTarget({ useView, actions, renderWorkspace, rende
  * Composer for a draft that has no Session binding yet: its text, and the
  * images pasted into it.
  */
-export function NewConversationComposer({ useView, actions, legacy = false, renderDraftEditor }: NewConversationPanelProps & { legacy?: boolean; renderDraftEditor?: RenderDraftEditor }) {
+export function NewConversationComposer({ useView, actions, legacy = false, renderDraftEditor, renderCommandTrigger }: NewConversationPanelProps & { legacy?: boolean; renderDraftEditor?: RenderDraftEditor; renderCommandTrigger?: RenderCommandTrigger }) {
   // One subscription to the whole view: every member is published together
   // as one snapshot, so selecting members separately would gain nothing.
   const view = useView(member => member)
@@ -786,8 +786,6 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
    * message at all. Text-only pending requests are included for that reason.
    */
   const pasteLocked = locked || pending
-  const [attachmentMenu, setAttachmentMenu] = useState(false)
-  useEffect(() => { setAttachmentMenu(false) }, [target.generation])
   const pickImages = pasteLocked || view.imageSubmitUnavailable === true ? undefined : () => {
     imagePickerTarget.current = target.generation
     imagePicker.current?.click()
@@ -796,6 +794,13 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
   const localAction = bareModel || bareFile
   const block = localAction ? null : submitBlock(view)
   const completion = useDraftCompletion(view, actions, editor, pasteLocked, legacy, pickImages)
+  const commandTrigger = {
+    label: copy.title === '新会话' ? '命令' : 'Commands',
+    open: completion.commandMenuOpen,
+    disabled: pasteLocked,
+    onToggle: completion.toggleCommandMenu,
+    controls: completion.commandMenuOpen ? completion.listId : undefined,
+  }
   /**
    * The visible images cannot be REMOVED while the frozen request carried
    * images: that retry resends the images it froze, and an edit here would
@@ -972,14 +977,12 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
 
         <footer className="zr-newc-footer">
           <div className="zr-newc-footerTools">
-            {target.hostId !== LOCAL_HOST && <Menu open={attachmentMenu && pickImages !== undefined} portal side="top"
-              items={[{ id: 'image', label: copy.title === '新会话' ? '添加图片' : 'Add images' }]}
-              onClose={() => setAttachmentMenu(false)} onSelect={() => { setAttachmentMenu(false); pickImages?.() }}
-              anchor={<button type="button" className="zr-newc-attach" aria-label={copy.ariaOpenFiles} aria-haspopup="menu"
-                aria-expanded={attachmentMenu && pickImages !== undefined} disabled={pickImages === undefined}
-                onMouseDown={event => event.preventDefault()} onClick={() => setAttachmentMenu(open => !open)}>
-                <IconPlusOutlineRegular size={14} />
-              </button>} />}
+            {target.hostId !== LOCAL_HOST && (renderCommandTrigger?.(commandTrigger) ?? <button type="button" className="zr-newc-attach"
+              aria-label={commandTrigger.label} aria-haspopup="listbox"
+              aria-expanded={commandTrigger.open} aria-controls={commandTrigger.controls}
+              disabled={commandTrigger.disabled} onMouseDown={event => event.preventDefault()} onClick={commandTrigger.onToggle}>
+              <IconPlusOutlineMedium size={14} />
+            </button>)}
 
             {target.hostId !== LOCAL_HOST && actions.onSelectPermission !== undefined && (
               <DraftPermissionPicker key={target.hostId} options={view.permissionOptions ?? []} value={view.permissionPreset}
