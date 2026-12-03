@@ -122,6 +122,8 @@ export interface RelayHandlerOptions {
     getHistoryWindowService?: () => object | undefined;
     /** Whether the current SessionController enforces an exact turn on prompt admission. */
     supportsExpectedPromptTurn?: () => boolean;
+    /** Whether the current SessionController implements the advanced queue RPC. */
+    supportsQueueActions?: () => boolean;
     /** Whether the Host has the native command runtime needed by detached compact.
      *  Authenticated callers are peers (`peer:<nodeId>`) and paired desktop
      *  devices alike: the admission below only requires a device id plus this

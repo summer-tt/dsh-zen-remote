@@ -8,19 +8,13 @@
  *   re-encoding must reproduce the URI byte for byte);
  * - the SCAN RULE — which texts of one relayed call DSH would inject
  *   through. `prepareDirectMessages` parses the text blocks of EVERY
- *   user-sourced message wherever the message came from, and three wire
- *   paths put remote text into such a message: the prompt content
- *   (`session/prompt`, `subagents/prompt`), a queue edit — the edit
- *   REPLACES the queued user message's content verbatim (RT
- *   dsh-api-session-controller updateQueue) — and a slash command's raw
- *   input, which handlers steer in as a fresh user message (`/plan <text>`
- *   does exactly that, RT dsh-plan-mode). So the rule reads:
+ *   user-sourced message, including prompts, replacement content from a
+ *   queue edit, and raw slash-command input that a handler steers as a new
+ *   user message (`/plan <text>` in dsh-plan-mode). The rule reads:
  *
  *     `session/prompt` / `subagents/prompt` → the text blocks of
  *       `request.content`;
- *     `session/updateQueue` → when `request.action.kind === 'edit'`, the
- *       text blocks of `request.action.content` (steer/remove carry no
- *       content the host would inject);
+ *     `session/updateQueue` (`edit`) → the text blocks of `request.action.content`;
  *     `commands/execute` → EVERY string in the arguments, recursively —
  *       the injection surface is whatever the command's handler does with
  *       the line, so the scan does not depend on the argument field name.
@@ -47,6 +41,8 @@ export declare function encodeSessionReferenceUri(sessionId: string): string;
  * can never inject anything and needs no guarding.
  */
 export declare function decodeSessionReferenceUri(uri: string): string | undefined;
+/** Rewrite canonical reference IDs while preserving surrounding text and mention labels. */
+export declare function mapSessionReferenceIds(text: string, mapId: (id: string) => string | undefined): string;
 /**
  * Apply `visit` to EVERY text of one call the host would inject through —
  * the scan rule above, in one place. The args are mutated IN PLACE where

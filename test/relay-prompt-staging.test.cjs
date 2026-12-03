@@ -6,6 +6,7 @@ const { createRelayClient } = require('../lib/relay-client.js')
 const { createRelayPool } = require('../lib/relay-pool.js')
 const { installIntercept } = require('../lib/intercept.js')
 const { toVirtual } = require('../lib/virtual-id.js')
+const { encodeSessionReferenceUri } = require('../lib/session-reference.js')
 const { pairDesktop } = require('./util.cjs')
 const { createE2eHarness, makeLocalGate, LocalEventsGateway, waitFor, collectFrames, fakeClock } = require('./helpers/relay-e2e-harness.cjs')
 
@@ -25,7 +26,7 @@ async function openBrowser(t, env, transformResponse) {
   const fetchImpl = async (url, init) => {
     if (new URL(url).pathname.endsWith('/invoke')) {
       const body = JSON.parse(init.body)
-      if (body.namespace === 'session' && body.method === 'prompt') calls.push(body)
+      if (body.namespace === 'session' && ['prompt', 'promptQueueEdit', 'updateQueueCompatible'].includes(body.method)) calls.push(body)
     }
     const response = await fetch(url, init)
     return transformResponse === undefined ? response : transformResponse(url, init, response)
@@ -56,14 +57,23 @@ async function openBrowser(t, env, transformResponse) {
   await waitFor(() => findRoute() !== undefined)
   const route = findRoute()
   const prompt = (fields, caller = peer, signal) => gateway.rpcBridge('session/prompt', { args: { request: promptRequest(toVirtual(info.serverId, 'session-a'), fields) } }, signal, caller)
-  return { calls, client, events, frames, prompt, route }
+  const updateQueue = (action, { routeEpoch = route.routeEpoch, target = 'session-a', caller = peer } = {}) => {
+    const sessionId = toVirtual(info.serverId, target)
+    return gateway.rpcBridge('session/updateQueueAdvanced', {
+      args: { request: { sessionId, itemId: 'queue-a', queueRouteEpoch: routeEpoch, action } },
+    }, undefined, caller)
+  }
+  const readAttachment = (sessionId, attachment) => gateway.rpcBridge('session/attachment', {
+    args: { request: { sessionId: toVirtual(info.serverId, sessionId), attachment } },
+  }, undefined, peer)
+  return { calls, client, events, frames, prompt, readAttachment, route, updateQueue }
 }
 
 test('staged Queue and Steer carry the active Host event leg and preserve the strict turn', async (t) => {
   const service = {}
   const env = await harness.boot({
     shared: ['session-a'], getHistoryWindowService: () => service,
-    supportsExpectedPromptTurn: () => true, invoke: () => accepted,
+    supportsExpectedPromptTurn: () => true, supportsQueueActions: () => true, invoke: () => accepted,
   })
   const browser = await openBrowser(t, env)
   const { routeEpoch } = browser.route
@@ -89,6 +99,12 @@ test('staged Queue and Steer carry the active Host event leg and preserve the st
   assert.deepEqual(queueWire.args.request, promptRequest('session-a'))
   assert.deepEqual(steerWire.args.request, promptRequest('session-a', { mode: 'steer', expectedTurn }))
   assert.deepEqual(promptCalls(env).map(call => call.args), [queueWire.args, steerWire.args])
+
+  assert.deepEqual(await browser.prompt({ ...steer, queueEditDelivery: 'send' }), { ok: true, value: accepted })
+  const queueEditWire = browser.calls.at(-1)
+  assert.equal(queueEditWire.method, 'promptQueueEdit')
+  assert.equal(queueEditWire.historyEventLeg, steerWire.historyEventLeg)
+  assert.deepEqual(promptCalls(env).at(-1).args.request, promptRequest('session-a', { mode: 'steer', expectedTurn, queueEditDelivery: 'send' }))
 })
 
 test('a verified history route without a Host share epoch refuses staging before fetch', async (t) => {
@@ -182,18 +198,168 @@ test('staged acknowledgements and transport aborts keep their outcome after the 
   assert.deepEqual(await acknowledged, { ok: true, value: accepted })
 })
 
-test('relay info refresh accepts only literal true and clears a disappeared capability', async (t) => {
+test('advanced queue uses the active owner route and round-trips ordered text and images', async (t) => {
+  const service = {}
+  const enc = encodeSessionReferenceUri
+  const text = (id) => ({ type: 'text', text: `  @[A\\] B](${enc(id)}) then ${enc(id)}.  ` })
+  const attachment = { attachmentId: 'synthetic-attachment', mediaType: 'image/png', bytes: 3, width: 1, height: 1 }
+  const image = { type: 'image', attachment }
+  const editContent = [text('session-b'), image, { type: 'text', text: '  unchanged  ' }]
+  const editReceipt = { ...accepted, queueRevision: 4 }
+  const env = await harness.boot({
+    shared: ['session-a', 'session-b'], getHistoryWindowService: () => service,
+    supportsQueueActions: () => true,
+    invoke: (call) => {
+      if (call.method === 'attachment') return { attachment, data: 'Zm9v' }
+      return call.args.request?.action?.kind === 'transferEdit' ? { ...editReceipt, editContent } : accepted
+    },
+  })
+  const browser = await openBrowser(t, env)
+  const virtual = (id) => toVirtual(browser.client.handshakeInfo.serverId, id)
+  assert.equal(browser.client.handshakeInfo.queueActionsVersion, 2)
+  assert.equal(browser.route.queueActionsVersion, 2)
+  assert.equal(browser.route.supportsExpectedPromptTurn, undefined)
+  const transfer = { kind: 'transferEdit', transferId: '2ca2b35d-3da5-49d2-a2b6-1a337a17cb06', expectedQueueRevision: 3 }
+  assert.equal((await browser.updateQueue(transfer, { routeEpoch: 'stale' })).error.code, 'queue-route-mismatch')
+  assert.equal((await browser.updateQueue(transfer, { caller: { principal: { kind: 'owner' } } })).error.code, 'queue-route-mismatch')
+  assert.deepEqual(browser.calls, [])
+
+  const edit = await browser.updateQueue(transfer)
+  assert.deepEqual(edit, { ok: true, value: { ...editReceipt, editContent: [text(virtual('session-b')), image, editContent[2]] } })
+  const receiptOnly = { ...transfer, receiptOnly: true }
+  assert.deepEqual(await browser.updateQueue(receiptOnly), edit)
+  const firstWire = browser.calls[0]
+  assert.equal(firstWire.method, 'updateQueueCompatible')
+  assert.match(firstWire.historyEventLeg, /^[a-f0-9]{32}$/u)
+  assert.deepEqual(firstWire.args.request, { sessionId: 'session-a', itemId: 'queue-a', action: transfer })
+  const move = { kind: 'move', anchorItemId: 'queue-b', position: 'before', expectedQueueRevision: 4 }
+  assert.deepEqual(await browser.updateQueue(move), { ok: true, value: accepted })
+  const routed = env.invokeCalls.filter(call => call.method === 'updateQueueAdvanced').map(call => call.args.request)
+  assert.deepEqual(routed.map(request => request.action), [transfer, receiptOnly, move])
+  assert.ok(routed.every(request => request.sessionId === 'session-a' && request.itemId === 'queue-a' && !('queueRouteEpoch' in request)))
+  const read = await browser.readAttachment('session-a', edit.value.editContent[1].attachment)
+  assert.deepEqual(read, { ok: true, value: { attachment, data: 'Zm9v' } })
+  assert.equal((await browser.readAttachment('secret', attachment)).error.code, 'not-shared')
+  assert.equal(env.invokeCalls.filter(call => call.method === 'attachment').length, 1)
+
+  const inline = { type: 'image', mediaType: 'image/png', data: read.value.data }
+  const send = (id) => ({ queueEditDelivery: 'send', expectedRouteEpoch: browser.route.routeEpoch, content: [inline, text(id), editContent[2]] })
+  const check = { queueEditDelivery: 'check', expectedRouteEpoch: browser.route.routeEpoch, content: [{ type: 'text', text: '' }] }
+  const foreignServer = browser.client.handshakeInfo.serverId === '00000000' ? 'ffffffff' : '00000000'
+  assert.equal((await browser.prompt(send('session-b'))).error.code, 'remote-unsupported')
+  assert.equal((await browser.prompt(send(toVirtual(foreignServer, 'session-b')))).error.code, 'remote-unsupported')
+  assert.equal((await browser.prompt({ ...check, expectedRouteEpoch: 'stale' })).error.code, 'queue-route-mismatch')
+  assert.equal((await browser.prompt(check, { principal: { kind: 'owner' } })).error.code, 'queue-route-mismatch')
+  assert.equal((await browser.prompt({ ...check, expectedRouteEpoch: undefined })).error.code, 'queue-route-mismatch')
+  assert.deepEqual(browser.calls.filter(call => call.method === 'promptQueueEdit'), [])
+  assert.equal((await browser.prompt(send(virtual('secret')))).error.code, 'not-shared')
+  for (const request of [send(virtual('session-b')), check]) {
+    assert.deepEqual(await browser.prompt(request), { ok: true, value: accepted })
+    assert.equal(browser.calls.at(-1).historyEventLeg, firstWire.historyEventLeg)
+    assert.equal(browser.calls.at(-1).method, 'promptQueueEdit')
+  }
+  const { expectedRouteEpoch: _, ...expectedSend } = send('session-b')
+  assert.deepEqual(promptCalls(env).map(call => call.args.request), [
+    promptRequest('session-a', expectedSend),
+    promptRequest('session-a', { queueEditDelivery: 'check', content: [{ type: 'text', text: '' }] }),
+  ])
+  assert.equal((await browser.prompt({ ...send(virtual('session-b')), mode: 'steer', expectedTurn })).error.code, 'expected-turn-unsupported')
+})
+
+test('advanced queue authorization checks the live Core capability and the paired device', async (t) => {
+  const service = {}
+  let capable = false
+  const env = await harness.boot({
+    shared: ['session-a', 'session-b'], getHistoryWindowService: () => service,
+    supportsQueueActions: () => capable, invoke: () => accepted,
+  })
+  const browser = await openBrowser(t, env)
+  const action = { kind: 'move', anchorItemId: 'queue-b', position: 'after', expectedQueueRevision: 0 }
+  assert.equal(browser.route.queueActionsVersion, undefined, 'older Core still serves history but advertises no queue capability')
+  assert.equal((await browser.updateQueue(action)).error.code, 'queue-actions-unsupported')
+  assert.equal((await browser.prompt({ queueEditDelivery: 'check', expectedRouteEpoch: browser.route.routeEpoch, content: [{ type: 'text', text: '' }] })).error.code, 'queue-actions-unsupported')
+  assert.deepEqual(browser.calls, [])
+  const legacyRequest = { request: { sessionId: 'session-a', itemId: 'queue-a', action: { kind: 'edit', content: [{ type: 'text', text: 'legacy edit' }] } } }
+  assert.deepEqual(await env.client.invoke('session', 'updateQueue', legacyRequest), accepted)
+
+  const events = env.client.openStream('$zr', 'events', {}, browser.events.signal, { historyEvents: true })[Symbol.asyncIterator]()
+  const [ready] = await collectFrames(events, 1)
+  assert.equal(ready.type, 'history-ready')
+  const invoke = (client, leg, fields = {}) => client.invoke('session', 'updateQueueCompatible', {
+    request: { sessionId: 'session-a', itemId: 'queue-a', action, ...fields },
+  }, undefined, leg)
+  const check = (client, leg, fields) => client.invoke('session', 'promptQueueEdit', {
+    request: promptRequest('session-a', { queueEditDelivery: 'check', content: [{ type: 'text', text: '' }], ...fields }),
+  }, undefined, leg)
+  await assert.rejects(invoke(env.client, ready.leg), { code: 'queue-actions-unsupported' })
+  await assert.rejects(check(env.client, ready.leg), { code: 'queue-actions-unsupported' })
+  capable = true
+  await assert.rejects(invoke(env.client), { code: 'queue-route-mismatch' })
+  const other = await pairDesktop(env.gwPort, 'other synthetic queue device')
+  const otherClient = env.tunedClient({ getToken: () => other.token })
+  await assert.rejects(invoke(otherClient, ready.leg), { code: 'queue-route-mismatch' })
+  await assert.rejects(check(otherClient, ready.leg), { code: 'queue-route-mismatch' })
+  await assert.rejects(check(env.client), { code: 'queue-route-mismatch' })
+  await assert.rejects(check(env.client, ready.leg, { queueEditDelivery: 'invalid' }), { code: 'bad-request' })
+  await assert.rejects(env.client.invoke('session', 'prompt', { request: promptRequest('session-a', { queueEditDelivery: 'check' }) }, undefined, ready.leg), { code: 'bad-request' })
+  await assert.rejects(env.client.invoke('session', 'updateQueueAdvanced', { request: { sessionId: 'session-a', itemId: 'queue-a', action } }, undefined, ready.leg), { code: 'forbidden-method' })
+  await assert.rejects(invoke(env.client, ready.leg, { queueRouteEpoch: 'browser-epoch' }), { code: 'bad-request' })
+  await assert.rejects(invoke(env.client, ready.leg, { action: { kind: 'beginEdit' } }), { code: 'bad-request' })
+  await assert.rejects(invoke(env.client, ready.leg, { sessionId: 'secret' }), { code: 'not-shared' })
+  assert.equal(env.invokeCalls.filter(call => call.method === 'updateQueueAdvanced').length, 0)
+  assert.deepEqual(await invoke(env.client, ready.leg), accepted)
+  env.store.unshare('session-b', 'manual')
+  const shareChanged = (await collectFrames(events, 2)).find(frame => frame.type === 'history-unshared')
+  assert.ok(shareChanged)
+  await assert.rejects(invoke(env.client, ready.leg), { code: 'queue-route-mismatch' })
+  await assert.rejects(check(env.client, ready.leg), { code: 'queue-route-mismatch' })
+  assert.deepEqual(await invoke(env.client, shareChanged.leg), accepted)
+  assert.deepEqual(await check(env.client, shareChanged.leg), accepted)
+})
+
+test('a version-one relay keeps legacy prompt behavior and refuses new queue requests locally', async (t) => {
+  const service = {}
+  const env = await harness.boot({
+    shared: ['session-a'], getHistoryWindowService: () => service,
+    supportsExpectedPromptTurn: () => true, supportsQueueActions: () => true, invoke: () => accepted,
+  })
+  const advertiseVersionOne = async (url, _init, response) => {
+    if (!new URL(url).pathname.endsWith('/handshake')) return response
+    return Response.json({ ...await response.json(), queueActionsVersion: 1 })
+  }
+  const browser = await openBrowser(t, env, advertiseVersionOne)
+  const route = browser.route
+  const action = { kind: 'move', anchorItemId: 'queue-b', position: 'after', expectedQueueRevision: 0 }
+  assert.equal(route.queueActionsVersion, undefined)
+  assert.equal((await browser.updateQueue(action)).error.code, 'queue-actions-unsupported')
+  for (const queueEditDelivery of ['send', 'check']) {
+    const result = await browser.prompt({ queueEditDelivery, expectedRouteEpoch: route.routeEpoch })
+    assert.equal(result.error.code, 'queue-actions-unsupported')
+  }
+  assert.deepEqual(browser.calls, [])
+  assert.deepEqual(await browser.prompt({ expectedRouteEpoch: route.routeEpoch }), { ok: true, value: accepted })
+  assert.deepEqual(browser.calls.map(call => call.method), ['prompt'])
+})
+
+test('relay info refresh accepts only supported capability values and clears them when absent', async (t) => {
   const clock = fakeClock()
   let capability = true
+  let queueVersion = 2
   const client = createRelayClient({
     getServerUrl: () => 'http://synthetic-relay.invalid', getToken: () => 'test-token',
     clock, infoRefreshMs: 100,
-    fetchImpl: async () => Response.json({ ok: true, relayProtocol: 1, supportsExpectedPromptTurn: capability }),
+    fetchImpl: async () => Response.json({
+      ok: true, relayProtocol: 1, supportsExpectedPromptTurn: capability, queueActionsVersion: queueVersion,
+    }),
   })
   t.after(() => client.stop())
-  assert.equal((await client.connect()).supportsExpectedPromptTurn, true)
+  const info = await client.connect()
+  assert.equal(info.supportsExpectedPromptTurn, true)
+  assert.equal(info.queueActionsVersion, 2)
   capability = 'true'
+  queueVersion = 1
   clock.advance(100)
   await waitFor(() => !Object.hasOwn(client.handshakeInfo, 'supportsExpectedPromptTurn'))
+  assert.equal(Object.hasOwn(client.handshakeInfo, 'queueActionsVersion'), false)
   assert.equal(client.state, 'online')
 })

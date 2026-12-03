@@ -1548,6 +1548,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             const controller = proxy?.[symbols.original] as { supportsExpectedPromptTurn?: unknown } | undefined
             return controller?.supportsExpectedPromptTurn === true
           },
+          supportsQueueActions() {
+            const proxy = relayCtx.reflect.get('sessionController') as Record<PropertyKey, unknown> | undefined
+            const controller = proxy?.[symbols.original] as { queueActionsVersion?: unknown } | undefined
+            return controller?.queueActionsVersion === 2
+          },
           supportsAsyncCompact() {
             const commands = relayCtx.reflect.get('commands') as { execute?: unknown } | undefined
             return typeof commands?.execute === 'function'

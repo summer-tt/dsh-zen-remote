@@ -249,6 +249,20 @@ test('a call without virtual ids reaches the original method untouched', async (
   handle.uninstall()
 })
 
+test('advanced queue for a native session uses the local gateway without a relay epoch', async (t) => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const { handle } = install(gateway, relay)
+  t.after(() => handle.uninstall())
+  const endpoint = 'session/updateQueueAdvanced'
+  const action = { kind: 'transferEdit', transferId: '2ca2b35d-3da5-49d2-a2b6-1a337a17cb06', expectedQueueRevision: 1 }
+  const payload = { args: { request: { sessionId: LOCAL_ID, itemId: 'item', action } } }
+  const result = await gateway.rpcBridge(endpoint, payload, undefined, gateway.operatorPeer())
+  assert.deepEqual(result, { ok: true, value: { endpoint } })
+  assert.equal(gateway.rpcCalls[0].payload, payload)
+  assert.deepEqual(relay.invokes, [])
+})
+
 test('a non-global stream without virtual ids passes through verbatim, uplink included', async () => {
   const frames = [{ type: 'rows', jobs: [] }, { type: 'order', workspaceIds: [] }]
   const gateway = new FakeTypertGateway({ stream: { 'job/list': frames } })
@@ -594,7 +608,9 @@ test('CLIENT_METHOD_FIELDS and OPTIONAL_CLIENT_METHOD_FIELDS match RELAY_METHODS
     }
   }
   assert.ok(Object.keys(serverTable).length >= 20, `the regex still finds the server table (${Object.keys(serverTable).length} entries)`)
-  assert.deepEqual(CLIENT_METHOD_FIELDS, serverTable)
+  const { 'session/promptQueueEdit': queueEditPrompt, 'session/updateQueueCompatible': compatibleQueue, ...ordinaryEndpoints } = serverTable
+  assert.deepEqual(queueEditPrompt, CLIENT_METHOD_FIELDS['session/prompt'])
+  assert.deepEqual(CLIENT_METHOD_FIELDS, { ...ordinaryEndpoints, 'session/updateQueueAdvanced': compatibleQueue })
   assert.deepEqual(OPTIONAL_CLIENT_METHOD_FIELDS, serverOptionalTable)
   assert.deepEqual(serverOptionalTable['subagents/prompt'], ['request.parentSessionId'])
   assert.deepEqual(serverOptionalTable['workspace/insertSessionBefore'], ['request.beforeSessionId'])

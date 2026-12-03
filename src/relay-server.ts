@@ -298,6 +298,8 @@ export interface RelayHandlerOptions {
   getHistoryWindowService?: () => object | undefined
   /** Whether the current SessionController enforces an exact turn on prompt admission. */
   supportsExpectedPromptTurn?: () => boolean
+  /** Whether the current SessionController implements the advanced queue RPC. */
+  supportsQueueActions?: () => boolean
   /** Whether the Host has the native command runtime needed by detached compact.
    *  Authenticated callers are peers (`peer:<nodeId>`) and paired desktop
    *  devices alike: the admission below only requires a device id plus this
@@ -1847,6 +1849,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       // mean server-too-old on the client.
       const deviceHeader = headerValue(req, 'x-zen-remote-device') ?? ''
       const ordinaryDevice = deviceHeader !== '' && !deviceHeader.startsWith('peer:')
+      const verifiedHistory = ordinaryDevice && options.getHistoryWindowService?.() !== undefined
       let plugins: Record<string, ServerPluginEntry> = {}
       try {
         plugins = serverInfo.plugins?.(deviceHeader) ?? {}
@@ -1863,8 +1866,9 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         ...(options.describeDraftPermissions === undefined ? {} : { supportsDraftPermissions: true }),
         ...(options.describeDraftModelControls === undefined ? {} : { supportsDraftModelControls: true }),
         ...(options.supportsWorkspaceAdd?.() === true ? { supportsWorkspaceAdd: true } : {}),
-        ...(ordinaryDevice && options.getHistoryWindowService?.() !== undefined ? { supportsVerifiedHistoryWindow: true } : {}),
+        ...(verifiedHistory ? { supportsVerifiedHistoryWindow: true } : {}),
         ...(ordinaryDevice && options.supportsExpectedPromptTurn?.() === true ? { supportsExpectedPromptTurn: true } : {}),
+        ...(verifiedHistory && options.supportsQueueActions?.() === true ? { queueActionsVersion: 2 } : {}),
         // Async compact is gated on ANY authenticated device, peers included:
         // the admission below keeps the share check, so `peer:<nodeId>` gets
         // the same capability a paired desktop does (see supportsAsyncCompact).
@@ -2008,13 +2012,31 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
         return
       }
-      const isPrompt = namespace === 'session' && method === 'prompt'
+      const queueEditDelivery = namespace === 'session' && method === 'promptQueueEdit'
+      const isPrompt = queueEditDelivery || (namespace === 'session' && method === 'prompt')
       const promptRequest = isPrompt && isPlainObject(args) && isPlainObject(args.request) ? args.request : undefined
       if (promptRequest?.expectedRouteEpoch !== undefined) {
         responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
         return
       }
-      const stagedPrompt = isPrompt && (body.historyEventLeg !== undefined || promptRequest?.expectedTurn !== undefined)
+      if (queueEditDelivery
+        ? promptRequest?.queueEditDelivery !== 'send' && promptRequest?.queueEditDelivery !== 'check'
+        : promptRequest !== undefined && 'queueEditDelivery' in promptRequest) {
+        responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
+        return
+      }
+      const stagedPrompt = isPrompt && (promptRequest?.expectedTurn !== undefined || (!queueEditDelivery && body.historyEventLeg !== undefined))
+      const advancedQueue = namespace === 'session' && method === 'updateQueueCompatible'
+      const hostMethod = queueEditDelivery ? 'prompt' : advancedQueue ? 'updateQueueAdvanced' : method
+      if (advancedQueue) {
+        const request = isPlainObject(args) && isPlainObject(args.request) ? args.request : undefined
+        const action = request?.action
+        if (request === undefined || 'queueRouteEpoch' in request || !isPlainObject(action) ||
+          (action.kind !== 'move' && action.kind !== 'transferEdit')) {
+          responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
+          return
+        }
+      }
       const isDraftSubmission = namespace === 'session' && method === 'createWithFirstMessage'
       const isDraftPermissions = namespace === 'session' && method === DRAFT_PERMISSION_CATALOG
       const isDraftFileCandidates = namespace === 'session' && method === DRAFT_FILE_CANDIDATES_METHOD
@@ -2274,21 +2296,24 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
               : {}),
           }
         }
+        if (advancedQueue || queueEditDelivery) {
+          hangUp.signal.throwIfAborted()
+          if (device === '' || device.startsWith('peer:') || currentHistoryLeg(device, body.historyEventLeg) === undefined) {
+            responseJson(res, 403, { ok: false, error: { code: 'queue-route-mismatch' } })
+            return
+          }
+          if (options.supportsQueueActions?.() !== true) {
+            responseJson(res, 409, { ok: false, error: { code: 'queue-actions-unsupported' } })
+            return
+          }
+        }
         // T41a-fix: a canonical `dsh-session:` address in an injectable text
         // makes DSH inject the referenced session's content with no access
         // check of its own (dsh-session-reference prepareDirectMessages →
-        // readSurface). Every referenced session must pass the share table
-        // before the call is forwarded — the prompt-text sibling of the
-        // job/kill ownership probe above. T41a-fix2 closed the two bypasses
-        // the prompt-only scan left: a queue EDIT replaces a queued USER
-        // message's content verbatim (RT dsh-api-session-controller
-        // updateQueue), and a slash command's raw input is steered in as a
-        // USER message by its handler (`/plan <text>` does exactly that, RT
-        // dsh-plan-mode) — both are parsed at the next turn start, exactly
-        // like prompt text. WHERE the injectable texts live is the shared
-        // rule (session-reference.ts), the same one the sub-client rewrites
-        // by; everything else in the arguments is not parsed by the host.
-        if (referencedSessionIds(namespace, method, args).some((id) => !isAccessible(id))) {
+        // readSurface). Enforce sharing for references in prompts, queue edit
+        // content, and slash-command input. The sub-client rewrites
+        // the same fields using the shared rule in session-reference.ts.
+        if (referencedSessionIds(namespace, hostMethod, args).some((id) => !isAccessible(id))) {
           responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
           return
         }
@@ -2297,7 +2322,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         const catalogForSession = namespace === 'session' && method === 'modelCatalogForSession'
         const invocation = withPeer({
           namespace,
-          method: catalogForSession ? 'modelCatalog' : method,
+          method: catalogForSession ? 'modelCatalog' : hostMethod,
           args: catalogForSession ? {} : args,
           signal: hangUp.signal,
         }, options.getPeer)

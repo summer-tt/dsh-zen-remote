@@ -238,6 +238,7 @@ export interface RelayHandshake {
   supportsWorkspaceAdd?: true
   supportsVerifiedHistoryWindow?: true
   supportsExpectedPromptTurn?: true
+  queueActionsVersion?: 2
   supportsAsyncCompact?: true
   /**
    * The SERVER's record of THIS device's name (T59) — what the pairing
@@ -1284,14 +1285,22 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     if (supportsVerifiedHistoryWindow !== previous.supportsVerifiedHistoryWindow) changed = true
     const supportsExpectedPromptTurn = payload.supportsExpectedPromptTurn === true ? true : undefined
     if (supportsExpectedPromptTurn !== previous.supportsExpectedPromptTurn) changed = true
+    const queueActionsVersion = payload.queueActionsVersion === 2 ? 2 : undefined
+    if (queueActionsVersion !== previous.queueActionsVersion) changed = true
     const supportsAsyncCompact = payload.supportsAsyncCompact === true ? true : undefined
     if (supportsAsyncCompact !== previous.supportsAsyncCompact) changed = true
     if (!changed) return
-    const { supportsExpectedPromptTurn: _previousPromptSupport, supportsAsyncCompact: _previousCompactSupport, ...previousInfo } = previous
+    const {
+      supportsExpectedPromptTurn: _previousPromptSupport,
+      queueActionsVersion: _previousQueueVersion,
+      supportsAsyncCompact: _previousCompactSupport,
+      ...previousInfo
+    } = previous
     handshakeInfo = {
       ...previousInfo,
       supportsVerifiedHistoryWindow,
       ...(supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
+      ...(queueActionsVersion === 2 ? { queueActionsVersion } : {}),
       ...(supportsAsyncCompact === true ? { supportsAsyncCompact: true } : {}),
       serverName,
       ...(deviceName !== undefined ? { deviceName } : {}),
@@ -1673,6 +1682,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         ...(payload.supportsWorkspaceAdd === true ? { supportsWorkspaceAdd: true } : {}),
         ...(payload.supportsVerifiedHistoryWindow === true ? { supportsVerifiedHistoryWindow: true } : {}),
         ...(payload.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
+        ...(payload.queueActionsVersion === 2 ? { queueActionsVersion: 2 } : {}),
         ...(payload.supportsAsyncCompact === true ? { supportsAsyncCompact: true } : {}),
         // T59: the gateway's record of THIS device's name, when the server
         // speaks the field at all (an older server omits it and the client
@@ -1850,7 +1860,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
 
   async function invoke(namespace: string, method: string, args: unknown, signal?: AbortSignal, historyEventLeg?: string): Promise<unknown> {
     const creds = requireCredentials()
-    // historyEventLeg is relay metadata for verified reads and staged prompts.
+    // historyEventLeg authorizes verified reads, staged prompts, and queue edits.
     // One serialization, two uses: the body on the wire and the size the
     // round-trip budget scales with. The timeout deliberately does NOT move
     // the connection state — a slow prompt is a slow call, not a dead link.

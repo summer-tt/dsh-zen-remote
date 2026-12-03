@@ -173,6 +173,7 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'session/rename': ['request.sessionId'],
   'session/selectModel': ['request.sessionId'],
   'session/updateQueue': ['request.sessionId'],
+  'session/updateQueueAdvanced': ['request.sessionId'],
   'session/attachment': ['request.sessionId'],
   // session/* — creation and forking (T31): a create is spotted by its VIRTUAL
   // workspace id and forwarded with that id restored; the client never lets a
@@ -522,6 +523,8 @@ const INTERCEPT_COPY = {
   zh: {
     writeOffline: '服务端离线，远程会话暂时只读',
     promptRouteMismatch: '远程会话的发送路由已变化，消息尚未提交',
+    queueRouteMismatch: '远程队列的写入路由已变化，操作尚未提交',
+    queueActionsUnsupported: '服务端暂不支持队列移动和图文编辑',
     expectedTurnUnsupported: '服务端无法验证待发送消息的目标回合',
     closed: '远程已关闭',
     notConnected: '尚未连接到服务端',
@@ -541,6 +544,8 @@ const INTERCEPT_COPY = {
   en: {
     writeOffline: 'Server offline — remote session is temporarily read-only',
     promptRouteMismatch: 'The remote prompt route changed before submission',
+    queueRouteMismatch: 'The remote queue route changed before submission',
+    queueActionsUnsupported: 'The server does not support moving or editing queue items with attachments',
     expectedTurnUnsupported: 'The server cannot verify the turn for a staged prompt',
     closed: 'Remote closed',
     notConnected: 'Not connected to the server yet',
@@ -1300,6 +1305,9 @@ function restoreRegisteredFields(fields: readonly SessionField[], args: unknown)
  *   carry terminal ids, attachment ids and controller ids — client-side
  *   identity, never session ids — so all three T41a streams pass through
  *   `rewriteFrame` untouched.
+ * - `session/updateQueueAdvanced` virtualizes reference URIs in the original
+ *   queued text returned by transferEdit. Image attachment references stay scoped
+ *   to the original Host and are read through the same session's attachment RPC.
  * - everything else in the table (`session/prompt|cancel|rename|updateQueue|
  *   attachment`, `job/kill`, `skills/list`, `schedule/list`, `subagents/prompt`
  *   (`{messageId}`), `subagents/interruptByParent` / `subagents/interruptByUser` (`{accepted}`),
@@ -1340,10 +1348,10 @@ function mapStrings(value: unknown, map: (id: string) => string): unknown {
 // (relay-server.ts), so where a reference can hide is decided in exactly
 // one place.
 import {
-  SESSION_REFERENCE_URI,
   decodeSessionReferenceUri,
   encodeSessionReferenceUri,
   mapReferenceTexts,
+  mapSessionReferenceIds,
 } from './session-reference.js'
 
 /**
@@ -1384,35 +1392,12 @@ function restoreSessionReferences(
   serverId: string,
 ): { args: unknown; ok: boolean } {
   let ok = true
-  const mapped = mapReferenceTexts(namespace, method, args, (text) => {
-    const pieces: string[] = []
-    let last = 0
-    let changed = false
-    for (const match of text.matchAll(SESSION_REFERENCE_URI)) {
-      const uri = match[1] ?? match[2]
-      const start = match.index ?? 0
-      pieces.push(text.slice(last, start))
-      const id = uri === undefined ? undefined : decodeSessionReferenceUri(uri)
-      if (uri === undefined || id === undefined) {
-        // Not a reference the host would accept either — pass through.
-        pieces.push(match[0])
-      } else {
-        const parts = fromVirtual(id)
-        if (parts === undefined || parts.serverId !== serverId) {
-          ok = false
-          pieces.push(match[0])
-        } else {
-          changed = true
-          const restored = uri === match[0] ? encodeSessionReferenceUri(parts.id) : `${match[0].slice(0, match[0].length - uri.length - 1)}${encodeSessionReferenceUri(parts.id)})`
-          pieces.push(restored)
-        }
-      }
-      last = start + match[0].length
-    }
-    if (!changed) return text
-    pieces.push(text.slice(last))
-    return pieces.join('')
-  })
+  const mapped = mapReferenceTexts(namespace, method, args, (text) => mapSessionReferenceIds(text, (id) => {
+    const parts = fromVirtual(id)
+    if (parts?.serverId === serverId) return parts.id
+    ok = false
+    return undefined
+  }))
   return { args: mapped, ok }
 }
 
@@ -1550,6 +1535,16 @@ export function rewriteResult(endpoint: string, value: unknown, serverId: string
     return endpoint === 'session/create' && value.agentPreset !== undefined
       ? { ...value, sessionId: virtualize(value.sessionId), agentPreset }
       : { ...value, sessionId: virtualize(value.sessionId) }
+  }
+  if (endpoint === 'session/updateQueueAdvanced' && isPlainObject(value) && Array.isArray(value.editContent)) {
+    return {
+      ...value,
+      editContent: value.editContent.map((part: unknown) => {
+        if (!isPlainObject(part) || part.type !== 'text' || typeof part.text !== 'string') return part
+        const text = mapSessionReferenceIds(part.text, virtualize)
+        return text === part.text ? part : { ...part, text }
+      }),
+    }
   }
   if (endpoint === 'agentPresets/select') {
     return typeof value === 'string' && value !== '' ? virtualize(value) : value
@@ -3933,6 +3928,7 @@ interface HistoryRoute {
    * or absent, never false.
    */
   readonly supportsExpectedPromptTurn?: true
+  readonly queueActionsVersion?: 2
 }
 
 /**
@@ -4431,6 +4427,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       } : {}),
       ...(suspended && continuous ? { suspended: true } : {}),
       ...(continuous && route.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
+      ...(available && route.queueActionsVersion === 2 ? { queueActionsVersion: 2 } : {}),
     }
     const frame = { type: 'emit', event: 'api-session/history-route', args: [entry] }
     if (available) historySignals.add(frame)
@@ -4538,6 +4535,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       // so its route must not advertise the capability even if some other
       // handshake field says yes (no false positive for the composer gate).
       ...(shareEpoch !== undefined && slot.client.handshakeInfo?.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true as const } : {}),
+      ...(shareEpoch !== undefined && slot.client.handshakeInfo?.queueActionsVersion === 2 ? { queueActionsVersion: 2 as const } : {}),
     }
     slot.historyRoute = route
     deps.history.change(route, true)
@@ -4808,7 +4806,10 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
           // could keep it. Back `online`, a capability flip stays terminal.
           const historyEvents = slot.historyPairing !== undefined && state === 'online' &&
             slot.client.handshakeInfo?.supportsVerifiedHistoryWindow === true
-          if (slot.controller !== undefined && historyEvents !== slot.historyEvents) {
+          const historyRoute = slot.historyRoute
+          const queueCapabilityChanged = historyRoute?.shareEpoch !== undefined &&
+            historyRoute.queueActionsVersion !== slot.client.handshakeInfo?.queueActionsVersion
+          if (slot.controller !== undefined && (historyEvents !== slot.historyEvents || queueCapabilityChanged)) {
             closeHistoryRoute(slot, state !== 'online')
             slot.controller.abort()
           }
@@ -5816,7 +5817,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     const verified = historyRequest(endpoint, args)?.verifiedHistoryWindow === true
     const promptRequest = endpoint === 'session/prompt' && isPlainObject(args) && isPlainObject(args.request) ? args.request : undefined
     const expectedRouteEpoch = promptRequest?.expectedRouteEpoch
-    const stagedPrompt = expectedRouteEpoch !== undefined || promptRequest?.expectedTurn !== undefined
+    const queueEditDelivery = promptRequest?.queueEditDelivery !== undefined
+    const stagedPrompt = promptRequest?.expectedTurn !== undefined || (!queueEditDelivery && expectedRouteEpoch !== undefined)
+    const advancedQueue = endpoint === 'session/updateQueueAdvanced'
     const verdict = validate(endpoint, virtuals)
     if (!verdict.ok) {
       if (stagedPrompt) return failEnvelope(endpoint, 'prompt-route-mismatch', copy().promptRouteMismatch)
@@ -5836,7 +5839,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     const slash = endpoint.indexOf('/')
     const namespace = slash === -1 ? endpoint : endpoint.slice(0, slash)
     const method = slash === -1 ? '' : endpoint.slice(slash + 1)
+    const relayMethod = advancedQueue ? 'updateQueueCompatible' : queueEditDelivery ? 'promptQueueEdit' : method
     let historyRoute: HistoryRoute | undefined
+    let queueRoute: HistoryRoute | undefined
     try {
       let clone: unknown = structuredClone(args)
       const fields = allClientFields(endpoint)
@@ -5848,6 +5853,22 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (endpoint === 'session/create') {
         const request = isPlainObject(clone) ? clone.request : undefined
         if (isPlainObject(request)) delete request.sessionId
+      }
+      if (advancedQueue || queueEditDelivery) {
+        const request = isPlainObject(clone) && isPlainObject(clone.request) ? clone.request : undefined
+        try {
+          queueRoute = requireHistoryRoute(serverId, client, peer, advancedQueue ? request?.queueRouteEpoch : expectedRouteEpoch)
+        } catch (error) {
+          if (!(error instanceof RelayError) || error.code !== HISTORY_ROUTE_CHANGED) throw error
+          return failEnvelope(endpoint, 'queue-route-mismatch', copy().queueRouteMismatch)
+        }
+        if (queueRoute.queueActionsVersion !== 2 || client.handshakeInfo?.queueActionsVersion !== 2) {
+          return failEnvelope(endpoint, 'queue-actions-unsupported', copy().queueActionsUnsupported)
+        }
+        if (request !== undefined) {
+          if (advancedQueue) delete request.queueRouteEpoch
+          else delete request.expectedRouteEpoch
+        }
       }
       // T41a-fix2: wherever an injectable text can carry canonical
       // `dsh-session:` addresses — prompt content, a queue EDIT's
@@ -5913,7 +5934,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         if (stagedPrompt) {
           let promptRoute: HistoryRoute
           try {
-            promptRoute = requireHistoryRoute(serverId, client, peer, expectedRouteEpoch)
+            promptRoute = queueRoute ?? requireHistoryRoute(serverId, client, peer, expectedRouteEpoch)
           } catch (error) {
             if (!(error instanceof RelayError) || error.code !== HISTORY_ROUTE_CHANGED) throw error
             return failEnvelope(endpoint, 'prompt-route-mismatch', copy().promptRouteMismatch)
@@ -5926,7 +5947,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           }
           if (isPlainObject(clone) && isPlainObject(clone.request)) delete clone.request.expectedRouteEpoch
           // The write's outcome belongs to the invoke even after its event leg ends.
-          value = await client.invoke(namespace, method, clone, signal, promptRoute.leg)
+          value = await client.invoke(namespace, relayMethod, clone, signal, promptRoute.leg)
+        } else if (queueRoute !== undefined) {
+          // A later route close must not erase an acknowledgement of a queue mutation.
+          value = await client.invoke(namespace, relayMethod, clone, signal, queueRoute.leg)
         } else {
           value = historyRoute === undefined
             ? await client.invoke(namespace, method, clone, signal)

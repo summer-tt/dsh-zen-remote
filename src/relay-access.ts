@@ -236,6 +236,9 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'session/rename': { fields: ['request.sessionId'] },
   'session/selectModel': { fields: ['request.sessionId'] },
   'session/updateQueue': { fields: ['request.sessionId'] },
+  // Distinct relay methods keep version-2 requests away from older relays.
+  'session/updateQueueCompatible': { fields: ['request.sessionId'] },
+  'session/promptQueueEdit': { fields: ['request.sessionId'] },
   'session/attachment': { fields: ['request.sessionId'] },
   // session/* — creation and forking (T31): the route validates the workspace
   // / source session and auto-shares the NEW session from the result

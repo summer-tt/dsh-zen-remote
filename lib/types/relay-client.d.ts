@@ -107,6 +107,7 @@ export interface RelayHandshake {
     supportsWorkspaceAdd?: true;
     supportsVerifiedHistoryWindow?: true;
     supportsExpectedPromptTurn?: true;
+    queueActionsVersion?: 2;
     supportsAsyncCompact?: true;
     /**
      * The SERVER's record of THIS device's name (T59) — what the pairing
