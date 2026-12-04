@@ -82,6 +82,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { RelayError, defaultClock } from './relay-client.js'
+import { SharedReadStreams } from './shared-read-streams.js'
 import type { RelayClient, RelayClock, RelayState } from './relay-client.js'
 import type { RelayPool } from './relay-pool.js'
 import { checkGatewayShape } from './intercept-shape.js'
@@ -1826,9 +1827,8 @@ function createFrameChannel(): {
 }
 
 interface MergedGlobalStreamDeps {
+  sharedReads: SharedReadStreams
   endpoint: 'workspace/follow' | 'session/control'
-  namespace: string
-  method: string
   /** The LOCAL stream the original openWireStream returned (already
    * awaited — the 0.2.0 method is async). */
   local: AsyncIterable<unknown>
@@ -1878,7 +1878,7 @@ interface MergedGlobalStreamDeps {
  * rename re-upserts the shown groups under the new title without a reopen.
  */
 async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator<unknown, void, undefined> {
-  const { endpoint, namespace, method, local, relay, signal, recordFailure, log, clock } = deps
+  const { endpoint, local, relay, signal, recordFailure, log, clock } = deps
   // An already-aborted caller has nothing to merge — end both legs (neither
   // has started) immediately instead of letting the local stream open into
   // a dead iteration.
@@ -2192,7 +2192,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
         const controller = new AbortController()
         currentController = controller
         try {
-          const stream = relay.openStream(namespace, method, {}, controller.signal)
+          const stream = deps.sharedReads.open(relay, endpoint, controller.signal)
           let served = false
           for await (const frame of stream) {
             // `signal.aborted` too (T23b2-fix3): after an abort (server
@@ -3104,9 +3104,8 @@ interface PoolGlobalSlot {
 }
 
 interface MergedGlobalStreamMultiDeps {
+  sharedReads: SharedReadStreams
   endpoint: 'workspace/follow' | 'session/control'
-  namespace: string
-  method: string
   local: AsyncIterable<unknown>
   pool: RelayPool
   signal: AbortSignal | undefined
@@ -3136,7 +3135,7 @@ interface MergedGlobalStreamMultiDeps {
  * removes) are slot-local facts and pass as the merger produced them.
  */
 async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): AsyncGenerator<unknown, void, undefined> {
-  const { endpoint, namespace, method, local, pool, signal, recordFailure, log, clock } = deps
+  const { endpoint, local, pool, signal, recordFailure, log, clock } = deps
   if (signal?.aborted === true) return
   const isWorkspace = endpoint === 'workspace/follow'
   const onDiagnostic = (message: string): void => {
@@ -3311,7 +3310,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
         const controller = new AbortController()
         slot.controller = controller
         try {
-          const stream = slot.client.openStream(namespace, method, {}, controller.signal)
+          const stream = deps.sharedReads.open(slot.client, endpoint, controller.signal)
           let served = false
           for await (const frame of stream) {
             // Post-abort lines the transport already decoded must not reach
@@ -5045,6 +5044,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   // single-server code paths read THESE (never the optional originals), so
   // the old behavior stays byte-identical without a narrowing dance.
   const singleRelay = relay as RelayClient
+  const sharedReads = new SharedReadStreams()
   const singleGetServerId = getServerId as () => string | undefined
   const historyRoutes = new Map<string, HistoryRoute>()
   /**
@@ -7517,9 +7517,6 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         // method — the host's mux awaits the result and then for-awaits it —
         // so this route awaits the local original too and hands back a
         // promise of the merged iterable, the shape the real method returns.
-        const slash = endpoint.indexOf('/')
-        const namespace = slash === -1 ? endpoint : endpoint.slice(0, slash)
-        const method = slash === -1 ? '' : endpoint.slice(slash + 1)
         const open = chainTarget.openWireStream as (this: unknown, ...callArgs: unknown[]) => unknown
         return (async (): Promise<unknown> => {
           // The uplink rides to the LOCAL method verbatim (it may consume
@@ -7528,9 +7525,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           if (!isAsyncIterable(local)) return local
           if (pool !== undefined) {
             return mergedGlobalStreamMulti({
+              sharedReads,
               endpoint,
-              namespace,
-              method,
               local,
               pool,
               signal,
@@ -7552,9 +7548,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             })
           }
           return mergedGlobalStream({
+            sharedReads,
             endpoint,
-            namespace,
-            method,
             local,
             relay: singleRelay,
             signal,
