@@ -1024,6 +1024,13 @@ test('v4 pages require the current share epoch and recheck the Host version befo
   assert.equal(authorized, undefined)
   assert.deepEqual(await read(ready.shareEpoch), { records: [], historyVersion: 'host-version' })
   assert.equal(authorized, true)
+  assert.equal(ready.historyPageVersion, 4)
+  const browser = await openHistoryBrowser(t, env)
+  const epoch = await browser.nextRoute()
+  const route = browser.frames.find(frame => frame.event === 'api-session/history-route' && frame.args[0].routeEpoch === epoch)
+  assert.equal(route.args[0].historyPageVersion, 4)
+  const page = await browser.page(epoch, { localHistoryVersion: true })
+  assert.deepEqual(page, { ok: true, value: { records: [], historyVersion: 'host-version' } })
   current = false
   await assert.rejects(read(ready.shareEpoch), error => error.code === 'history-version-changed')
 })

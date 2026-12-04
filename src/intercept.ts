@@ -3925,6 +3925,7 @@ interface HistoryRoute {
    * legacy Host that does not send it — such a route may never suspend/resume.
    */
   readonly shareEpoch: string | undefined
+  readonly historyPageVersion?: 4
   /**
    * Whether the Host behind this leg accepted strict-steer prompts
    * (`expectedTurn`) at the handshake this route was opened under. Rides the
@@ -4433,6 +4434,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       ...(suspended && continuous ? { suspended: true } : {}),
       ...(continuous && route.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
       ...(available && route.queueActionsVersion === 2 ? { queueActionsVersion: 2 } : {}),
+      ...(available && route.historyPageVersion === 4 ? { historyPageVersion: 4 } : {}),
     }
     const frame = { type: 'emit', event: 'api-session/history-route', args: [entry] }
     if (available) historySignals.add(frame)
@@ -4548,6 +4550,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       serverId: slot.serverId, epoch: randomUUID(), leg: frame.leg, client: slot.client,
       peer: deps.history.peer, pairing: slot.historyPairing, controller: new AbortController(),
       continuityEpoch, shareEpoch, cacheAuthorization, cacheObservationRevision: observation.revision,
+      ...(shareEpoch !== undefined && frame.historyPageVersion === 4 ? { historyPageVersion: 4 as const } : {}),
       // Staged sends need a Host-proven share epoch; a legacy Host has none,
       // so its route must not advertise the capability even if some other
       // handshake field says yes (no false positive for the composer gate).
@@ -5907,6 +5910,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         delete pageRequest.verifiedHistoryWindow
         delete pageRequest.historyRouteEpoch
       }
+      const attestedPage = endpoint === 'session/page' && historyRoute?.historyPageVersion === 4
+        && pageRequest?.localHistoryVersion === true
+      if (pageRequest !== undefined) delete pageRequest.localHistoryVersion
       const pageBeforeSeq = pageRequest?.beforeSeq
       const pageThroughSeq = pageRequest?.throughSeq
       const pageTurnWindow = isPlainObject(pageRequest?.turnWindow) ? pageRequest.turnWindow : undefined
@@ -5972,7 +5978,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         } else {
           value = historyRoute === undefined
             ? await client.invoke(namespace, method, clone, signal)
-            : await client.invoke(namespace, method, clone, historyRouteSignal(historyRoute, signal), historyRoute.leg)
+            : await client.invoke(namespace, method, clone, historyRouteSignal(historyRoute, signal), historyRoute.leg,
+              attestedPage ? historyRoute.shareEpoch : undefined)
         }
       } finally {
         leaveFg()

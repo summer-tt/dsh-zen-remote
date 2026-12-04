@@ -1399,6 +1399,14 @@ class RelayUplinkQueue {
  * prompt; a later answer refuses `unknown-event`, which the client turns
  * into the same silent ok DSH gives a stale result).
  */
+function supportsAttestedHistory(service: object | undefined): service is {
+  readRelayHistoryPage(request: unknown, signal: AbortSignal, authorized: () => boolean): Promise<unknown>
+  isCurrentRelayHistoryVersion(id: string, version: string): boolean
+} {
+  return service !== undefined && 'readRelayHistoryPage' in service && typeof service.readRelayHistoryPage === 'function'
+    && 'isCurrentRelayHistoryVersion' in service && typeof service.isCurrentRelayHistoryVersion === 'function'
+}
+
 interface EventsSubscription {
   /** The `x-zen-remote-device` the subscription rides on; answers from any
    * other device are refused before the registry is read. */
@@ -1415,6 +1423,7 @@ interface EventsSubscription {
   pendingShares: Map<string, ForwardableWaterfallFrame>
   historyService?: object
   historyLeg?: string
+  historyPageVersion?: 4
   historySignal?: AbortSignal
   historyActive?: () => boolean
   closeHistoryLeg?: () => void
@@ -2087,8 +2096,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             responseJson(res, 403, { ok: false, error: { code: 'history-route-changed' } })
             return
           }
-          if (service === undefined || !('readRelayHistoryPage' in service) || typeof service.readRelayHistoryPage !== 'function'
-            || !('isCurrentRelayHistoryVersion' in service) || typeof service.isCurrentRelayHistoryVersion !== 'function') {
+          if (leg.historyPageVersion !== 4 || !supportsAttestedHistory(service)) {
             responseJson(res, 501, { ok: false, error: { code: 'history-version-unsupported' } })
             return
           }
@@ -3804,6 +3812,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         if (eventsSub !== undefined) {
           if (body.historyEvents === true && device !== '' && !device.startsWith('peer:')) {
             eventsSub.historyService = options.getHistoryWindowService?.()
+            if (supportsAttestedHistory(eventsSub.historyService)) eventsSub.historyPageVersion = 4
             eventsSub.historySignal = hangUp.signal
             eventsSub.historyActive = () => !finished && !clientGone && !hangUp.signal.aborted && !res.destroyed
             eventsSub.publishHistoryRewind = (sessionId) => {
@@ -3999,7 +4008,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
               // THIS frame, so the field must not read as legacy.
               void writeLine({ type: 'frame', frame: {
                 type: 'history-unshared', sessionId: event.sessionId, leg: eventsSub.historyLeg,
-                shareEpoch,
+                shareEpoch, historyPageVersion: eventsSub.historyPageVersion,
               } })
             }
             for (const [eventId, agentId] of [...eventsSub.events]) {
@@ -4156,7 +4165,8 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
                 isPlainObject(filtered) && filtered.type === 'ready' && eventsSub.clientId !== undefined &&
                 options.getHistoryWindowService?.() === eventsSub.historyService) {
                 eventsSub.historyLeg = randomBytes(16).toString('hex')
-                await writeLine({ type: 'frame', frame: { type: 'history-ready', leg: eventsSub.historyLeg, shareEpoch } })
+                await writeLine({ type: 'frame', frame: { type: 'history-ready', leg: eventsSub.historyLeg, shareEpoch,
+                  historyPageVersion: eventsSub.historyPageVersion } })
               }
               let outFrame = filtered
               if (isFirstFrame) {
