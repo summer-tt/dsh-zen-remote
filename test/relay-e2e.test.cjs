@@ -1008,13 +1008,14 @@ test('v4 pages require the current share epoch and recheck the Host version befo
   let current = true
   let authorized
   const service = {
-    readRelayHistoryPage: async (_request, _signal, check) => {
+    readRelayHistoryPage: async (request, _signal, check) => {
+      assert.equal(request.remoteHistoryPageVersion, 4)
       authorized = check()
       return { records: [], historyVersion: 'host-version' }
     },
     isCurrentRelayHistoryVersion: (id, version) => current && id === 'session-a' && version === 'host-version',
   }
-  const env = await boot({ shared: ['session-a'], getHistoryWindowService: () => service })
+  const env = await boot({ shared: ['session-a'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }) })
   const controller = new AbortController()
   t.after(async () => { controller.abort(); await env.stop() })
   const events = env.client.openStream('$zr', 'events', {}, controller.signal, { historyEvents: true })[Symbol.asyncIterator]()
@@ -1029,7 +1030,8 @@ test('v4 pages require the current share epoch and recheck the Host version befo
   const epoch = await browser.nextRoute()
   const route = browser.frames.find(frame => frame.event === 'api-session/history-route' && frame.args[0].routeEpoch === epoch)
   assert.equal(route.args[0].historyPageVersion, 4)
-  const page = await browser.page(epoch, { localHistoryVersion: true })
+  assert.deepEqual(await browser.page(epoch, { localHistoryVersion: true }), { ok: true, value: { records: [] } })
+  const page = await browser.page(epoch, { remoteHistoryPageVersion: 4 })
   assert.deepEqual(page, { ok: true, value: { records: [], historyVersion: 'host-version' } })
   current = false
   await assert.rejects(read(ready.shareEpoch), error => error.code === 'history-version-changed')

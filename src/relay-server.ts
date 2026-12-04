@@ -2108,7 +2108,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           const read = service.readRelayHistoryPage.bind(service)
           const isCurrent = service.isCurrentRelayHistoryVersion.bind(service)
           readAttestedPage = async (signal) => {
-            const page = await read(request, signal, () => authorizeHistoryPage?.() === undefined)
+            const page = await read({ ...request, remoteHistoryPageVersion: 4 }, signal, () => authorizeHistoryPage?.() === undefined)
             const version = isPlainObject(page) ? page.historyVersion : undefined
             if (typeof version !== 'string') return undefined
             const authorize = authorizeHistoryPage
