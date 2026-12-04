@@ -852,6 +852,28 @@ test('verified history invalidates inactive descendant history and resumes other
   assert.equal((await browser.page(nextEpoch)).ok, true)
 })
 
+test('the browser receives a rewind and keeps its verified route for the next page', async (t) => {
+  const service = {}
+  let version = 0
+  const env = await boot({ shared: ['session-a'], getHistoryWindowService: () => service,
+    invoke: () => ({ records: [], version: ++version }) })
+  const browser = await openHistoryBrowser(t, env)
+  const epoch = await browser.nextRoute()
+  const before = await browser.page()
+  assert.ok(before.ok)
+  assert.deepEqual((await browser.page()).value, before.value)
+  env.handler.invalidateHistoryPages('session-a')
+  const notifications = () => browser.frames.filter(frame => frame.event === 'api-session/history-invalidated')
+  await waitFor(() => notifications().length === 1)
+  assert.deepEqual(notifications()[0].args[0], {
+    serverId: browser.serverId, routeEpoch: epoch, sessionId: toVirtual(browser.serverId, 'session-a'), reason: 'rewind',
+  })
+  assert.equal(browser.handle.historyCacheStats().pageCount, 0)
+  const fresh = await browser.page(epoch)
+  assert.ok(fresh.ok)
+  assert.ok(fresh.value.version > before.value.version)
+})
+
 test('verified history rejects a delayed page after a standalone event leg loss and a same-server re-pair', async (t) => {
   const service = {}
   let releasePage
