@@ -5,6 +5,7 @@ async function fixture() {
   const { SharedReadStreams } = await import('../lib/shared-read-streams.js')
   const requests = []
   const relay = {
+    subscribe() { return () => {} },
     openStream(namespace, method, args, signal) {
       const { promise, resolve } = Promise.withResolvers()
       const { promise: finish, resolve: end } = Promise.withResolvers()
@@ -80,15 +81,47 @@ test('a new pairing cannot join an opening or receive its old frames', async () 
   controller.abort()
 })
 
+test('a pairing change discards a frame already queued behind the delivered baseline', async () => {
+  const { SharedReadStreams } = await import('../lib/shared-read-streams.js')
+  const controller = new AbortController()
+  const produced = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  let stateChanged = () => {}
+  const relay = {
+    lastHandshakeDigest: 'old',
+    subscribe(callback) { stateChanged = callback; return () => {} },
+    async *openStream() {
+      yield 'baseline'
+      yield 'queued old delta'
+      produced.resolve()
+      await finish.promise
+    },
+  }
+  try {
+    const iterator = new SharedReadStreams().open(relay, 'session/control', controller.signal)
+    assert.equal((await iterator.next()).value, 'baseline')
+    await produced.promise
+    relay.lastHandshakeDigest = 'new'
+    stateChanged()
+    assert.equal((await iterator.next()).done, true)
+  } finally {
+    controller.abort()
+    finish.resolve()
+  }
+})
+
 test('a slow subscriber fails independently when its queue reaches the bound', async () => {
   const { SharedReadStreams } = await import('../lib/shared-read-streams.js')
   const controller = new AbortController()
   const streams = new SharedReadStreams()
   let requests = 0
-  const relay = { async *openStream() {
-    requests++
-    for (let i = 0; i < 40; i++) yield i
-  } }
+  const relay = {
+    subscribe() { return () => {} },
+    async *openStream() {
+      requests++
+      for (let i = 0; i < 40; i++) yield i
+    },
+  }
   const fast = streams.open(relay, 'workspace/follow', controller.signal)
   const slow = streams.open(relay, 'workspace/follow', controller.signal)
   const slowFirst = slow.next()

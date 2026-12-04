@@ -37,17 +37,17 @@ export class SharedReadStreams {
       this.pending.set(client, endpoints)
     }
     let opening = endpoints.get(endpoint)
-    if (opening !== undefined && (opening.identity !== identity || opening.credentials !== credentials)) opening = undefined
-    if (opening !== undefined && opening.subscribers.size >= MAX_SUBSCRIBERS) {
-      yield* client.openStream(namespace, method, {}, signal)
-      return
-    }
+    if (opening !== undefined && (opening.identity !== identity || opening.credentials !== credentials
+      || opening.subscribers.size >= MAX_SUBSCRIBERS)) opening = undefined
     const leader = opening === undefined
     if (opening === undefined) {
       opening = { identity, credentials, controller: new AbortController(), subscribers: new Set() }
       endpoints.set(endpoint, opening)
     }
     const group = opening
+    const current = (): boolean => client.handshakeInfo?.serverId === group.identity
+      && client.lastHandshakeDigest === group.credentials
+      && client.state !== 'revoked' && client.state !== 'unpaired'
     const forget = (): void => {
       if (endpoints.get(endpoint) === group) endpoints.delete(endpoint)
     }
@@ -81,14 +81,14 @@ export class SharedReadStreams {
     const abort = (): void => { queued.length = 0; close() }
     group.subscribers.add(subscriber)
     signal.addEventListener('abort', abort, { once: true })
+    const unsubscribe = client.subscribe(() => { if (!current()) abort() })
     if (leader) {
       void (async () => {
         let reason: { error: unknown } | undefined
         try {
           for await (const frame of client.openStream(namespace, method, {}, group.controller.signal)) {
             forget()
-            if (group.controller.signal.aborted || client.handshakeInfo?.serverId !== group.identity
-              || client.lastHandshakeDigest !== group.credentials) break
+            if (group.controller.signal.aborted || !current()) break
             for (const member of group.subscribers) member.offer(frame)
           }
         } catch (error) {
@@ -100,7 +100,7 @@ export class SharedReadStreams {
       })()
     }
     try {
-      while (!signal.aborted) {
+      while (!signal.aborted && current()) {
         if (queued.length > 0) { yield queued.shift(); continue }
         if (failure !== undefined) throw failure.error
         if (ended) return
@@ -109,6 +109,7 @@ export class SharedReadStreams {
       }
     } finally {
       signal.removeEventListener('abort', abort)
+      unsubscribe()
       abort()
     }
   }
