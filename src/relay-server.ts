@@ -1418,6 +1418,7 @@ interface EventsSubscription {
   historySignal?: AbortSignal
   historyActive?: () => boolean
   closeHistoryLeg?: () => void
+  publishHistoryRewind?: (sessionId: string) => void
 }
 
 /**
@@ -3770,6 +3771,13 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             eventsSub.historyService = options.getHistoryWindowService?.()
             eventsSub.historySignal = hangUp.signal
             eventsSub.historyActive = () => !finished && !clientGone && !hangUp.signal.aborted && !res.destroyed
+            eventsSub.publishHistoryRewind = (sessionId) => {
+              const leg = eventsSub.historyLeg
+              const epoch = shareEpoch
+              if (leg === undefined || !isAccessible(sessionId) || currentHistoryLeg(device, leg) !== eventsSub) return
+              void writeLine({ type: 'frame', frame: { type: 'history-rewound', sessionId, leg, shareEpoch: epoch } }, false,
+                frame => shareEpoch === epoch && currentHistoryLeg(device, leg) === eventsSub && isAccessible(sessionId) ? frame : null)
+            }
             eventsSub.closeHistoryLeg = () => {
               closeWith({ type: 'error', error: { code: 'history-route-changed' } })
               hangUp.abort()
@@ -4183,6 +4191,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
   handle.viewerCount = (sessionId: string): number => viewers.get(sessionId) ?? 0
   handle.invalidateHistoryPages = (sessionId): void => {
     for (const invalidate of pendingHistoryPages.get(sessionId) ?? []) invalidate()
+    for (const subscription of liveEventSubscriptions) subscription.publishHistoryRewind?.(sessionId)
   }
   handle.closeAll = (reason: string): void => {
     for (const pending of pendingHistoryPages.values()) for (const invalidate of pending) invalidate()

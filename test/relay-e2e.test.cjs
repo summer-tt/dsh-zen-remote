@@ -1024,6 +1024,21 @@ test('rewind invalidates only pending pages that depend on the changed session',
   assert.deepEqual(await fresh, { records: [] })
 })
 
+test('rewind is sent proactively on the current verified event leg only for a shared session', async (t) => {
+  const service = {}
+  const env = await boot({ shared: ['session-a'], getHistoryWindowService: () => service })
+  const controller = new AbortController()
+  t.after(async () => { controller.abort(); await env.stop() })
+  const events = env.client.openStream('$zr', 'events', {}, controller.signal, { historyEvents: true })[Symbol.asyncIterator]()
+  const [ready, upstreamReady] = await collectFrames(events, 2)
+  assert.equal(ready.type, 'history-ready')
+  assert.equal(upstreamReady.type, 'ready')
+  env.handler.invalidateHistoryPages('private-session')
+  env.handler.invalidateHistoryPages('session-a')
+  const [rewound] = await collectFrames(events, 1)
+  assert.deepEqual(rewound, { type: 'history-rewound', leg: ready.leg, shareEpoch: ready.shareEpoch, sessionId: 'session-a' })
+})
+
 test('a Zen relay without the Core history capability keeps unmarked reads and declines marked reads', async (t) => {
   const env = await boot({ shared: ['session-a'], invoke: () => ({ records: [] }) })
   const browser = await openHistoryBrowser(t, env)

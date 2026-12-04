@@ -4038,6 +4038,7 @@ interface MergedEventsStreamMultiDeps {
      * epochs so the Core discards what it retained.
      */
     readonly purge: (serverId: string) => void
+    readonly rewind: (route: HistoryRoute, sessionId: string) => boolean
   }
   onServerSessionsRemoved?: (fn: (serverId: string, virtualIds: readonly string[]) => void) => () => void
   rememberSession?: (virtualId: string) => void
@@ -4493,7 +4494,19 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     return randomUUID()
   }
   const acceptHistoryEvent = (slot: PoolEventSlot, frame: unknown, openingRevision: number): boolean => {
-    if (!isPlainObject(frame) || (frame.type !== 'history-ready' && frame.type !== 'history-unshared')) return false
+    if (!isPlainObject(frame)) return false
+    if (frame.type === 'history-rewound') {
+      const route = slot.historyRoute
+      if (route !== undefined && route.shareEpoch !== undefined && route.shareEpoch === frame.shareEpoch
+        && route.leg === frame.leg && typeof frame.sessionId === 'string' && frame.sessionId !== ''
+        && deps.history?.rewind(route, frame.sessionId) === true) {
+        if (localOpened) channel.push({ type: 'emit', event: 'api-session/history-invalidated', args: [{
+          serverId: slot.serverId, routeEpoch: route.epoch, sessionId: toVirtual(slot.serverId, frame.sessionId), reason: 'rewind',
+        }] })
+      }
+      return true
+    }
+    if (frame.type !== 'history-ready' && frame.type !== 'history-unshared') return false
     if (deps.history === undefined || !deps.history.liveOwner() || slot.historyPairing === undefined ||
       slot.client.handshakeInfo?.supportsVerifiedHistoryWindow !== true ||
       typeof frame.leg !== 'string' || !/^[a-f0-9]{32}$/u.test(frame.leg)) return true
@@ -7423,6 +7436,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               // out (or were never announced on this generation), so this
               // is where the Zen cache for a dropped suspended server dies.
               purge: (serverId) => historyCache?.deleteServer(serverId),
+              rewind: (route, sessionId) => {
+                if (!isCurrentHistoryRoute(route)) return false
+                historyCache?.deleteSessionFamily(route.serverId, sessionId)
+                return true
+              },
               change(route, available, suspended) {
                 if (available && installed) historyRoutes.set(route.epoch, route)
                 else {
