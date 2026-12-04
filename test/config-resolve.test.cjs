@@ -486,12 +486,20 @@ test('every Config field carries the volatile marker; deviceToken keeps its secr
   // The settings surface exists ONLY for volatile fields (dsh-settings'
   // volatileForm drops the rest), so a single non-volatile field would go
   // dark in the settings page — assert the whole dict.
-  const expected = [...Object.keys(DEFAULTS), 'serverUrl', 'deviceToken', 'turnFoldDesktop', 'keyboardLiftRatio', 'keyboardLiftMaxPx', 'keyboardSafetyPadPx', 'maxUploadBytes', 'recentConversationHost', 'sessionHostAppearance']
+  const expected = [...Object.keys(DEFAULTS), 'serverUrl', 'deviceToken', 'turnFoldDesktop', 'keyboardLiftRatio', 'keyboardLiftMaxPx', 'keyboardSafetyPadPx', 'maxUploadBytes', 'maxStreamsPerDevice', 'recentConversationHost', 'sessionHostAppearance']
   assert.deepEqual(Object.keys(Config.dict).sort(), expected.sort(), 'the schema declares exactly the known fields')
   for (const [name, schema] of Object.entries(Config.dict)) {
     assert.equal(schema.meta?.volatile, true, `Config.${name} must be volatile`)
   }
   assert.equal(Config.dict.deviceToken.meta.role, 'secret', 'the pairing token stays redacted from every wire surface')
+})
+
+test('maxStreamsPerDevice is read live from the plugin row without reload', async () => {
+  const { Config, unwrapVolatile } = await load()
+  const { RESTART_FIELDS } = await import(RESTART_FIELDS_URL)
+  assert.ok(!RESTART_FIELDS.includes('maxStreamsPerDevice'))
+  assert.equal(unwrapVolatile(Config({}).maxStreamsPerDevice), undefined)
+  assert.equal(unwrapVolatile(Config({ maxStreamsPerDevice: 16 }).maxStreamsPerDevice), 16)
 })
 
 test('a fully populated Config row resolves with EVERY source = row (T17)', async () => {
