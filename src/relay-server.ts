@@ -2068,6 +2068,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       // which every path through the try reaches.
       const device = headerValue(req, 'x-zen-remote-device') ?? ''
       let authorizeHistoryPage: (() => string | undefined) | undefined
+      let readAttestedPage: ((signal: AbortSignal) => Promise<unknown>) | undefined
       let historyPageIds: string[] = []
       let historyPageInvalidated = false
       if (namespace === 'session' && method === 'page') {
@@ -2077,6 +2078,35 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         if (eventLeg !== undefined && leg === undefined) {
           responseJson(res, 403, { ok: false, error: { code: 'history-route-changed' } })
           return
+        }
+        const request = isPlainObject(args) && isPlainObject(args.request) ? args.request : undefined
+        const address = request?.address
+        const service = leg?.historyService
+        if (body.historyPageVersion === 4) {
+          if (leg === undefined || body.historyShareEpoch !== pageShareEpoch) {
+            responseJson(res, 403, { ok: false, error: { code: 'history-route-changed' } })
+            return
+          }
+          if (service === undefined || !('readRelayHistoryPage' in service) || typeof service.readRelayHistoryPage !== 'function'
+            || !('isCurrentRelayHistoryVersion' in service) || typeof service.isCurrentRelayHistoryVersion !== 'function') {
+            responseJson(res, 501, { ok: false, error: { code: 'history-version-unsupported' } })
+            return
+          }
+          if (!isPlainObject(address) || address.kind !== 'session' || typeof address.sessionId !== 'string') {
+            responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
+            return
+          }
+          const id = address.sessionId
+          const read = service.readRelayHistoryPage.bind(service)
+          const isCurrent = service.isCurrentRelayHistoryVersion.bind(service)
+          readAttestedPage = async (signal) => {
+            const page = await read(request, signal, () => authorizeHistoryPage?.() === undefined)
+            const version = isPlainObject(page) ? page.historyVersion : undefined
+            if (typeof version !== 'string') return undefined
+            const authorize = authorizeHistoryPage
+            authorizeHistoryPage = () => authorize?.() ?? (isCurrent(id, version) === true ? undefined : 'history-version-changed')
+            return page
+          }
         }
         const ids = new Set<string>()
         decideInvoke(namespace, method, args, (id) => { ids.add(id); return true })
@@ -2371,7 +2401,12 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             return
           }
         }
-        const value = await gateway.invoke(invocation)
+        const value = await (readAttestedPage === undefined ? gateway.invoke(invocation) : readAttestedPage(hangUp.signal))
+        if (readAttestedPage !== undefined && value === undefined) {
+          const code = authorizeHistoryPage?.() ?? 'history-version-unavailable'
+          responseJson(res, code === 'history-version-unavailable' ? 409 : 403, { ok: false, error: { code } })
+          return
+        }
         // T31: a session created or forked THROUGH the relay is shared
         // automatically — the client only ever sees shared sessions, so an
         // unshared result would be born unreachable. Re-sharing (a fork the

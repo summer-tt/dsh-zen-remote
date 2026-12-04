@@ -1004,6 +1004,30 @@ test('verified history declines pending page results across an unshare and re-sh
   assert.deepEqual(await fresh, { records: [] })
 })
 
+test('v4 pages require the current share epoch and recheck the Host version before publishing', async (t) => {
+  let current = true
+  let authorized
+  const service = {
+    readRelayHistoryPage: async (_request, _signal, check) => {
+      authorized = check()
+      return { records: [], historyVersion: 'host-version' }
+    },
+    isCurrentRelayHistoryVersion: (id, version) => current && id === 'session-a' && version === 'host-version',
+  }
+  const env = await boot({ shared: ['session-a'], getHistoryWindowService: () => service })
+  const controller = new AbortController()
+  t.after(async () => { controller.abort(); await env.stop() })
+  const events = env.client.openStream('$zr', 'events', {}, controller.signal, { historyEvents: true })[Symbol.asyncIterator]()
+  const [ready] = await collectFrames(events, 1)
+  const read = (epoch) => env.client.invoke('session', 'page', FOLLOW_ARGS, undefined, ready.leg, epoch)
+  await assert.rejects(read('invalid-epoch'), error => error.code === 'history-route-changed')
+  assert.equal(authorized, undefined)
+  assert.deepEqual(await read(ready.shareEpoch), { records: [], historyVersion: 'host-version' })
+  assert.equal(authorized, true)
+  current = false
+  await assert.rejects(read(ready.shareEpoch), error => error.code === 'history-version-changed')
+})
+
 test('legacy history declines pending pages across a share change and accepts fresh ones', async (t) => {
   let resolvePage
   const env = await boot({

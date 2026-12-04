@@ -262,7 +262,7 @@ export interface RelayClient {
     stop(): void;
     /** One invoke round-trip; resolves with the unwrapped `value`, throws
      * RelayError otherwise. A caller abort surfaces as `RelayError('aborted')`. */
-    invoke(namespace: string, method: string, args: unknown, signal?: AbortSignal, historyEventLeg?: string): Promise<unknown>;
+    invoke(namespace: string, method: string, args: unknown, signal?: AbortSignal, historyEventLeg?: string, historyShareEpoch?: string): Promise<unknown>;
     /** Close one session's remote access on the SERVER (T34): the original
      * (non-virtual) session id rides `POST relay/v1/unshare`, the server
      * unshares it with reason `'client'`. Resolves on the success envelope;

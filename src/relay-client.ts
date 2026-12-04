@@ -418,7 +418,7 @@ export interface RelayClient {
   stop(): void
   /** One invoke round-trip; resolves with the unwrapped `value`, throws
    * RelayError otherwise. A caller abort surfaces as `RelayError('aborted')`. */
-  invoke(namespace: string, method: string, args: unknown, signal?: AbortSignal, historyEventLeg?: string): Promise<unknown>
+  invoke(namespace: string, method: string, args: unknown, signal?: AbortSignal, historyEventLeg?: string, historyShareEpoch?: string): Promise<unknown>
   /** Close one session's remote access on the SERVER (T34): the original
    * (non-virtual) session id rides `POST relay/v1/unshare`, the server
    * unshares it with reason `'client'`. Resolves on the success envelope;
@@ -1866,13 +1866,16 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     }
   }
 
-  async function invoke(namespace: string, method: string, args: unknown, signal?: AbortSignal, historyEventLeg?: string): Promise<unknown> {
+  async function invoke(
+    namespace: string, method: string, args: unknown, signal?: AbortSignal, historyEventLeg?: string, historyShareEpoch?: string,
+  ): Promise<unknown> {
     const creds = requireCredentials()
     // historyEventLeg authorizes verified reads, staged prompts, and queue edits.
     // One serialization, two uses: the body on the wire and the size the
     // round-trip budget scales with. The timeout deliberately does NOT move
     // the connection state — a slow prompt is a slow call, not a dead link.
-    const bodyJson = JSON.stringify({ namespace, method, args, ...(historyEventLeg !== undefined ? { historyEventLeg } : {}) })
+    const bodyJson = JSON.stringify({ namespace, method, args, ...(historyEventLeg !== undefined ? { historyEventLeg } : {}),
+      ...(historyShareEpoch === undefined ? {} : { historyShareEpoch, historyPageVersion: 4 }) })
     const isBinaryMethod = INVOKE_BINARY_RESULT_METHODS.has(`${namespace}/${method}`)
     if (!isBinaryMethod) {
       const payload = await exchange(INVOKE_PATH, bodyJson, signal, true, creds, {
