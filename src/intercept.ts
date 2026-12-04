@@ -6303,6 +6303,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     open: () => AsyncIterable<unknown>,
     checkRoute?: () => void,
   ): AsyncGenerator<unknown> {
+    const identity = client.historyAdmissionIdentity
     let emitted = false
     for (let attempt = 0; ; attempt++) {
       if (signal?.aborted) return
@@ -6315,14 +6316,24 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         return
       } catch (error) {
         if (signal?.aborted) return
-        if (emitted || attempt >= 3 || !(error instanceof RelayError)
+        if (emitted || identity === undefined || attempt >= 3 || !(error instanceof RelayError)
           || error.status !== 429 || error.code !== 'too-many-streams') throw error
+        const stillAdmitted = (): boolean => installed && client.state === 'online'
+          && relayIdentityOf(client)?.serverId === serverId && client.historyAdmissionIdentity === identity
+          && (pool === undefined || pool.getByServerId(serverId)?.client === client)
+        if (!stillAdmitted()) throw error
+        const changed = new AbortController()
+        const unsubscribe = client.subscribe(() => { if (!stillAdmitted()) changed.abort() })
+        const waitSignal = signal === undefined ? changed.signal : AbortSignal.any([signal, changed.signal])
         const base = 250 * 2 ** attempt
-        await delayWait(signal, base + Math.floor(clock.random() * base))
+        try {
+          await delayWait(waitSignal, base + Math.floor(clock.random() * base))
+        } finally {
+          unsubscribe()
+        }
         if (signal?.aborted) return
         checkRoute?.()
-        if (!installed || client.state !== 'online' || relayIdentityOf(client)?.serverId !== serverId
-          || (pool !== undefined && pool.getByServerId(serverId)?.client !== client)) throw error
+        if (changed.signal.aborted || !stillAdmitted()) throw error
       }
     }
   }

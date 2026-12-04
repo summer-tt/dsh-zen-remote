@@ -339,11 +339,22 @@ test('T23a-fix: the recorded digest tracks exactly the credentials the handshake
   try {
     const { client, setToken } = makeClient(relay.port)
     assert.equal(client.lastHandshakeDigest, undefined, 'no handshake, no digest')
+    assert.equal(client.historyAdmissionIdentity, undefined)
     await client.connect()
+    const original = client.historyAdmissionIdentity
+    assert.ok(original)
+    await client.connect()
+    assert.equal(client.historyAdmissionIdentity, original)
     assert.equal(client.lastHandshakeDigest, relayCredentialsDigest(`http://127.0.0.1:${relay.port}`, 'tok-1'))
     setToken('tok-2')
+    assert.equal(client.historyAdmissionIdentity, undefined, 'the row changed before another handshake')
     await client.connect()
     assert.equal(client.lastHandshakeDigest, relayCredentialsDigest(`http://127.0.0.1:${relay.port}`, 'tok-2'), 'a re-pair re-digests')
+    assert.ok(client.historyAdmissionIdentity)
+    assert.notEqual(client.historyAdmissionIdentity, original)
+    setToken('tok-1')
+    await client.connect()
+    assert.notEqual(client.historyAdmissionIdentity, original, 'restoring credentials does not restore their old identity')
   } finally { await relay.stop() }
 })
 

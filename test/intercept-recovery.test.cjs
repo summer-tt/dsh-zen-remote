@@ -468,6 +468,26 @@ test('history admission retry is bounded and can be aborted', async (t) => {
   assert.equal(relay.streams.length, 5)
 })
 
+test('history admission rejects a replacement pairing on the same client and Host', async (t) => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const clock = fakeClock()
+  const { handle } = install(gateway, relay, { clock })
+  t.after(() => handle.uninstall())
+  relay.streamThrow = new RelayError('too-many-streams', undefined, 429)
+  const failed = assert.rejects(openHistoryForQuotaTest(gateway), { code: 'too-many-streams' })
+  await waitFor(() => clock.pending === 1)
+  relay.historyAdmissionIdentity = {}
+  relay.streamThrow = undefined
+  relay.streamFrames = [{ type: 'snapshot', header: { id: LOCAL_ID } }]
+  relay.transition('online')
+  await failed
+  assert.equal(clock.pending, 0)
+  assert.equal(relay.state, 'online')
+  assert.equal(relay.streams.length, 1)
+  assert.deepEqual(await openHistoryForQuotaTest(gateway), [{ type: 'snapshot', header: { id: VIRTUAL_ID } }])
+})
+
 // -- T34: offline writes, status annotations, closed sessions ------------------------
 
 test('T34: every write method is refused remote-offline while the relay is not online, and never reaches the relay', async () => {

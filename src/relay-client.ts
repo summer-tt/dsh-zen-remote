@@ -355,6 +355,8 @@ export interface RelayClient {
    * cached "online" verdict from outliving the credentials it was earned
    * with. */
   readonly lastHandshakeDigest: string | undefined
+  /** Opaque identity of the current credentials after an authenticated handshake. */
+  readonly historyAdmissionIdentity: object | undefined
   /** Epoch ms of the next automatic reconnect, or null while none is
    * scheduled (connected, attempting, or in a state that never reconnects).
    * Rendered by the settings page as "离线，将于 N 秒后重试". */
@@ -866,6 +868,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   let handshakeInfo: RelayHandshake | undefined
   let compat: RelayCompatVerdict | undefined
   let lastHandshakeDigest: string | undefined
+  let historyAdmissionIdentity = {}
   let connectInFlight: Promise<RelayHandshake> | undefined
   let snapshotUnsupported = false
   const previewCache = new PreviewCache()
@@ -925,6 +928,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     if (next === 'unpaired' || next === 'revoked') {
       compat = undefined
       previewCache.clear()
+      historyAdmissionIdentity = {}
     }
     notify()
   }
@@ -959,6 +963,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     if (credentialsDigest !== undefined && credentialsDigest !== nextDigest) {
       previewCache.clear()
     }
+    if (credentialsDigest !== nextDigest) historyAdmissionIdentity = {}
     credentialsDigest = nextDigest
     return creds
   }
@@ -1819,6 +1824,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     const digest = creds === undefined ? undefined : relayCredentialsDigest(creds.url, creds.token)
     if (digest === credentialsDigest) return
     credentialsDigest = digest
+    historyAdmissionIdentity = {}
     snapshotUnsupported = false
     previewCache.clear()
     // Same invalidation rule as setState's unpaired/revoked branch: a
@@ -2788,6 +2794,12 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     },
     get lastHandshakeDigest(): string | undefined {
       return lastHandshakeDigest
+    },
+    get historyAdmissionIdentity(): object | undefined {
+      const creds = currentCredentials()
+      if (state !== 'online' || creds === undefined) return undefined
+      const current = relayCredentialsDigest(creds.url, creds.token)
+      return current === lastHandshakeDigest && current === credentialsDigest ? historyAdmissionIdentity : undefined
     },
     get nextRetryAt(): number | null {
       return nextRetryAt
