@@ -6012,7 +6012,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         return failEnvelope(endpoint, HISTORY_ROUTE_CHANGED, HISTORY_ROUTE_CHANGED_MESSAGE)
       }
       const code = error instanceof RelayError ? error.code : 'internal'
-      if (error instanceof RelayError && (code === 'unshared' || code === 'not-shared')) {
+      if (code === 'unshared' || code === 'not-shared' || (endpoint === 'session/page' && code === 'history-version-changed')) {
         for (const parts of virtuals) historyCache?.deleteSessionFamily(parts.serverId, parts.id)
       }
       recordFailure(endpoint, code)
