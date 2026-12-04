@@ -1003,6 +1003,27 @@ test('legacy history declines pending pages across a share change and accepts fr
   assert.deepEqual(await fresh, response)
 })
 
+test('rewind invalidates only pending pages that depend on the changed session', async (t) => {
+  const pending = []
+  const env = await boot({
+    shared: ['session-a', 'session-b'],
+    invoke: call => new Promise(resolve => { pending.push({ args: call.args, resolve }) }),
+  })
+  t.after(() => env.stop())
+  const first = env.client.invoke('session', 'page', FOLLOW_ARGS)
+  const denied = assert.rejects(first, error => error.code === 'history-version-changed')
+  const second = env.client.invoke('session', 'page', { request: { address: { kind: 'session', sessionId: 'session-b' } } })
+  await waitFor(() => pending.length === 2)
+  env.handler.invalidateHistoryPages('session-a')
+  for (const entry of pending.splice(0)) entry.resolve({ records: [] })
+  await denied
+  assert.deepEqual(await second, { records: [] })
+  const fresh = env.client.invoke('session', 'page', FOLLOW_ARGS)
+  await waitFor(() => pending.length === 1)
+  pending[0].resolve({ records: [] })
+  assert.deepEqual(await fresh, { records: [] })
+})
+
 test('a Zen relay without the Core history capability keeps unmarked reads and declines marked reads', async (t) => {
   const env = await boot({ shared: ['session-a'], invoke: () => ({ records: [] }) })
   const browser = await openHistoryBrowser(t, env)

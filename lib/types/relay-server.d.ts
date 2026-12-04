@@ -221,6 +221,8 @@ export interface RelayHandler {
     /** How many session-scoped relay streams currently reference the session
      * (across all devices). */
     viewerCount(sessionId: string): number;
+    /** Prevent pending page replies from publishing a pre-rewind cut of this session. */
+    invalidateHistoryPages(sessionId: string): void;
     /** End every currently open stream: each client gets one
      * `error{code:'server-restart'}` line, then the response ends (a client
      * that stopped reading is destroyed after {@link RelayHandlerOptions.endDrainTimeoutMs}),

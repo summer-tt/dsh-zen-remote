@@ -402,6 +402,8 @@ export interface RelayHandler {
   /** How many session-scoped relay streams currently reference the session
    * (across all devices). */
   viewerCount(sessionId: string): number
+  /** Prevent pending page replies from publishing a pre-rewind cut of this session. */
+  invalidateHistoryPages(sessionId: string): void
   /** End every currently open stream: each client gets one
    * `error{code:'server-restart'}` line, then the response ends (a client
    * that stopped reading is destroyed after {@link RelayHandlerOptions.endDrainTimeoutMs}),
@@ -1557,6 +1559,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
    * continuity (never suspend/resume).
    */
   let shareEpoch = randomBytes(16).toString('hex')
+  const pendingHistoryPages = new Map<string, Set<() => void>>()
   // The ONLY rotation site. This listener is installed at handler creation,
   // before any per-stream subscriber, and share-store `emit` is synchronous
   // over a Set snapshot — so on any `unshared` the epoch has already turned
@@ -2064,6 +2067,8 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       // which every path through the try reaches.
       const device = headerValue(req, 'x-zen-remote-device') ?? ''
       let authorizeHistoryPage: (() => string | undefined) | undefined
+      let historyPageIds: string[] = []
+      let historyPageInvalidated = false
       if (namespace === 'session' && method === 'page') {
         const pageShareEpoch = shareEpoch
         const eventLeg = body.historyEventLeg
@@ -2072,8 +2077,12 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           responseJson(res, 403, { ok: false, error: { code: 'history-route-changed' } })
           return
         }
+        const ids = new Set<string>()
+        decideInvoke(namespace, method, args, (id) => { ids.add(id); return true })
+        historyPageIds = [...ids]
         authorizeHistoryPage = () => {
           if (!decideInvoke(namespace, method, args, isAccessible).allow) return 'not-shared'
+          if (historyPageInvalidated) return 'history-version-changed'
           if (shareEpoch !== pageShareEpoch || (leg !== undefined && currentHistoryLeg(device, eventLeg) !== leg)) {
             return 'history-route-changed'
           }
@@ -2085,6 +2094,12 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         return
       }
       invokesByDevice.set(device, (invokesByDevice.get(device) ?? 0) + 1)
+      const invalidatePage = (): void => { historyPageInvalidated = true }
+      for (const id of historyPageIds) {
+        const pending = pendingHistoryPages.get(id)
+        if (pending === undefined) pendingHistoryPages.set(id, new Set([invalidatePage]))
+        else pending.add(invalidatePage)
+      }
       // A client hanging up must not leave the host running the call to
       // completion behind a dead socket: the connection's close (arriving
       // before the response ends) cancels the AbortController whose signal
@@ -2440,6 +2455,11 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         }
       } finally {
         res.off('close', onClientGone)
+        for (const id of historyPageIds) {
+          const pending = pendingHistoryPages.get(id)
+          pending?.delete(invalidatePage)
+          if (pending?.size === 0) pendingHistoryPages.delete(id)
+        }
         // The invoke is over — answered, refused mid-flight, or its client
         // gone: the budget slot goes back.
         const remaining = (invokesByDevice.get(device) ?? 1) - 1
@@ -4161,7 +4181,12 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
   }
 
   handle.viewerCount = (sessionId: string): number => viewers.get(sessionId) ?? 0
+  handle.invalidateHistoryPages = (sessionId): void => {
+    for (const invalidate of pendingHistoryPages.get(sessionId) ?? []) invalidate()
+  }
   handle.closeAll = (reason: string): void => {
+    for (const pending of pendingHistoryPages.values()) for (const invalidate of pending) invalidate()
+    pendingHistoryPages.clear()
     asyncCompact.close()
     // Detach EVERY share-table listener first (T43-B): after this point the
     // dead handler must not be reached by any share/unshare — not even by a
