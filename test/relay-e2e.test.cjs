@@ -1015,7 +1015,7 @@ test('v4 pages require the current share epoch and recheck the Host version befo
       authorized = check()
       return request.ifRemoteHistoryVersion === 'host-version'
         ? { notModified: true, historyVersion: 'host-version' }
-        : { records: [], historyVersion: 'host-version' }
+        : { records: [], historyVersion: 'host-version', header: { id: 'session-a' } }
     },
     isCurrentRelayHistoryVersion: (id, version) => current && id === 'session-a' && version === 'host-version',
   }
@@ -1027,7 +1027,7 @@ test('v4 pages require the current share epoch and recheck the Host version befo
   const read = (epoch) => env.client.invoke('session', 'page', FOLLOW_ARGS, undefined, ready.leg, epoch)
   await assert.rejects(read('invalid-epoch'), error => error.code === 'history-route-changed')
   assert.equal(authorized, undefined)
-  assert.deepEqual(await read(ready.shareEpoch), { records: [], historyVersion: 'host-version' })
+  assert.deepEqual(await read(ready.shareEpoch), { records: [], historyVersion: 'host-version', header: { id: 'session-a' } })
   assert.equal(authorized, true)
   assert.equal(ready.historyPageVersion, 4)
   const browser = await openHistoryBrowser(t, env)
@@ -1036,13 +1036,13 @@ test('v4 pages require the current share epoch and recheck the Host version befo
   assert.equal(route.args[0].historyPageVersion, 4)
   assert.deepEqual(await browser.page(epoch, { localHistoryVersion: true }), { ok: true, value: { records: [] } })
   const page = await browser.page(epoch, { remoteHistoryPageVersion: 4 })
-  assert.deepEqual(page, { ok: true, value: { records: [], historyVersion: 'host-version' } })
+  assert.deepEqual(page, { ok: true, value: { records: [], historyVersion: 'host-version', header: { id: 'session-a' } } })
   env.handler.invalidateHistoryPages('session-a')
   await waitFor(() => browser.desktopRewinds.length === 1)
   const scope = { serverId: browser.serverId, cacheEpoch: route.args[0].cacheEpoch, cacheRevision: route.args[0].cacheRevision }
   const id = toVirtual(browser.serverId, 'session-a')
   assert.deepEqual(browser.desktopRewinds[0], { id, scope })
-  assert.deepEqual(await browser.handle.readDesktopHistoryPage(id, scope, 8, 3, controller.signal), page.value)
+  assert.deepEqual(await browser.handle.readDesktopHistoryPage(id, scope, 8, 3, controller.signal), { ...page.value, header: { id } })
   assert.deepEqual(await browser.handle.readDesktopHistoryPage(id, scope, 8, 3, controller.signal, 'host-version'), {
     notModified: true, historyVersion: 'host-version',
   })

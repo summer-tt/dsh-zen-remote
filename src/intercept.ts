@@ -7784,7 +7784,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           ...(ifVersion === undefined ? {} : { ifRemoteHistoryVersion: ifVersion }),
         } }, historyRouteSignal(route, signal), route.leg, route.shareEpoch)
         signal.throwIfAborted()
-        return isCurrentHistoryRoute(route) ? page : undefined
+        if (!isCurrentHistoryRoute(route)) return undefined
+        if (isPlainObject(page) && isPlainObject(page.header)) {
+          if (page.header.id !== target.id) return undefined
+          return { ...page, header: { ...page.header, id } }
+        }
+        return page
       } catch (error) {
         if (!signal.aborted && isCurrentHistoryRoute(route)
           && error instanceof RelayError && error.code === 'history-version-changed') throw error
