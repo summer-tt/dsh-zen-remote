@@ -162,6 +162,8 @@ export interface RelayHandlerOptions {
      * reverse proxies from timing the idle stream away); defaults to 15000.
      * Tests inject a small value. */
     heartbeatMs?: number;
+    /** Live per-device stream limit, accepted from 1 to 128 and defaulting to 32. */
+    maxStreamsPerDevice?: () => unknown;
     /** How long a stream's finish may wait for a backed-up write buffer to
      * drain before the response is destroyed (T43-A: a client that stopped
      * reading must not pin the viewer count and the device budget forever);

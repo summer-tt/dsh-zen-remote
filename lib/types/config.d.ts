@@ -233,6 +233,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     serverName: z<any, any, "volatile">;
     idleHours: z<any, any, "volatile">;
     maxServers: z<any, any, "volatile">;
+    maxStreamsPerDevice: z<any, any, "volatile">;
     autoShareNewSessions: z<any, any, "volatile">;
     pluginBridgeConsent: z<any, any, "volatile">;
     ingressMode: z<any, any, "volatile">;
@@ -270,6 +271,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     serverName: z<any, any, "volatile">;
     idleHours: z<any, any, "volatile">;
     maxServers: z<any, any, "volatile">;
+    maxStreamsPerDevice: z<any, any, "volatile">;
     autoShareNewSessions: z<any, any, "volatile">;
     pluginBridgeConsent: z<any, any, "volatile">;
     ingressMode: z<any, any, "volatile">;
