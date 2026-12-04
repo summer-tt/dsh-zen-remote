@@ -950,6 +950,59 @@ test('verified history rechecks delayed page errors at the target after a share 
   await events.return()
 })
 
+test('verified history declines pending page results across an unshare and re-share', async (t) => {
+  let resolvePage
+  const service = {}
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service,
+    invoke: () => new Promise(resolve => { resolvePage = resolve }),
+  })
+  const controller = new AbortController()
+  t.after(async () => { controller.abort(); await env.stop() })
+  const events = env.client.openStream('$zr', 'events', {}, controller.signal, { historyEvents: true })[Symbol.asyncIterator]()
+  const [ready] = await collectFrames(events, 1)
+  assert.equal(ready.type, 'history-ready')
+  const late = env.client.invoke('session', 'page', FOLLOW_ARGS, undefined, ready.leg)
+  const refused = assert.rejects(late, error => error.code === 'history-route-changed')
+  await waitFor(() => resolvePage !== undefined)
+  env.store.unshare('session-a', 'manual')
+  env.store.share('session-a')
+  resolvePage({ records: [{ value: 'synthetic old read' }] })
+  await refused
+  const changes = await collectFrames(events, 2)
+  const updated = changes.find(frame => frame.type === 'history-unshared')
+  assert.ok(updated)
+  assert.notEqual(updated.leg, ready.leg)
+  assert.notEqual(updated.shareEpoch, ready.shareEpoch)
+  await assert.rejects(env.client.invoke('session', 'page', FOLLOW_ARGS, undefined, ready.leg), error => error.code === 'history-route-changed')
+  resolvePage = undefined
+  const fresh = env.client.invoke('session', 'page', FOLLOW_ARGS, undefined, updated.leg)
+  await waitFor(() => resolvePage !== undefined)
+  resolvePage({ records: [] })
+  assert.deepEqual(await fresh, { records: [] })
+})
+
+test('legacy history declines pending pages across a share change and accepts fresh ones', async (t) => {
+  let resolvePage
+  const env = await boot({
+    shared: ['session-a'], invoke: () => new Promise(resolve => { resolvePage = resolve }),
+  })
+  t.after(() => env.stop())
+  const pending = env.client.invoke('session', 'page', FOLLOW_ARGS)
+  const refused = assert.rejects(pending, error => error.code === 'history-route-changed')
+  await waitFor(() => resolvePage !== undefined)
+  env.store.unshare('session-a', 'manual')
+  env.store.share('session-a')
+  resolvePage({ records: [{ value: 'synthetic old read' }] })
+  await refused
+  resolvePage = undefined
+  const fresh = env.client.invoke('session', 'page', FOLLOW_ARGS)
+  await waitFor(() => resolvePage !== undefined)
+  const response = { records: [] }
+  resolvePage(response)
+  assert.deepEqual(await fresh, response)
+})
+
 test('a Zen relay without the Core history capability keeps unmarked reads and declines marked reads', async (t) => {
   const env = await boot({ shared: ['session-a'], invoke: () => ({ records: [] }) })
   const browser = await openHistoryBrowser(t, env)

@@ -2064,15 +2064,19 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       // which every path through the try reaches.
       const device = headerValue(req, 'x-zen-remote-device') ?? ''
       let authorizeHistoryPage: (() => string | undefined) | undefined
-      if (namespace === 'session' && method === 'page' && body.historyEventLeg !== undefined) {
-        const leg = currentHistoryLeg(device, body.historyEventLeg)
-        if (leg === undefined) {
+      if (namespace === 'session' && method === 'page') {
+        const pageShareEpoch = shareEpoch
+        const eventLeg = body.historyEventLeg
+        const leg = eventLeg === undefined ? undefined : currentHistoryLeg(device, eventLeg)
+        if (eventLeg !== undefined && leg === undefined) {
           responseJson(res, 403, { ok: false, error: { code: 'history-route-changed' } })
           return
         }
         authorizeHistoryPage = () => {
           if (!decideInvoke(namespace, method, args, isAccessible).allow) return 'not-shared'
-          if (currentHistoryLeg(device, body.historyEventLeg) !== leg) return 'history-route-changed'
+          if (shareEpoch !== pageShareEpoch || (leg !== undefined && currentHistoryLeg(device, eventLeg) !== leg)) {
+            return 'history-route-changed'
+          }
           return undefined
         }
       }
