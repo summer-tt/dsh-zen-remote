@@ -3367,9 +3367,9 @@ test('D23-5 e2e: sessionStatus/mark & sessionStatus/follow enforce share filteri
 
     const localRec = { sessionId: 'local-1', completedTurn: 1, failed: false, readTurn: 1, manualUnread: false }
     const sharedRec = { sessionId: 's-shared', completedTurn: 3, failed: false, readTurn: 1, manualUnread: false,
-      completion: { token: 'shared-completion-3', seq: 23 } }
+      completion: { token: 'shared-completion-3', seq: 23 }, completionRead: false }
     const hiddenRec = { sessionId: 's-hidden', completedTurn: 2, failed: true, readTurn: 0, manualUnread: true,
-      completion: { token: 'hidden-completion-2', seq: 19 } }
+      completion: { token: 'hidden-completion-2', seq: 19 }, completionRead: false }
 
     localGate.push({ type: 'baseline', items: [localRec] })
     assert.deepEqual(await nextFrame(), { type: 'baseline', items: [localRec] })
@@ -3396,12 +3396,18 @@ test('D23-5 e2e: sessionStatus/mark & sessionStatus/follow enforce share filteri
     const mark = await markObserved('s-hidden', hiddenRec.completion.token)
     assert.equal(mark.ok, true)
     assert.deepEqual(markCalls.at(-1), { sessionId: 's-hidden', completionToken: 'hidden-completion-2' })
+    const resetRec = { ...sharedRec, completedTurn: 0, readTurn: 0, completion: null }
+    remoteGate.push({ type: 'changed', state: resetRec })
+    assert.deepEqual(await nextFrame(), {
+      type: 'changed',
+      state: { ...resetRec, sessionId: V('s-shared') },
+    })
 
     // Live unshare re-baselines keeping localRec + sharedRec
     env.store.unshare('s-hidden')
     assert.deepEqual(await nextFrame(), {
       type: 'baseline',
-      items: [localRec, { ...sharedRec, sessionId: V('s-shared') }],
+      items: [localRec, { ...resetRec, sessionId: V('s-shared') }],
     })
     const revokedMark = await markObserved('s-hidden', hiddenRec.completion.token)
     assert.equal(revokedMark.ok, false)
