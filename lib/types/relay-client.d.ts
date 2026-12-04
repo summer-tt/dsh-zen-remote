@@ -201,7 +201,9 @@ export interface RelayClient {
      * cached "online" verdict from outliving the credentials it was earned
      * with. */
     readonly lastHandshakeDigest: string | undefined;
-    /** Opaque identity of the current credentials after an authenticated handshake. */
+    /** Opaque identity of the current credentials after an authenticated handshake, including during reconnect. */
+    readonly authenticatedCredentialsIdentity: object | undefined;
+    /** Identity usable for an online history admission attempt. */
     readonly historyAdmissionIdentity: object | undefined;
     /** Epoch ms of the next automatic reconnect, or null while none is
      * scheduled (connected, attempting, or in a state that never reconnects).

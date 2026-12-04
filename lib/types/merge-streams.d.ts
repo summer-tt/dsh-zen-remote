@@ -219,7 +219,7 @@ export interface WorkspaceMerger {
     /** Feed one server-filtered frame of the REMOTE stream; returns the frames
      * the UI should see (possibly none — state-only while the local baseline
      * has not passed). A later baseline is DIFFED against what was shown. */
-    onRemote(frame: unknown): unknown[];
+    onRemote(frame: unknown, current?: () => boolean): unknown[];
     /** The remote stream died or the relay went offline (the same server is
      * expected back): emits NOTHING and keeps the shown state — the UI keeps
      * the last projection visible across carrier loss, and a `remove` here
@@ -293,7 +293,7 @@ export interface ControlMerger {
      * arriving before the local baseline are buffered (the host's snapshot
      * stream treats an update before the opening snapshot as a protocol
      * violation and kills the stream). */
-    onRemote(frame: unknown): unknown[];
+    onRemote(frame: unknown, current?: () => boolean): unknown[];
     /** Always [] — a control stream has nothing to remove on a temporary
      * remote end (the workspace merger owns the group). */
     onRemoteDown(): unknown[];
