@@ -33,6 +33,37 @@ test('two gateway callers keep independent local merges but share one remote ope
   assert.equal(relay.streams[0].aborted, true)
 })
 
+test('a paused workspace consumer receives an applied removal before the fresh baseline', async t => {
+  const a = new AbortController()
+  const b = new AbortController()
+  const gateway = new FakeTypertGateway()
+  const relay = createControllableRelay()
+  gateway.openWireStream = async (_endpoint, _payload, _uplink, _peer, signal) => {
+    const gate = createGate(signal)
+    gate.push(LOCAL_BASELINE)
+    return gate.iterable
+  }
+  const { handle } = install(gateway, relay)
+  t.after(() => { a.abort(); b.abort(); handle.uninstall() })
+  const open = async controller => (await gateway.wireTap('workspace/follow', { args: {} }, undefined, gateway.operatorPeer(), controller.signal, { signal: controller.signal }))[Symbol.asyncIterator]()
+  const first = await open(a)
+  await readSome(first, 1)
+  relay.streams[0].gate.push(REMOTE_BASELINE)
+  const visible = (await readSome(first, 5)).find(frame => frame.type === 'upsert')
+  assert.ok(visible)
+  relay.streams[0].gate.push({ type: 'remove', workspaceId: REMOTE_BASELINE.value.items[0].workspaceId })
+  await flushAsync()
+  const second = await open(b)
+  await readSome(second, 1)
+  await waitForStream(relay, 2)
+  const fresh = { ...REMOTE_BASELINE, value: { ...REMOTE_BASELINE.value, items: REMOTE_BASELINE.value.items.slice(1) } }
+  relay.streams[1].gate.push(fresh)
+  const [queued] = await readSome(first, 1)
+  assert.deepEqual(queued, { type: 'remove', workspaceId: visible.workspace.workspaceId })
+  const secondRemote = await readSome(second, 4)
+  assert.ok(secondRemote.every(frame => frame.type !== 'remove'))
+})
+
 test('a control rollover fences the established window before its local baseline and serves the late join', async t => {
   const gateway = new FakeTypertGateway()
   const relay = createControllableRelay()

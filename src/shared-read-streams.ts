@@ -11,8 +11,10 @@ const MAX_RETRY_MS = 30_000
 
 export interface SharedReadFrame {
   readonly frame: unknown
-  /** Check immediately before applying the frame or publishing work derived from it. */
+  /** Check immediately before applying the frame to a consumer's merger. */
   readonly current: () => boolean
+  /** Already-applied workspace updates remain ordered across a same-pairing rollover. */
+  readonly authorized: () => boolean
 }
 
 interface Subscriber {
@@ -128,7 +130,7 @@ export class SharedReadStreams {
             for (const member of owner.subscribers) {
               // Joiners after the first frame wait for a fresh Host opening.
               if (!member.waitingForBaseline) {
-                member.offer({ frame, current })
+                member.offer({ frame, current, authorized })
               }
             }
           }

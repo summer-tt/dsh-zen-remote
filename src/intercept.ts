@@ -2209,7 +2209,10 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
             informCurrentSession()
             deps.onRemoteFrame?.(identity.serverId, endpoint, frame)
             const out = merger.onRemote(frame, delivery.current)
-            for (const outFrame of out) channel.push(outFrame)
+            // A workspace diff has already changed the merger's state at this point. Keep its
+            // output ordered across a same-pairing rollover. Control updates can be superseded.
+            const allowed = endpoint === 'workspace/follow' ? delivery.authorized : delivery.current
+            for (const outFrame of out) channel.push(outFrame, () => !controller.signal.aborted && allowed())
             noteForwardedSessions(out)
             // A close frame may have created a kept tombstone (T58) — start
             // watching the current session so the hide lands once the user
@@ -3325,10 +3328,11 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
             const out = slot.merger.onRemote(frame, delivery.current)
             if (out.length > 0) {
               if (isWorkspace) {
-                pushOut(out.filter((outFrame) => isPlainObject(outFrame) && (outFrame.type === 'upsert' || outFrame.type === 'remove')), delivery.current)
-                pushCanonicalTrio(delivery.current)
+                const allowed = (): boolean => !controller.signal.aborted && delivery.authorized()
+                pushOut(out.filter((outFrame) => isPlainObject(outFrame) && (outFrame.type === 'upsert' || outFrame.type === 'remove')), allowed)
+                pushCanonicalTrio(allowed)
               } else {
-                pushOut(out, delivery.current)
+                pushOut(out, () => !controller.signal.aborted && delivery.current())
               }
             }
             ensureSessionPoll()
