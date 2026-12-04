@@ -25,6 +25,7 @@
         host: 127.0.0.1           # 网关监听地址
         trustedProxies: ""        # 反代不在本机时填它的出口 IP，逗号分隔
         idleHours: 48             # 远程会话闲置休眠时长（小时）
+        maxStreamsPerDevice: 32   # 每个已认证设备的并发 relay 流上限（1–128）
         autoShareNewSessions: false  # 新建会话自动开启远程
         # 子客户端角色要填的两项：
         # serverUrl: https://dsh.example.com

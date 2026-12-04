@@ -737,6 +737,39 @@ async function openHistoryBrowser(t, env, poolExtra = {}) {
   }
 }
 
+test('verified history retries quota refusal only on its original event route', async (t) => {
+  const service = {}
+  let limit = 1
+  let admissions = 0
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service,
+    maxStreamsPerDevice: () => { admissions += 1; return limit },
+    invoke: () => ({ records: [] }),
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const epoch = await browser.nextRoute()
+  const before = admissions
+  const follow = await browser.follow(epoch)
+  const first = follow.next()
+  await waitFor(() => admissions > before)
+  assert.equal(env.streams.length, 0)
+  limit = 2
+  await waitFor(() => env.streams.length === 1)
+  env.streams[0].push({ type: 'snapshot', header: { id: 'session-a' }, cursor: 0, hasMore: false, records: [] })
+  env.streams[0].finish()
+  assert.equal((await first).value.header.id, browser.address.sessionId)
+  assert.equal((await follow.next()).done, true)
+
+  limit = 1
+  const beforeRevocation = admissions
+  const revoked = await browser.follow(epoch)
+  const failed = assert.rejects(revoked.next(), { code: 'history-route-changed' })
+  await waitFor(() => admissions > beforeRevocation)
+  browser.abortLocalLeg()
+  await failed
+  assert.equal(env.streams.length, 1, 'no stream opened on the retired event route')
+})
+
 test('verified history reads use the live session service and bypass populated legacy caches', async (t) => {
   const service = {}
   let pageVersion = 0

@@ -623,6 +623,7 @@ export const Config = z.object({
   // The pairing cap (PG-2): live-read by the relay pool / client routes per
   // request, so — like idleHours — deliberately NOT in RESTART_FIELDS.
   maxServers: z.any().volatile(),
+  maxStreamsPerDevice: z.any().volatile(),
   autoShareNewSessions: z.any().volatile(),
   // Plugin-bridge consent (PB-1): a name → boolean map, live-read at compare
   // time — a consent flip must apply without a row restart, so it is

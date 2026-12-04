@@ -370,6 +370,7 @@ Each field resolves in order: **environment variable &gt; plugin row settings &g
 | `pushTool` | on | Register the model-callable `push_notify` tool |
 | `idleHours` | `48` | Idle-sleep window in hours for shared sessions; range `(0, 8760]` |
 | `maxServers` | `8` | Paired host limit (`1..64`, live read; env `LAN_GATE_MAX_SERVERS` outranks). In `peer` mode, remote mounts are bounded by `min(maxPeers - 1, maxServers)` |
+| `maxStreamsPerDevice` | `32` | Concurrent relay streams allowed per authenticated device on the serving Host (`1..128`, live read). Lowering it applies to new admissions. |
 | `logLevel` | `info` | Logging threshold (`info` / `debug` / `warn`, live read; env `LAN_GATE_LOG_LEVEL` outranks) |
 | `autoShareNewSessions` | off | Automatically enable remote access on newly created sessions |
 | `pluginBridgeConsent` | `{}` | Whole-machine data consent map (`pluginName -> boolean`) for the Plugin Bridge |

@@ -139,7 +139,13 @@ const MAX_MESSAGE_CHARS = 500
 const DSH_ERROR_CODE = /^[a-z][a-zA-Z-]*\/[a-zA-Z-]+$/
 
 /** Concurrent streams one device may hold open (per `x-zen-remote-device`). */
-const MAX_STREAMS_PER_DEVICE = 32
+const DEFAULT_STREAMS_PER_DEVICE = 32
+const MAX_STREAMS_PER_DEVICE = 128
+
+function streamLimit(value: unknown): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= MAX_STREAMS_PER_DEVICE
+    ? value : DEFAULT_STREAMS_PER_DEVICE
+}
 
 /**
  * Concurrent invokes one device may keep in flight (CP4): a runaway or
@@ -336,6 +342,8 @@ export interface RelayHandlerOptions {
    * reverse proxies from timing the idle stream away); defaults to 15000.
    * Tests inject a small value. */
   heartbeatMs?: number
+  /** Live per-device stream limit, accepted from 1 to 128 and defaulting to 32. */
+  maxStreamsPerDevice?: () => unknown
   /** How long a stream's finish may wait for a backed-up write buffer to
    * drain before the response is destroyed (T43-A: a client that stopped
    * reading must not pin the viewer count and the device budget forever);
@@ -3479,7 +3487,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         responseJson(res, 403, { ok: false, error: { code: 'history-route-changed' } })
         return
       }
-      if ((streamsByDevice.get(device) ?? 0) >= MAX_STREAMS_PER_DEVICE) {
+      if ((streamsByDevice.get(device) ?? 0) >= streamLimit(options.maxStreamsPerDevice?.())) {
         responseJson(res, 429, { ok: false, error: { code: 'too-many-streams' } })
         return
       }

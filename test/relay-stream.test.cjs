@@ -166,7 +166,7 @@ function makeFakeGateway(overrides = {}) {
   return { gateway, invokeCalls, streams, wireOpens, eventResults, eventsGate: () => eventsGate, eventsGates }
 }
 
-function makeParts(name, { shared = [], overrides = {}, heartbeatMs, endDrainTimeoutMs, parentOf, serverName, getPeer } = {}) {
+function makeParts(name, { shared = [], overrides = {}, heartbeatMs, endDrainTimeoutMs, parentOf, serverName, getPeer, maxStreamsPerDevice } = {}) {
   const home = path.join(ROOT, name)
   fs.mkdirSync(home, { recursive: true })
   const fake = makeFakeGateway(overrides)
@@ -185,6 +185,7 @@ function makeParts(name, { shared = [], overrides = {}, heartbeatMs, endDrainTim
       dshVersion: '0.0.0-test',
     },
     ...(heartbeatMs !== undefined ? { heartbeatMs } : {}),
+    ...(maxStreamsPerDevice !== undefined ? { maxStreamsPerDevice } : {}),
     ...(endDrainTimeoutMs !== undefined ? { endDrainTimeoutMs } : {}),
     ...(parentOf !== undefined ? { parentOf } : {}),
     ...(getPeer !== undefined ? { getPeer } : {}),
@@ -638,6 +639,30 @@ test('stream: more than 32 concurrent streams for one device get 429 too-many-st
   } finally {
     for (const open of opens) open.req.destroy()
     await new Promise((resolve) => setTimeout(resolve, 50))
+    await server.stop()
+  }
+})
+
+test('stream: changed device limit applies to new admissions without evicting live streams', async () => {
+  let limit = 1
+  const parts = makeParts('stream-budget-config', { shared: ['session-a'], maxStreamsPerDevice: () => limit })
+  const server = await startServer(parts.handler)
+  const request = { namespace: 'session', method: 'follow', args: { request: { address: { kind: 'session', sessionId: 'session-a' } } } }
+  const opens = []
+  try {
+    opens.push(await openStream(server, request))
+    assert.equal((await openStream(server, request)).status, 429)
+    limit = 2
+    opens.push(await openStream(server, request))
+    assert.deepEqual(opens.map(open => open.status), [200, 200])
+    limit = 1
+    assert.equal((await openStream(server, request)).status, 429)
+    assert.equal(parts.handler.viewerCount('session-a'), 2)
+    limit = 129
+    opens.push(await openStream(server, request))
+    assert.equal(opens.at(-1).status, 200, 'invalid limit falls back to the default')
+  } finally {
+    for (const open of opens) open.req.destroy()
     await server.stop()
   }
 })

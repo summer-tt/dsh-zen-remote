@@ -370,6 +370,7 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 | `pushTool` | 开 | 是否向模型注册 `push_notify` 工具 |
 | `idleHours` | `48` | 远程共享会话的闲置自动休眠时长（小时，范围 `(0, 8760]`） |
 | `maxServers` | `8` | 最多同时挂载几台服务端（`1..64`，现场读取；环境变量 `LAN_GATE_MAX_SERVERS` 优先）。`peer` 模式下远端挂载上限为 `min(maxPeers - 1, maxServers)` |
+| `maxStreamsPerDevice` | `32` | 当前 Host 允许每个已认证设备同时打开的 relay 流数量（`1..128`，现场读取）。调低上限后，新请求按新上限接受。 |
 | `logLevel` | `info` | `ctx.logger` 与诊断日志环级别：`info` / `debug` / `warn`（现场读取；环境变量 `LAN_GATE_LOG_LEVEL` 优先） |
 | `autoShareNewSessions` | 关 | 新建会话是否自动开启远程共享 |
 | `pluginBridgeConsent` | `{}` | 插件桥整机数据授权表（插件名 → 布尔值） |

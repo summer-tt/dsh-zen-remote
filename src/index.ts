@@ -261,6 +261,8 @@ export interface MobileNavConfig {
   /** Max upload body in bytes; larger bodies get 413. Default {@link DEFAULT_MAX_UPLOAD_BYTES}.
    * Volatile: re-read per request through `unwrapVolatile`. */
   maxUploadBytes?: unknown
+  /** Per authenticated device on this Host, default 32, supported range 1–128. */
+  maxStreamsPerDevice?: unknown
   recentConversationHost?: unknown
   /** Fold each turn's process at every viewport width, not just below the
    * phone breakpoint. Default false (phone-only). A browser can still opt
@@ -1538,6 +1540,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           secret: relaySecret,
           store,
           gateway: createLocalOnlyGateway(gatewayService),
+          maxStreamsPerDevice: () => unwrapVolatile(config.maxStreamsPerDevice),
           getHistoryWindowService() {
             const proxy = relayCtx.reflect.get('sessionController') as Record<PropertyKey, unknown> | undefined
             const controller = proxy?.[symbols.original] as { supportsHistoryWindowStart?: unknown } | undefined

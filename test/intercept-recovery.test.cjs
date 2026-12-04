@@ -420,6 +420,54 @@ const {
 const { CLIENT_METHOD_FIELDS, OPTIONAL_CLIENT_METHOD_FIELDS, REMOTE_READ_METHODS, REMOTE_UPLINK_STREAM_METHODS, SESSION_STREAM_HOLD_ENDPOINTS, isRemoteWrite } = require('../lib/intercept.js')
 const { RelayError } = require('../lib/relay-client.js')
 
+function openHistoryForQuotaTest(gateway, signal) {
+  return drained(gateway.wireTap('session/follow', {
+    args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID } } },
+  }, undefined, gateway.operatorPeer(), signal, { signal }))
+}
+
+test('history retries HTTP 429 before its opening snapshot', async (t) => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const clock = fakeClock()
+  const { handle } = install(gateway, relay, { clock })
+  t.after(() => handle.uninstall())
+  relay.streamThrow = new RelayError('too-many-streams', undefined, 429)
+  const opened = openHistoryForQuotaTest(gateway)
+  await waitFor(() => clock.pending === 1)
+  clock.advance(249)
+  assert.equal(relay.streams.length, 1)
+  relay.streamThrow = undefined
+  relay.streamFrames = [{ type: 'snapshot', header: { id: LOCAL_ID } }]
+  clock.advance(1)
+  assert.deepEqual(await opened, [{ type: 'snapshot', header: { id: VIRTUAL_ID } }])
+  assert.equal(relay.streams.length, 2)
+})
+
+test('history admission retry is bounded and can be aborted', async (t) => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const clock = fakeClock()
+  const { handle } = install(gateway, relay, { clock })
+  t.after(() => handle.uninstall())
+  relay.streamThrow = new RelayError('too-many-streams', undefined, 429)
+  const failed = assert.rejects(openHistoryForQuotaTest(gateway), { code: 'too-many-streams' })
+  for (const ms of [250, 500, 1000]) {
+    await waitFor(() => clock.pending === 1)
+    clock.advance(ms)
+  }
+  await failed
+  assert.equal(relay.streams.length, 4)
+  assert.equal(clock.pending, 0)
+  const cancel = new AbortController()
+  const stopped = openHistoryForQuotaTest(gateway, cancel.signal)
+  await waitFor(() => clock.pending === 1)
+  cancel.abort()
+  assert.deepEqual(await stopped, [])
+  assert.equal(clock.pending, 0)
+  assert.equal(relay.streams.length, 5)
+})
+
 // -- T34: offline writes, status annotations, closed sessions ------------------------
 
 test('T34: every write method is refused remote-offline while the relay is not online, and never reaches the relay', async () => {

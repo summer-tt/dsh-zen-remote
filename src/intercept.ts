@@ -6138,6 +6138,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
 
   /** One abort-aware backoff wait on the install clock. */
   function delayWait(signal: AbortSignal | undefined, ms: number): Promise<void> {
+    if (signal?.aborted === true) return Promise.resolve()
     return new Promise<void>((resolve) => {
       const done = (): void => {
         clock.clearTimeout(timer)
@@ -6294,6 +6295,38 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
   }
 
+  /** Retry only a refused admission. Once a frame escaped, the current stream owns continuity. */
+  async function* openHistoryWithAdmissionRetry(
+    serverId: string,
+    client: RelayClient,
+    signal: AbortSignal | undefined,
+    open: () => AsyncIterable<unknown>,
+    checkRoute?: () => void,
+  ): AsyncGenerator<unknown> {
+    let emitted = false
+    for (let attempt = 0; ; attempt++) {
+      if (signal?.aborted) return
+      try {
+        checkRoute?.()
+        for await (const frame of open()) {
+          emitted = true
+          yield frame
+        }
+        return
+      } catch (error) {
+        if (signal?.aborted) return
+        if (emitted || attempt >= 3 || !(error instanceof RelayError)
+          || error.status !== 429 || error.code !== 'too-many-streams') throw error
+        const base = 250 * 2 ** attempt
+        await delayWait(signal, base + Math.floor(clock.random() * base))
+        if (signal?.aborted) return
+        checkRoute?.()
+        if (!installed || client.state !== 'online' || relayIdentityOf(client)?.serverId !== serverId
+          || (pool !== undefined && pool.getByServerId(serverId)?.client !== client)) throw error
+      }
+    }
+  }
+
   function historyRouteSignal(route: HistoryRoute, signal: AbortSignal | undefined): AbortSignal {
     const routeSignal = route.controller.signal
     return signal === undefined ? routeSignal : AbortSignal.any([signal, routeSignal])
@@ -6314,7 +6347,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     try {
       checkRoute()
       leaveForeground = enterForeground(route.serverId)
-      const stream = route.client.openStream('session', 'follow', args, historyRouteSignal(route, signal), { historyEventLeg: route.leg })
+      const routeSignal = historyRouteSignal(route, signal)
+      const stream = openHistoryWithAdmissionRetry(route.serverId, route.client, routeSignal,
+        () => route.client.openStream('session', 'follow', args, routeSignal, { historyEventLeg: route.leg }), checkRoute)
       for await (const frame of stream) {
         if (callerAborted()) return
         checkRoute()
@@ -6365,7 +6400,16 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     try {
       while (true) {
         try {
-          for await (const frame of current) {
+          const opening = current
+          const openingClient = client
+          let unusedOpening = true
+          const frames = endpoint === 'session/follow' && first
+            ? openHistoryWithAdmissionRetry(serverId, openingClient, signal, () => {
+                if (!unusedOpening) return reopen(openingClient)
+                unusedOpening = false
+                return opening
+              }) : current
+          for await (const frame of frames) {
             if (first) {
               first = false
               reopenDelayMs = REMOTE_REOPEN_FIRST_MS
@@ -6512,13 +6556,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     const kickOffBg = (): Promise<IteratorResult<unknown>> => {
       leaveFg = enterForeground(serverId)
       try {
-        const upstream = client.openStream(
-          'session',
-          'follow',
-          clone,
-          upstreamAbort.signal,
-          cachedInitial.stale ? undefined : { knownCursor: cachedInitial.cursor },
-        )
+        const openingClient = client
+        const openingSignal = upstreamAbort.signal
+        const upstream = openHistoryWithAdmissionRetry(serverId, openingClient, openingSignal,
+          () => openingClient.openStream('session', 'follow', clone, openingSignal,
+            cachedInitial.stale ? undefined : { knownCursor: cachedInitial.cursor }))
         iter = upstream[Symbol.asyncIterator]()
         return iter.next()
       } catch (err) {

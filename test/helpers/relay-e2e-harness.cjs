@@ -314,6 +314,7 @@ function buildRelayParts(home, opts = {}) {
     store,
     gateway,
     ...(parentOf !== undefined ? { parentOf } : {}),
+    ...(opts.maxStreamsPerDevice !== undefined ? { maxStreamsPerDevice: opts.maxStreamsPerDevice } : {}),
     ...(getHistoryWindowService !== undefined ? { getHistoryWindowService } : {}),
     ...(supportsExpectedPromptTurn !== undefined ? { supportsExpectedPromptTurn } : {}),
     ...(supportsQueueActions !== undefined ? { supportsQueueActions } : {}),
