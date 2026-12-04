@@ -81,34 +81,36 @@ test('a new pairing cannot join an opening or receive its old frames', async () 
   controller.abort()
 })
 
-test('a pairing change discards a frame already queued behind the delivered baseline', async () => {
-  const { SharedReadStreams } = await import('../lib/shared-read-streams.js')
-  const controller = new AbortController()
-  const produced = Promise.withResolvers()
-  const finish = Promise.withResolvers()
-  let stateChanged = () => {}
-  const relay = {
-    lastHandshakeDigest: 'old',
-    subscribe(callback) { stateChanged = callback; return () => {} },
-    async *openStream() {
-      yield 'baseline'
-      yield 'queued old delta'
-      produced.resolve()
-      await finish.promise
-    },
-  }
-  try {
-    const iterator = new SharedReadStreams().open(relay, 'session/control', controller.signal)
-    assert.equal((await iterator.next()).value, 'baseline')
-    await produced.promise
-    relay.lastHandshakeDigest = 'new'
-    stateChanged()
-    assert.equal((await iterator.next()).done, true)
-  } finally {
-    controller.abort()
-    finish.resolve()
-  }
-})
+for (const notify of [false, true]) {
+  test(`a pairing change discards queued frames ${notify ? 'on notification' : 'at delivery'}`, async () => {
+    const { SharedReadStreams } = await import('../lib/shared-read-streams.js')
+    const controller = new AbortController()
+    const produced = Promise.withResolvers()
+    const finish = Promise.withResolvers()
+    let stateChanged = () => {}
+    const relay = {
+      lastHandshakeDigest: 'old',
+      subscribe(callback) { stateChanged = callback; return () => {} },
+      async *openStream() {
+        yield 'baseline'
+        yield 'queued old delta'
+        produced.resolve()
+        await finish.promise
+      },
+    }
+    try {
+      const iterator = new SharedReadStreams().open(relay, 'session/control', controller.signal)
+      assert.equal((await iterator.next()).value, 'baseline')
+      await produced.promise
+      relay.lastHandshakeDigest = 'new'
+      if (notify) stateChanged()
+      assert.equal((await iterator.next()).done, true)
+    } finally {
+      controller.abort()
+      finish.resolve()
+    }
+  })
+}
 
 test('a slow subscriber fails independently when its queue reaches the bound', async () => {
   const { SharedReadStreams } = await import('../lib/shared-read-streams.js')
