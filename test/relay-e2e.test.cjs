@@ -3367,9 +3367,9 @@ test('D23-5 e2e: sessionStatus/mark & sessionStatus/follow enforce share filteri
 
     const localRec = { sessionId: 'local-1', completedTurn: 1, failed: false, readTurn: 1, manualUnread: false }
     const sharedRec = { sessionId: 's-shared', completedTurn: 3, failed: false, readTurn: 1, manualUnread: false,
-      completion: { token: 'shared-completion-3', seq: 23 }, completionRead: false }
+      completion: { token: 'shared-completion-3', seq: 23, time: 1700 }, completionRead: false }
     const hiddenRec = { sessionId: 's-hidden', completedTurn: 2, failed: true, readTurn: 0, manualUnread: true,
-      completion: { token: 'hidden-completion-2', seq: 19 }, completionRead: false }
+      completion: { token: 'hidden-completion-2', seq: 19, time: 1500 }, completionRead: false }
 
     localGate.push({ type: 'baseline', items: [localRec] })
     assert.deepEqual(await nextFrame(), { type: 'baseline', items: [localRec] })
