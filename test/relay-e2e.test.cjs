@@ -3333,8 +3333,10 @@ test('D23-5 e2e: sessionStatus/mark & sessionStatus/follow enforce share filteri
     const nextFrame = () => iter.next().then((r) => r.value)
 
     const localRec = { sessionId: 'local-1', completedTurn: 1, failed: false, readTurn: 1, manualUnread: false }
-    const sharedRec = { sessionId: 's-shared', completedTurn: 3, failed: false, readTurn: 1, manualUnread: false }
-    const hiddenRec = { sessionId: 's-hidden', completedTurn: 2, failed: true, readTurn: 0, manualUnread: true }
+    const sharedRec = { sessionId: 's-shared', completedTurn: 3, failed: false, readTurn: 1, manualUnread: false,
+      completion: { token: 'shared-completion-3', seq: 23 } }
+    const hiddenRec = { sessionId: 's-hidden', completedTurn: 2, failed: true, readTurn: 0, manualUnread: true,
+      completion: { token: 'hidden-completion-2', seq: 19 } }
 
     localGate.push({ type: 'baseline', items: [localRec] })
     assert.deepEqual(await nextFrame(), { type: 'baseline', items: [localRec] })
@@ -3355,12 +3357,23 @@ test('D23-5 e2e: sessionStatus/mark & sessionStatus/follow enforce share filteri
       state: { ...hiddenRec, sessionId: V('s-hidden') },
     })
 
+    const markObserved = (sessionId, completionToken) => localGateway.rpcBridge('sessionStatus/mark', {
+      args: { sessionId: V(sessionId), completionToken },
+    })
+    const mark = await markObserved('s-hidden', hiddenRec.completion.token)
+    assert.equal(mark.ok, true)
+    assert.deepEqual(markCalls.at(-1), { sessionId: 's-hidden', completionToken: 'hidden-completion-2' })
+
     // Live unshare re-baselines keeping localRec + sharedRec
     env.store.unshare('s-hidden')
     assert.deepEqual(await nextFrame(), {
       type: 'baseline',
       items: [localRec, { ...sharedRec, sessionId: V('s-shared') }],
     })
+    const revokedMark = await markObserved('s-hidden', hiddenRec.completion.token)
+    assert.equal(revokedMark.ok, false)
+    assert.equal(revokedMark.error.code, 'not-shared')
+    assert.equal(markCalls.length, 2)
 
     // Uninstall / disconnect clears remote records cleanly
     handle.uninstall()
