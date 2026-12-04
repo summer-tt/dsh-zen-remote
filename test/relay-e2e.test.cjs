@@ -1037,9 +1037,12 @@ test('v4 pages require the current share epoch and recheck the Host version befo
   assert.deepEqual(page, { ok: true, value: { records: [], historyVersion: 'host-version' } })
   env.handler.invalidateHistoryPages('session-a')
   await waitFor(() => browser.desktopRewinds.length === 1)
-  assert.deepEqual(browser.desktopRewinds[0], { id: toVirtual(browser.serverId, 'session-a'), scope: {
-    serverId: browser.serverId, cacheEpoch: route.args[0].cacheEpoch, cacheRevision: route.args[0].cacheRevision,
-  } })
+  const scope = { serverId: browser.serverId, cacheEpoch: route.args[0].cacheEpoch, cacheRevision: route.args[0].cacheRevision }
+  const id = toVirtual(browser.serverId, 'session-a')
+  assert.deepEqual(browser.desktopRewinds[0], { id, scope })
+  assert.deepEqual(await browser.handle.readDesktopHistoryPage(id, scope, 8, 3, controller.signal), page.value)
+  assert.equal(await browser.handle.readDesktopHistoryPage(id, { ...scope, cacheRevision: scope.cacheRevision + 1 }, 8, 3, controller.signal),
+    undefined)
   current = false
   await assert.rejects(read(ready.shareEpoch), error => error.code === 'history-version-changed')
 })

@@ -403,6 +403,11 @@ export interface InstallInterceptOptions {
     prewarm?: SessionPrewarmOptions | false;
 }
 export interface InterceptHandle {
+    readDesktopHistoryPage(id: string, scope: {
+        serverId: string;
+        cacheEpoch: string;
+        cacheRevision: number;
+    }, throughSeq: number, beforeSeq: number, signal: AbortSignal): Promise<unknown>;
     /** Remove both own properties, restoring exactly what was installed over
      * (another wrapper's value, or nothing). Idempotent. */
     uninstall(): void;

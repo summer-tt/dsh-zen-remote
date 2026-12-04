@@ -2060,6 +2060,14 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         log: (format, ...args) => { logInfo(`dsh-zen-remote ${format}`, ...args) },
       })
       interceptHandle = handle
+      gatewayCtx.inject(['sessionController'], (scope) => {
+        const proxy = scope.reflect.get('sessionController') as Record<PropertyKey, unknown> | undefined
+        const controller = proxy?.[symbols.original] as {
+          registerDesktopRelayPageReader?: (reader: InterceptHandle['readDesktopHistoryPage']) => () => void
+        } | undefined
+        const release = controller?.registerDesktopRelayPageReader?.(handle.readDesktopHistoryPage)
+        if (release !== undefined) scope.effect(() => release, 'dsh-zen-remote: Desktop history reader')
+      })
       publishNewRemoteSession = id => handle.nudgeSummarySync([id])
       gatewayCtx.effect(() => () => {
         handle.uninstall()
