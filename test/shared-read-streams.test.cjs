@@ -1,136 +1,175 @@
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
+const { SharedReadStreams } = require('../lib/shared-read-streams.js')
+const { RelayError } = require('../lib/relay-client.js')
+const { createGate, flushAsync } = require('./helpers/intercept-harness.cjs')
 
-async function fixture() {
-  const { SharedReadStreams } = await import('../lib/shared-read-streams.js')
+function fixture() {
+  const timers = new Map()
+  const failures = []
   const requests = []
+  const listeners = new Set()
   const relay = {
-    subscribe() { return () => {} },
+    state: 'online',
+    authenticatedCredentialsIdentity: {},
+    handshakeInfo: { serverId: 'host' },
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+    notify() { for (const listener of [...listeners]) listener() },
     openStream(namespace, method, args, signal) {
-      const { promise, resolve } = Promise.withResolvers()
-      const { promise: finish, resolve: end } = Promise.withResolvers()
-      requests.push({ namespace, method, args, signal, baseline: resolve, end })
+      const gate = createGate(signal)
+      const request = { namespace, method, args, signal, gate, afterAbort: undefined }
+      requests.push(request)
       return (async function* () {
-        const aborted = new Promise((resolve) => signal.addEventListener('abort', () => resolve(undefined), { once: true }))
-        const frame = await Promise.race([promise, aborted])
-        if (frame === undefined) return
-        yield frame
-        await Promise.race([finish, aborted])
+        try { yield* gate.iterable } finally { await request.afterAbort }
       })()
     },
   }
-  return { streams: new SharedReadStreams(), relay, requests }
+  const clock = {
+    setTimeout(fn, delay) { const handle = {}; timers.set(handle, { fn, delay }); return handle },
+    clearTimeout(handle) { timers.delete(handle) },
+  }
+  const runTimer = async delay => {
+    const pending = [...timers].find(([, timer]) => timer.delay === delay)
+    assert.ok(pending, `no ${delay}ms timer in ${[...timers.values()].map(t => t.delay)}`)
+    timers.delete(pending[0])
+    pending[1].fn()
+    await flushAsync()
+  }
+  const streams = new SharedReadStreams(clock, (endpoint, code) => failures.push({ endpoint, code }))
+  const open = (endpoint = 'workspace/follow', client = relay) => {
+    const control = new AbortController()
+    const iterator = streams.open(client, endpoint, control.signal)
+    return { iterator, abort: () => control.abort(), read: () => iterator.next(), async value() { return (await this.read()).value.frame } }
+  }
+  return { relay, requests, failures, timers, runTimer, open, listeners }
 }
 
 for (const endpoint of ['workspace/follow', 'session/control']) {
-  test(`${endpoint} shares overlapping starts and gives late joins a fresh Host opening`, async () => {
-    const { streams, relay, requests } = await fixture()
-    const [abortA, abortB, abortC] = Array.from({ length: 3 }, () => new AbortController())
-    const a = streams.open(relay, endpoint, abortA.signal)
-    const b = streams.open(relay, endpoint, abortB.signal)
-    const [first, second] = [a.next(), b.next()]
-    assert.equal(requests.length, 1)
-    const baseline = { type: 'baseline', value: { beforeUnshare: true } }
-    requests[0].baseline(baseline)
-    assert.equal((await first).value, baseline)
-    assert.equal((await second).value, baseline)
-    const c = streams.open(relay, endpoint, abortC.signal)
-    const late = c.next()
-    assert.equal(requests.length, 2)
-    const freshBaseline = { type: 'baseline', value: {} }
-    requests[1].baseline(freshBaseline)
-    assert.equal((await late).value, freshBaseline)
-    abortA.abort()
-    assert.equal(requests[0].signal.aborted, false)
-    abortB.abort()
-    assert.equal(requests[0].signal.aborted, true)
-    assert.equal(requests[1].signal.aborted, false)
-    abortC.abort()
-    await Promise.all([a.return(), b.return(), c.return()])
+  test(`${endpoint} opens one fresh stream for two late joiners after the old stream finishes`, async () => {
+    const f = fixture()
+    const a = f.open(endpoint)
+    const b = f.open(endpoint)
+    const first = a.value()
+    const second = b.value()
+    assert.equal(f.requests.length, 1)
+    f.requests[0].gate.push('first baseline')
+    assert.deepEqual(await Promise.all([first, second]), ['first baseline', 'first baseline'])
+    f.requests[0].gate.push('queued old delta')
+    await flushAsync()
+    const finalization = Promise.withResolvers()
+    f.requests[0].afterAbort = finalization.promise
+    const c = f.open(endpoint)
+    const d = f.open(endpoint)
+    const waiting = [c.value(), d.value()]
+    assert.equal(f.timers.size, 1)
+    await f.runTimer(25)
+    assert.equal(f.requests[0].signal.aborted, true)
+    assert.equal(f.requests.length, 1, 'old transport is still closing')
+    waiting.push(a.value(), b.value())
+    finalization.resolve()
+    await flushAsync()
+    assert.equal(f.requests.length, 2)
+    f.requests[1].gate.push('fresh baseline')
+    assert.deepEqual(await Promise.all(waiting), Array(4).fill('fresh baseline'))
+    a.abort(); b.abort(); c.abort()
+    assert.equal(f.requests[1].signal.aborted, false)
+    d.abort()
+    await flushAsync()
+    assert.equal(f.requests[1].signal.aborted, true)
+    assert.equal(f.listeners.size, 0)
   })
 }
 
-test('sharing stays scoped to the relay instance and endpoint', async () => {
-  const { streams, relay, requests } = await fixture()
-  const controllers = Array.from({ length: 3 }, () => new AbortController())
-  const iterators = [
-    streams.open(relay, 'workspace/follow', controllers[0].signal),
-    streams.open(relay, 'session/control', controllers[1].signal),
-    streams.open({ ...relay }, 'workspace/follow', controllers[2].signal),
-  ]
-  const reads = iterators.map(iterator => iterator.next())
-  assert.equal(requests.length, 3)
-  assert.deepEqual(requests.map(({ namespace, method }) => `${namespace}/${method}`), ['workspace/follow', 'session/control', 'workspace/follow'])
-  controllers.forEach(controller => controller.abort())
-  assert.ok((await Promise.all(reads)).every(result => result.done))
+test('closing the only late joiner preserves the current stream', async () => {
+  const f = fixture()
+  const a = f.open()
+  const first = a.value()
+  f.requests[0].gate.push('baseline')
+  await first
+  const b = f.open()
+  const waiting = b.read()
+  assert.equal(f.timers.size, 1)
+  b.abort()
+  assert.equal((await waiting).done, true)
+  assert.equal(f.timers.size, 0)
+  assert.equal(f.requests[0].signal.aborted, false)
+  a.abort()
 })
 
-test('a new pairing cannot join an opening or receive its old frames', async () => {
-  const { streams, relay, requests } = await fixture()
-  const controller = new AbortController()
-  relay.handshakeInfo = { serverId: 'same-host' }
-  relay.lastHandshakeDigest = 'first-pairing'
-  const old = streams.open(relay, 'session/control', controller.signal).next()
-  relay.lastHandshakeDigest = 'new-pairing'
-  const current = streams.open(relay, 'session/control', controller.signal).next()
-  assert.equal(requests.length, 2)
-  requests[0].baseline({ type: 'baseline', value: 'old' })
-  requests[1].baseline({ type: 'baseline', value: 'new' })
-  assert.equal((await old).done, true)
-  assert.equal((await current).value.value, 'new')
-  controller.abort()
+test('refused and disconnected attempts retain one retry and all waiting members', async () => {
+  const f = fixture()
+  const a = f.open()
+  const b = f.open()
+  const reads = [a.value(), b.value()]
+  f.requests[0].gate.throwNow(new RelayError('too-many-streams', 'busy', 429))
+  await flushAsync()
+  assert.deepEqual(f.failures, [{ endpoint: 'workspace/follow', code: 'too-many-streams' }])
+  await f.runTimer(1000)
+  assert.equal(f.requests.length, 2)
+  f.relay.state = 'offline'
+  f.relay.notify()
+  f.requests[1].gate.finish()
+  await flushAsync()
+  await f.runTimer(2000)
+  assert.equal(f.requests.length, 2)
+  f.relay.state = 'online'
+  f.relay.notify()
+  assert.equal(f.requests.length, 3)
+  f.requests[2].gate.push('new baseline')
+  assert.deepEqual(await Promise.all(reads), ['new baseline', 'new baseline'])
+  a.abort(); b.abort()
 })
 
 for (const notify of [false, true]) {
-  test(`a pairing change discards queued frames ${notify ? 'on notification' : 'at delivery'}`, async () => {
-    const { SharedReadStreams } = await import('../lib/shared-read-streams.js')
-    const controller = new AbortController()
-    const produced = Promise.withResolvers()
-    const finish = Promise.withResolvers()
-    let stateChanged = () => {}
-    const relay = {
-      lastHandshakeDigest: 'old',
-      subscribe(callback) { stateChanged = callback; return () => {} },
-      async *openStream() {
-        yield 'baseline'
-        yield 'queued old delta'
-        produced.resolve()
-        await finish.promise
-      },
-    }
-    try {
-      const iterator = new SharedReadStreams().open(relay, 'session/control', controller.signal)
-      assert.equal((await iterator.next()).value, 'baseline')
-      await produced.promise
-      relay.lastHandshakeDigest = 'new'
-      if (notify) stateChanged()
-      assert.equal((await iterator.next()).done, true)
-    } finally {
-      controller.abort()
-      finish.resolve()
-    }
+  test(`pairing change fences queued and handed-off frames ${notify ? 'with' : 'without'} notification`, async () => {
+    const f = fixture()
+    const a = f.open('session/control')
+    const read = a.read()
+    f.requests[0].gate.push('baseline')
+    const first = (await read).value
+    f.requests[0].gate.push('queued old delta')
+    await flushAsync()
+    f.relay.authenticatedCredentialsIdentity = {}
+    if (notify) f.relay.notify()
+    assert.equal(first.current(), false)
+    assert.equal((await a.read()).done, true)
+    await flushAsync()
+    const b = f.open('session/control')
+    const fresh = b.value()
+    assert.equal(f.requests.length, 2)
+    f.requests[1].gate.push('fresh baseline')
+    assert.equal(await fresh, 'fresh baseline')
+    b.abort()
   })
 }
 
-test('a slow subscriber fails independently when its queue reaches the bound', async () => {
-  const { SharedReadStreams } = await import('../lib/shared-read-streams.js')
-  const controller = new AbortController()
-  const streams = new SharedReadStreams()
-  let requests = 0
-  const relay = {
-    subscribe() { return () => {} },
-    async *openStream() {
-      requests++
-      for (let i = 0; i < 40; i++) yield i
-    },
+test('endpoint, target and subscriber capacity are independent and bounded', async () => {
+  const f = fixture()
+  const first = Array.from({ length: 16 }, () => f.open())
+  const reads = first.map(reader => reader.read())
+  await assert.rejects(f.open().read(), { code: 'too-many-streams' })
+  assert.equal(f.requests.length, 1)
+  const control = f.open('session/control')
+  const other = f.open('workspace/follow', { ...f.relay, handshakeInfo: { serverId: 'other' } })
+  reads.push(control.read(), other.read())
+  assert.equal(f.requests.length, 3)
+  ;[...first, control, other].forEach(reader => reader.abort())
+  assert.ok((await Promise.all(reads)).every(result => result.done))
+})
+
+test('slow member overflow does not stop the other member or replace its transport', async () => {
+  const f = fixture()
+  const a = f.open()
+  const b = f.open()
+  const first = [a.value(), b.value()]
+  f.requests[0].gate.push('baseline')
+  await Promise.all(first)
+  for (let index = 0; index < 40; index++) {
+    const frame = a.value()
+    f.requests[0].gate.push(index)
+    assert.equal(await frame, index)
   }
-  const fast = streams.open(relay, 'workspace/follow', controller.signal)
-  const slow = streams.open(relay, 'workspace/follow', controller.signal)
-  const slowFirst = slow.next()
-  const received = []
-  for await (const frame of fast) received.push(frame)
-  assert.equal((await slowFirst).value, 0)
-  assert.equal(received.length, 40)
-  assert.equal(requests, 1)
-  await assert.rejects(slow.next(), /too slow/)
+  await assert.rejects(b.read(), /too slow/)
+  assert.equal(f.requests.length, 1)
+  a.abort()
 })

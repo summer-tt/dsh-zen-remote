@@ -288,7 +288,7 @@ export interface WorkspaceMerger {
   /** Feed one server-filtered frame of the REMOTE stream; returns the frames
    * the UI should see (possibly none — state-only while the local baseline
    * has not passed). A later baseline is DIFFED against what was shown. */
-  onRemote(frame: unknown): unknown[]
+  onRemote(frame: unknown, current?: () => boolean): unknown[]
   /** The remote stream died or the relay went offline (the same server is
    * expected back): emits NOTHING and keeps the shown state — the UI keeps
    * the last projection visible across carrier loss, and a `remove` here
@@ -363,6 +363,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
   // reconnecting baseline diffs its content against this; what the UI has
   // ever been SHOWN is tracked beside it (the `shown` set, T56).
   let remote = new Map<string, Record<string, unknown>>()
+  let pendingRemoteAuthority: (() => boolean) | undefined
   let remoteArchived: string[] = []
   let remotePinned: string[] = []
   // The tombstone registry (CP4-client-fix2): every session id any remote
@@ -691,6 +692,9 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
 
     onLocal(frame: unknown): unknown[] {
       if (!isPlainObject(frame)) return [frame]
+      if (frame.type === 'baseline' && !localSeen && pendingRemoteAuthority?.() === false) {
+        this.onRemoteGone()
+      }
       observeLocal(frame)
       // The local order carries the remote groups at its tail ONLY once
       // remote state exists — before that every local frame is verbatim.
@@ -749,7 +753,12 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
       return [frame]
     },
 
-    onRemote(frame: unknown): unknown[] {
+    onRemote(frame: unknown, current?: () => boolean): unknown[] {
+      if (current?.() === false) return []
+      if (!localSeen) {
+        if (pendingRemoteAuthority?.() === false) this.onRemoteGone()
+        pendingRemoteAuthority = current
+      }
       if (!isPlainObject(frame)) {
         drop('dropped a non-object workspace/follow frame from the relay')
         return []
@@ -970,6 +979,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
         out.push({ type: 'pinned', pinnedSessionIds: [...localPinned] })
       }
       remote.clear()
+      pendingRemoteAuthority = undefined
       remoteArchived = []
       remotePinned = []
       // The tombstone registry dies with the identity (a new server mints new
@@ -1011,7 +1021,7 @@ export interface ControlMerger {
    * arriving before the local baseline are buffered (the host's snapshot
    * stream treats an update before the opening snapshot as a protocol
    * violation and kills the stream). */
-  onRemote(frame: unknown): unknown[]
+  onRemote(frame: unknown, current?: () => boolean): unknown[]
   /** Always [] — a control stream has nothing to remove on a temporary
    * remote end (the workspace merger owns the group). */
   onRemoteDown(): unknown[]
@@ -1091,7 +1101,7 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
   // violation that permanently fails the stream — so nothing may leave
   // before the local baseline has passed.
   let localSeen = false
-  let buffered: unknown[] = []
+  let buffered: { frame: unknown; current?: () => boolean }[] = []
 
   /** Convert one remote control frame into the projection frames the UI
    * understands (empty for anything malformed). */
@@ -1196,21 +1206,22 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
       if (isPlainObject(frame) && frame.type === 'baseline' && !localSeen) {
         localSeen = true
         // The baseline opens the stream; the buffered remote output follows.
-        const out = [frame, ...buffered]
+        const out = [frame, ...buffered.filter(entry => entry.current?.() !== false).map(entry => entry.frame)]
         buffered = []
         return out
       }
       return [frame]
     },
 
-    onRemote(frame: unknown): unknown[] {
+    onRemote(frame: unknown, current?: () => boolean): unknown[] {
       if (!isPlainObject(frame)) {
         onDiagnostic?.('dropped a non-object session/control frame from the relay')
         return []
       }
       const converted = convert(frame)
       if (!localSeen) {
-        buffered.push(...converted)
+        buffered = buffered.filter(entry => entry.current?.() !== false)
+        for (const frame of converted) buffered.push({ frame, ...(current === undefined ? {} : { current }) })
         return []
       }
       return converted

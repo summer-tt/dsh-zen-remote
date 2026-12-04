@@ -1771,57 +1771,53 @@ function relayIdentityOf(client: RelayClient): MergerIdentity | undefined {
  * shape.
  */
 function createFrameChannel(): {
-  push: (frame: unknown) => void
+  push: (frame: unknown, current?: () => boolean) => void
   end: () => void
   fail: (error: unknown) => void
-  next: () => Promise<IteratorResult<unknown>>
+  next: () => Promise<IteratorResult<unknown> & { current?: (() => boolean) | undefined }>
 } {
-  const items: unknown[] = []
-  let waiter: { resolve: (result: IteratorResult<unknown>) => void; reject: (error: unknown) => void } | undefined
+  interface Entry { frame: unknown; current: (() => boolean) | undefined }
+  const items: Entry[] = []
+  let waiter: (() => void) | undefined
   let ended = false
   let failure: { error: unknown } | undefined
+  const wake = (): void => {
+    const resolve = waiter
+    waiter = undefined
+    resolve?.()
+  }
   return {
-    push(frame: unknown): void {
+    push(frame, current): void {
       if (ended) return
-      if (waiter !== undefined) {
-        const pending = waiter
-        waiter = undefined
-        pending.resolve({ value: frame, done: false })
-        return
-      }
-      items.push(frame)
+      items.push({ frame, current })
+      wake()
     },
     end(): void {
       if (ended) return
       ended = true
-      if (waiter !== undefined) {
-        const pending = waiter
-        waiter = undefined
-        pending.resolve({ value: undefined, done: true })
-      }
+      wake()
     },
-    fail(error: unknown): void {
+    fail(error): void {
       if (ended) return
       ended = true
-      if (waiter !== undefined) {
-        const pending = waiter
-        waiter = undefined
-        pending.reject(error)
-        return
-      }
       failure = { error }
+      wake()
     },
-    next(): Promise<IteratorResult<unknown>> {
-      if (items.length > 0) return Promise.resolve({ value: items.shift() as unknown, done: false })
-      if (failure !== undefined) {
-        const stored = failure
-        failure = undefined
-        return Promise.reject(stored.error)
+    async next() {
+      for (;;) {
+        const item = items.shift()
+        if (item !== undefined) {
+          if (item.current?.() !== false) return { value: item.frame, done: false as const, current: item.current }
+          continue
+        }
+        if (failure !== undefined) {
+          const stored = failure
+          failure = undefined
+          throw stored.error
+        }
+        if (ended) return { value: undefined, done: true }
+        await new Promise<void>(resolve => { waiter = resolve })
       }
-      if (ended) return Promise.resolve({ value: undefined, done: true })
-      return new Promise((resolve, reject) => {
-        waiter = { resolve, reject }
-      })
     },
   }
 }
@@ -2194,7 +2190,9 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
         try {
           const stream = deps.sharedReads.open(relay, endpoint, controller.signal)
           let served = false
-          for await (const frame of stream) {
+          for await (const delivery of stream) {
+            if (!delivery.current()) continue
+            const { frame } = delivery
             // `signal.aborted` too (T23b2-fix3): after an abort (server
             // change, unpair/revocation, teardown) the transport may still
             // hand over lines it had already decoded — they must not reach
@@ -2210,7 +2208,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
             // session the user JUST opened must keep its tombstone.
             informCurrentSession()
             deps.onRemoteFrame?.(identity.serverId, endpoint, frame)
-            const out = merger.onRemote(frame)
+            const out = merger.onRemote(frame, delivery.current)
             for (const outFrame of out) channel.push(outFrame)
             noteForwardedSessions(out)
             // A close frame may have created a kept tombstone (T58) — start
@@ -2266,7 +2264,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
     while (true) {
       const result = await channel.next()
       if (result.done === true) break
-      yield result.value
+      if (result.current?.() !== false) yield result.value
     }
   } finally {
     alive = false
@@ -3163,9 +3161,9 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
   const workspaceMergerOf = (slot: PoolGlobalSlot): WorkspaceMerger | undefined =>
     slot.kind === 'workspace' ? (slot.merger as WorkspaceMerger) : undefined
 
-  const pushOut = (frames: readonly unknown[]): void => {
+  const pushOut = (frames: readonly unknown[], current?: () => boolean): void => {
     if (frames.length === 0) return
-    for (const frame of frames) channel.push(frame)
+    for (const frame of frames) channel.push(frame, current)
     if (isWorkspace) {
       const ids = virtualSessionIdsInWorkspaceFrames(frames)
       if (ids.length > 0) deps.summarySync.noteForwardedSessionIds(ids)
@@ -3192,9 +3190,9 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     const parts = orderedRemoteParts()
     return composeMergedWorkspaceFrames(localLists, parts.map((part) => part.remote))
   }
-  const pushCanonicalTrio = (): void => {
+  const pushCanonicalTrio = (current?: () => boolean): void => {
     const composed = composedFrames()
-    if (composed !== undefined) pushOut([composed.order, composed.archived, composed.pinned])
+    if (composed !== undefined) pushOut([composed.order, composed.archived, composed.pinned], current)
   }
 
   // -- current-session judging (T58/T62), across every slot ------------------
@@ -3312,7 +3310,9 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
         try {
           const stream = deps.sharedReads.open(slot.client, endpoint, controller.signal)
           let served = false
-          for await (const frame of stream) {
+          for await (const delivery of stream) {
+            if (!delivery.current()) continue
+            const { frame } = delivery
             // Post-abort lines the transport already decoded must not reach
             // the merger (same discipline as the single-server pumps).
             if (!alive || slot.removed || controller.signal.aborted) break
@@ -3322,13 +3322,13 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
             }
             informCurrentSession()
             deps.onRemoteFrame?.(slot.serverId, endpoint, frame)
-            const out = slot.merger.onRemote(frame)
+            const out = slot.merger.onRemote(frame, delivery.current)
             if (out.length > 0) {
               if (isWorkspace) {
-                pushOut(out.filter((outFrame) => isPlainObject(outFrame) && (outFrame.type === 'upsert' || outFrame.type === 'remove')))
-                pushCanonicalTrio()
+                pushOut(out.filter((outFrame) => isPlainObject(outFrame) && (outFrame.type === 'upsert' || outFrame.type === 'remove')), delivery.current)
+                pushCanonicalTrio(delivery.current)
               } else {
-                pushOut(out)
+                pushOut(out, delivery.current)
               }
             }
             ensureSessionPoll()
@@ -3364,7 +3364,8 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
       if (serverId === undefined) continue
       seen.add(serverId)
       const existing = slots.get(serverId)
-      if (existing !== undefined) {
+      if (existing !== undefined && existing.client !== entry.client) removeSlot(serverId, existing)
+      else if (existing !== undefined) {
         if (existing.viewName !== entry.displayName) refreshOneViewName(existing, entry.displayName)
         continue
       }
@@ -3587,7 +3588,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     while (true) {
       const result = await channel.next()
       if (result.done === true) break
-      yield result.value
+      if (result.current?.() !== false) yield result.value
     }
   } finally {
     alive = false
@@ -5044,7 +5045,6 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   // single-server code paths read THESE (never the optional originals), so
   // the old behavior stays byte-identical without a narrowing dance.
   const singleRelay = relay as RelayClient
-  const sharedReads = new SharedReadStreams()
   const singleGetServerId = getServerId as () => string | undefined
   const historyRoutes = new Map<string, HistoryRoute>()
   /**
@@ -5660,6 +5660,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     if (incompatible.length >= MAX_INCOMPATIBLE_CALLS) incompatible.shift()
     incompatible.push({ time: Date.now(), endpoint, code })
   }
+  const sharedReads = new SharedReadStreams(clock, recordFailure)
 
   const failEnvelope = (
     endpoint: string,

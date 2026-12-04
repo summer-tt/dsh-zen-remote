@@ -355,7 +355,9 @@ export interface RelayClient {
    * cached "online" verdict from outliving the credentials it was earned
    * with. */
   readonly lastHandshakeDigest: string | undefined
-  /** Opaque identity of the current credentials after an authenticated handshake. */
+  /** Opaque identity of the current credentials after an authenticated handshake, including during reconnect. */
+  readonly authenticatedCredentialsIdentity: object | undefined
+  /** Identity usable for an online history admission attempt. */
   readonly historyAdmissionIdentity: object | undefined
   /** Epoch ms of the next automatic reconnect, or null while none is
    * scheduled (connected, attempting, or in a state that never reconnects).
@@ -2795,11 +2797,14 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     get lastHandshakeDigest(): string | undefined {
       return lastHandshakeDigest
     },
-    get historyAdmissionIdentity(): object | undefined {
+    get authenticatedCredentialsIdentity(): object | undefined {
       const creds = currentCredentials()
-      if (state !== 'online' || creds === undefined) return undefined
+      if (state === 'unpaired' || state === 'revoked' || creds === undefined) return undefined
       const current = relayCredentialsDigest(creds.url, creds.token)
       return current === lastHandshakeDigest && current === credentialsDigest ? historyAdmissionIdentity : undefined
+    },
+    get historyAdmissionIdentity(): object | undefined {
+      return state === 'online' ? this.authenticatedCredentialsIdentity : undefined
     },
     get nextRetryAt(): number | null {
       return nextRetryAt

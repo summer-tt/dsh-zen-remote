@@ -108,6 +108,7 @@ function createMultiRelay(serverId, overrides = {}) {
   const relay = {
     serverId,
     state: 'online',
+    authenticatedCredentialsIdentity: {},
     compat: undefined,
     handshakeInfo: { relayProtocol: 1, serverId, serverName: 'server', dshVersion: '0.0.0', fingerprints: {} },
     invokes: [],

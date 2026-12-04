@@ -92,6 +92,7 @@ function createFakeRelay() {
     streamFrames: [],
     streamThrow: undefined,
     state: 'online',
+    authenticatedCredentialsIdentity: {},
     historyAdmissionIdentity: {},
     handshakeInfo: { relayProtocol: 1, serverId: SERVER_ID, serverName: '测试服务器', dshVersion: '0.0.0', fingerprints: {} },
     subscribe(listener) {
@@ -258,6 +259,8 @@ function createControllableRelay(overrides = {}) {
   const listeners = new Set()
   const relay = {
     state: 'online',
+    authenticatedCredentialsIdentity: {},
+    historyAdmissionIdentity: {},
     handshakeInfo: { relayProtocol: 1, serverId: SERVER_ID, serverName: '主服务器', dshVersion: '0.0.0', fingerprints: {} },
     invokes: [],
     streams: [],
