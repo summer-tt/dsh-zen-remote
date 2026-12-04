@@ -915,7 +915,7 @@ export interface InstallInterceptOptions {
 
 export interface InterceptHandle {
   readDesktopHistoryPage(id: string, scope: { serverId: string; cacheEpoch: string; cacheRevision: number },
-    throughSeq: number, beforeSeq: number, signal: AbortSignal): Promise<unknown>
+    throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string): Promise<unknown>
   /** Remove both own properties, restoring exactly what was installed over
    * (another wrapper's value, or nothing). Idempotent. */
   uninstall(): void
@@ -5921,6 +5921,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (pageRequest !== undefined) {
         delete pageRequest.localHistoryVersion
         delete pageRequest.remoteHistoryPageVersion
+        delete pageRequest.ifRemoteHistoryVersion
       }
       const pageBeforeSeq = pageRequest?.beforeSeq
       const pageThroughSeq = pageRequest?.throughSeq
@@ -7769,7 +7770,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   log?.('intercept installed (shape notes: %s)', shape.ok ? shape.notes.join('; ') || 'none' : 'n/a')
 
   return {
-    async readDesktopHistoryPage(id, scope, throughSeq, beforeSeq, signal) {
+    async readDesktopHistoryPage(id, scope, throughSeq, beforeSeq, signal, ifVersion) {
       signal.throwIfAborted()
       const target = fromVirtual(id)
       if (target?.serverId !== scope.serverId) return undefined
@@ -7780,6 +7781,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       try {
         const page = await route.client.invoke('session', 'page', { request: {
           address: { kind: 'session', sessionId: target.id }, throughSeq, beforeSeq,
+          ...(ifVersion === undefined ? {} : { ifRemoteHistoryVersion: ifVersion }),
         } }, historyRouteSignal(route, signal), route.leg, route.shareEpoch)
         signal.throwIfAborted()
         return isCurrentHistoryRoute(route) ? page : undefined

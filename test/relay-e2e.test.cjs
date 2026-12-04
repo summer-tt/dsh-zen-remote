@@ -1013,7 +1013,9 @@ test('v4 pages require the current share epoch and recheck the Host version befo
     readRelayHistoryPage: async (request, _signal, check) => {
       assert.equal(request.remoteHistoryPageVersion, 4)
       authorized = check()
-      return { records: [], historyVersion: 'host-version' }
+      return request.ifRemoteHistoryVersion === 'host-version'
+        ? { notModified: true, historyVersion: 'host-version' }
+        : { records: [], historyVersion: 'host-version' }
     },
     isCurrentRelayHistoryVersion: (id, version) => current && id === 'session-a' && version === 'host-version',
   }
@@ -1041,6 +1043,9 @@ test('v4 pages require the current share epoch and recheck the Host version befo
   const id = toVirtual(browser.serverId, 'session-a')
   assert.deepEqual(browser.desktopRewinds[0], { id, scope })
   assert.deepEqual(await browser.handle.readDesktopHistoryPage(id, scope, 8, 3, controller.signal), page.value)
+  assert.deepEqual(await browser.handle.readDesktopHistoryPage(id, scope, 8, 3, controller.signal, 'host-version'), {
+    notModified: true, historyVersion: 'host-version',
+  })
   assert.equal(await browser.handle.readDesktopHistoryPage(id, { ...scope, cacheRevision: scope.cacheRevision + 1 }, 8, 3, controller.signal),
     undefined)
   current = false
