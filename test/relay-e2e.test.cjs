@@ -1017,6 +1017,12 @@ test('v4 pages require the current share epoch and recheck the Host version befo
         ? { notModified: true, historyVersion: 'host-version' }
         : { records: [], historyVersion: 'host-version', header: { id: 'session-a' } }
     },
+    async *followRelayHistory(request, _signal, check) {
+      assert.equal(check(), true)
+      assert.equal(request.address.sessionId, 'session-a')
+      yield { type: 'snapshot', header: { id: 'session-a' }, records: [], historyVersion: 'host-version',
+        desktopHistoryOpening: request.desktopHistoryOpening, cursor: 4 }
+    },
     isCurrentRelayHistoryVersion: (id, version) => current && id === 'session-a' && version === 'host-version',
   }
   const env = await boot({ shared: ['session-a'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }) })
@@ -1048,8 +1054,14 @@ test('v4 pages require the current share epoch and recheck the Host version befo
   })
   assert.equal(await browser.handle.readDesktopHistoryPage(id, { ...scope, cacheRevision: scope.cacheRevision + 1 }, 8, 3, controller.signal),
     undefined)
+  const desktopHistoryOpening = { historyVersion: 'host-version', startSeq: 0, endSeq: 5 }
+  const follow = () => env.client.openStream('session', 'follow', {
+    request: { ...FOLLOW_ARGS.request, remoteHistoryPageVersion: 4, desktopHistoryOpening },
+  }, controller.signal, { historyEventLeg: ready.leg })[Symbol.asyncIterator]()
+  assert.deepEqual((await collectFrames(follow(), 1))[0].desktopHistoryOpening, desktopHistoryOpening)
   current = false
   await assert.rejects(read(ready.shareEpoch), error => error.code === 'history-version-changed')
+  await assert.rejects(follow().next(), error => error.code === 'history-version-changed')
 })
 
 test('legacy history declines pending pages across a share change and accepts fresh ones', async (t) => {

@@ -3835,10 +3835,34 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           hangUp.abort()
         }
         historyLeg?.historySignal?.addEventListener('abort', historyRouteChanged, { once: true })
+        const followRequest = isPlainObject(args) && isPlainObject(args.request) ? args.request : undefined
+        const followAddress = followRequest?.address
+        const followService = historyLeg?.historyService
+        const followId = isPlainObject(followAddress) && followAddress.kind === 'session' && typeof followAddress.sessionId === 'string'
+          ? followAddress.sessionId : undefined
+        const attestedFollow = historyLeg?.historyPageVersion === 4 && followRequest?.remoteHistoryPageVersion === 4
+          && followId !== undefined && supportsAttestedHistory(followService)
+          && 'followRelayHistory' in followService && typeof followService.followRelayHistory === 'function'
+          ? followService.followRelayHistory.bind(followService) as (
+            request: unknown, signal: AbortSignal, authorized: () => boolean,
+          ) => AsyncIterable<unknown> : undefined
+        const followShareEpoch = shareEpoch
+        const followAuthorized = (): boolean => followId !== undefined && isAccessible(followId)
+          && followShareEpoch === shareEpoch && currentHistoryLeg(device, body.historyEventLeg) === historyLeg
         const prepareVerifiedFrame = historyLeg === undefined ? undefined : (frame: unknown): unknown | null => {
-          if (currentHistoryLeg(device, body.historyEventLeg) === historyLeg) return frame
-          historyRouteChanged()
-          return null
+          if (currentHistoryLeg(device, body.historyEventLeg) !== historyLeg || (attestedFollow !== undefined && !followAuthorized())) {
+            historyRouteChanged()
+            return null
+          }
+          const snapshot = isPlainObject(frame) ? frame.frame : undefined
+          if (attestedFollow !== undefined && followId !== undefined && isPlainObject(snapshot)
+            && snapshot.type === 'snapshot' && typeof snapshot.historyVersion === 'string'
+            && supportsAttestedHistory(followService) && !followService.isCurrentRelayHistoryVersion(followId, snapshot.historyVersion)) {
+            closeWith({ type: 'error', error: { code: 'history-version-changed' } })
+            hangUp.abort()
+            return null
+          }
+          return frame
         }
 
         let unsubscribe = (): void => {}
@@ -4141,7 +4165,9 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             const iterable =
               eventsSub !== undefined
                 ? await openEventsStream(hangUp.signal)
-                : await gateway.stream(
+                : attestedFollow !== undefined
+                  ? attestedFollow(followRequest, hangUp.signal, followAuthorized)
+                  : await gateway.stream(
                     withPeer(
                       {
                         namespace,
