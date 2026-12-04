@@ -878,6 +878,8 @@ export interface InstallInterceptOptions {
   pool?: RelayPool
   /** Exact Peer used by the authenticated standard Web transport. */
   getHistoryBrowserPeer?: () => unknown
+  /** Forward a verified rewind to the private Desktop Host channel when installed. */
+  onDesktopHistoryRewind?: (id: string, scope: { serverId: string; cacheEpoch: string; cacheRevision: number }) => void
   /** Progress logging, wired to the context logger by index.ts. */
   log?: (format: string, ...args: unknown[]) => void
   /** Clock/timers for the merged streams' reopen backoff (CP4); defaults to
@@ -7451,6 +7453,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               rewind: (route, sessionId) => {
                 if (!isCurrentHistoryRoute(route)) return false
                 historyCache?.deleteSessionFamily(route.serverId, sessionId)
+                if (route.historyPageVersion === 4 && route.cacheAuthorization !== undefined) {
+                  const { cacheEpoch, cacheRevision } = route.cacheAuthorization
+                  options.onDesktopHistoryRewind?.(toVirtual(route.serverId, sessionId), { serverId: route.serverId, cacheEpoch, cacheRevision })
+                }
                 return true
               },
               change(route, available, suspended) {

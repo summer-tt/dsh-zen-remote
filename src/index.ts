@@ -2045,6 +2045,13 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         // from the wiring with the row client.)
         pool: relayPool,
         getHistoryBrowserPeer: () => gatewayCtx.reflect.get('connection')?.browserPeer,
+        onDesktopHistoryRewind(id, scope) {
+          const proxy = gatewayCtx.reflect.get('sessionController') as Record<PropertyKey, unknown> | undefined
+          const controller = proxy?.[symbols.original] as {
+            invalidateDesktopRelayHistory?: (id: string, authorization: typeof scope) => void
+          } | undefined
+          controller?.invalidateDesktopRelayHistory?.(id, scope)
+        },
         getCurrentSession: () => reportedCurrentSession,
         lang: resolveActiveLang,
         // PB-25b: each merged stream reports its real-session inventory

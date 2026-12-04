@@ -650,7 +650,9 @@ async function openHistoryBrowser(t, env, poolExtra = {}) {
     if (endpoint === '$events') return gate.iterable
     return (async function* () { yield { type: 'baseline', value: { items: [] } } })()
   }
-  const handle = installIntercept({ raw: gateway, pool, getHistoryBrowserPeer: () => currentPeer, prewarm: false })
+  const desktopRewinds = []
+  const handle = installIntercept({ raw: gateway, pool, getHistoryBrowserPeer: () => currentPeer, prewarm: false,
+    onDesktopHistoryRewind: (id, scope) => desktopRewinds.push({ id, scope }) })
   wiring.notePoolEvent = () => handle.notePoolEvent()
   t.after(async () => {
     controller.abort()
@@ -731,7 +733,7 @@ async function openHistoryBrowser(t, env, poolExtra = {}) {
     return { frames, close }
   }
   return {
-    abortLocalLeg, address, client, follow, frames, gateway, handle, nextRoute, openWindow, page, peer, pool, serverId, serverUrl,
+    abortLocalLeg, address, client, desktopRewinds, follow, frames, gateway, handle, nextRoute, openWindow, page, peer, pool, serverId, serverUrl,
     closeInitialWindow() { reopen = false; abortLocalLeg(); return reading },
     changePeer() { currentPeer = { principal: { kind: 'owner' } } },
   }
@@ -1033,6 +1035,11 @@ test('v4 pages require the current share epoch and recheck the Host version befo
   assert.deepEqual(await browser.page(epoch, { localHistoryVersion: true }), { ok: true, value: { records: [] } })
   const page = await browser.page(epoch, { remoteHistoryPageVersion: 4 })
   assert.deepEqual(page, { ok: true, value: { records: [], historyVersion: 'host-version' } })
+  env.handler.invalidateHistoryPages('session-a')
+  await waitFor(() => browser.desktopRewinds.length === 1)
+  assert.deepEqual(browser.desktopRewinds[0], { id: toVirtual(browser.serverId, 'session-a'), scope: {
+    serverId: browser.serverId, cacheEpoch: route.args[0].cacheEpoch, cacheRevision: route.args[0].cacheRevision,
+  } })
   current = false
   await assert.rejects(read(ready.shareEpoch), error => error.code === 'history-version-changed')
 })

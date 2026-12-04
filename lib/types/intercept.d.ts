@@ -364,6 +364,12 @@ export interface InstallInterceptOptions {
     pool?: RelayPool;
     /** Exact Peer used by the authenticated standard Web transport. */
     getHistoryBrowserPeer?: () => unknown;
+    /** Forward a verified rewind to the private Desktop Host channel when installed. */
+    onDesktopHistoryRewind?: (id: string, scope: {
+        serverId: string;
+        cacheEpoch: string;
+        cacheRevision: number;
+    }) => void;
     /** Progress logging, wired to the context logger by index.ts. */
     log?: (format: string, ...args: unknown[]) => void;
     /** Clock/timers for the merged streams' reopen backoff (CP4); defaults to
