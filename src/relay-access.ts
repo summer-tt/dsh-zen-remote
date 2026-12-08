@@ -279,6 +279,10 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'zenRemote/submitCompact': { fields: ['agentId'] },
   'zenRemote/compactStatus': { fields: ['agentId'] },
   'zenRemote/cancelCompact': { fields: ['agentId'] },
+  // Global search is prefiltered inside the worker before matching and counting.
+  'zenConversationSearch/search': { fields: [] },
+  'zenConversationSearch/sessionHits': { fields: ['sessionId'] },
+  'zenConversationSearch/message': { fields: ['sessionId'] },
   'agentPresets/select': { fields: ['agentId'] },
   // The @ resolver's answer lists EVERY server session with title, cwd and a
   // ready-made mention — it travels only through the row filter that drops

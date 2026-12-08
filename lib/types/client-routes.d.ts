@@ -36,6 +36,7 @@ import type { RelayPool } from './relay-pool.js';
 import type { WorkspaceHostOperation } from './client-data/workspace-host.js';
 /** Prefix all client routes live under (one webServer prefix registration). */
 export declare const CLIENT_ROUTE_PREFIX = "/_dsh/zen-remote/client";
+export declare const CLIENT_CONVERSATION_SEARCH_ROUTE = "/_dsh/zen-remote/client/conversation-search";
 export declare const CLIENT_SESSION_HOSTS_ROUTE = "/_dsh/zen-remote/client/session-hosts";
 export declare const CLIENT_SESSION_HOST_ROUTE = "/_dsh/zen-remote/client/session-host";
 export interface SessionHostSummary {

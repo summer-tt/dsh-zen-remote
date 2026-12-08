@@ -75,6 +75,7 @@ function makeParts(name, overrides = {}) {
     ...(overrides.drainSlackBytes !== undefined ? { drainSlackBytes: overrides.drainSlackBytes } : {}),
     ...(overrides.compressFrame !== undefined ? { compressFrame: overrides.compressFrame } : {}),
     ...(overrides.supportsAsyncCompact !== undefined ? { supportsAsyncCompact: overrides.supportsAsyncCompact } : {}),
+    ...(overrides.getConversationSearch ? { getConversationSearch: overrides.getConversationSearch } : {}),
   })
   return { handler, calls, streamCalls, gateway, store, home }
 }
@@ -2880,6 +2881,97 @@ test('workspace registration filters unshared session IDs when reusing a directo
     ok: true, value: { ...value, workspace: { ...value.workspace, sessionIds: ['shared'] } },
   })
   assert.deepEqual(calls.map(({ namespace, method, args }) => ({ namespace, method, args })), [body])
+})
+
+test('conversation search relay prefilters candidates, authorizes point reads and resolves the live service', async (t) => {
+  let service
+  const parts = makeParts('conversation-search', { getConversationSearch: () => service, parentOf: id => id === 'child' ? 'shared' : undefined })
+  parts.store.share('shared')
+  const server = await startServer(parts.handler)
+  t.after(server.stop)
+  const pathName = '/_dsh/zen-remote/relay/v1/invoke'
+  const invoke = (method, args, headers = AUTH, extra) => server.fetch(pathName, post(pathName, {
+    namespace: 'zenConversationSearch', method, args, ...extra,
+  }, headers))
+  const refused = async (call, status, code) => {
+    const response = await call
+    assert.equal(response.status, status)
+    assert.deepEqual(await response.json(), { ok: false, error: { code } })
+  }
+  await refused(invoke('search', { query: 'needle' }, {}), 401, 'relay-unauthorized')
+  await refused(invoke('search', { query: 'needle' }, { ...AUTH, 'x-zen-remote-device': '' }), 403, 'forbidden')
+  await refused(invoke('search', { query: 'needle' }), 501, 'remote-unsupported')
+  const work = []
+  service = {
+    async search(query, options, isAccessible) {
+      assert.equal(this, service)
+      assert.deepEqual(options, { includeSubagents: true, limit: 1 })
+      const candidates = ['private', 'shared', 'child'].filter(isAccessible)
+      work.push(...candidates)
+      return { query: { text: query }, tookMs: 1, totalSessions: candidates.length, truncated: true, results: [{ sessionId: candidates[0] }] }
+    },
+    async sessionHits(sessionId) {
+      work.push(sessionId)
+      return { sessionId, title: 'Session', hitCount: 0, hitsTruncated: false, hits: [] }
+    },
+    async message(sessionId, seq) {
+      work.push(sessionId)
+      if (seq === 99) throw Object.assign(new Error('private worker text'), { code: 'indexing' })
+      return { found: true, sessionId, seq, text: 'message' }
+    },
+  }
+  await refused(invoke('search', { query: 'needle', options: { allowedSessionIds: ['private'] } }), 400, 'bad-request')
+  await refused(invoke('search', { query: 'needle' }, AUTH, { allowedSessionIds: ['private'] }), 400, 'bad-request')
+  await refused(invoke('sessionHits', { query: 'needle', sessionId: 'private' }), 403, 'not-shared')
+  await refused(invoke('message', { sessionId: 'private', seq: 7 }), 403, 'not-shared')
+  assert.deepEqual(work, [])
+  assert.deepEqual(await (await invoke('search', { query: 'needle', options: { includeSubagents: true, limit: 1 } })).json(), {
+    ok: true, value: { query: { text: 'needle' }, tookMs: 1, totalSessions: 2, truncated: true, results: [{ sessionId: 'shared' }] },
+  })
+  assert.deepEqual(await (await invoke('sessionHits', { query: 'needle', sessionId: 'child' })).json(), {
+    ok: true, value: { sessionId: 'child', title: 'Session', hitCount: 0, hitsTruncated: false, hits: [] },
+  })
+  assert.deepEqual(await (await invoke('message', { sessionId: 'shared', seq: 7 })).json(), {
+    ok: true, value: { found: true, sessionId: 'shared', seq: 7, text: 'message' },
+  })
+  await refused(invoke('message', { sessionId: 'shared', seq: 99 }), 503, 'indexing')
+  assert.deepEqual(work, ['shared', 'child', 'child', 'shared', 'shared'])
+  assert.deepEqual(parts.calls, [], 'search must go directly to the current worker service')
+})
+
+test('conversation search relay fails closed if sharing changes after worker admission', async (t) => {
+  let pending
+  const pause = data => new Promise(resolve => { pending = () => resolve(data) })
+  const parts = makeParts('conversation-search-revoked', { getConversationSearch: () => ({
+    search(query, options, isAccessible) {
+      assert.equal(isAccessible('shared'), true)
+      assert.equal(isAccessible('hidden-by-limit'), true)
+      return pause({ query, tookMs: 8, totalSessions: 2, truncated: true, results: [{ sessionId: 'shared' }] })
+    },
+    sessionHits: (sessionId) => pause({ sessionId, title: 'private after revocation', hitCount: 1, hitsTruncated: false, hits: ['private'] }),
+    message: (sessionId, seq) => pause({ found: true, sessionId, seq, text: 'private after revocation' }),
+  }) })
+  const server = await startServer(parts.handler)
+  t.after(server.stop)
+  const pathName = '/_dsh/zen-remote/relay/v1/invoke'
+  const invoke = (method, args) => server.fetch(pathName, post(pathName, { namespace: 'zenConversationSearch', method, args }, AUTH))
+  for (const [method, args, revoked] of [
+    ['search', { query: 'x', options: { limit: 1 } }, 'hidden-by-limit'],
+    ['sessionHits', { sessionId: 'shared', query: 'x' }, 'shared'],
+    ['message', { sessionId: 'shared', seq: 1 }, 'shared'],
+  ]) {
+    parts.store.share('shared')
+    parts.store.share('hidden-by-limit')
+    pending = undefined
+    const response = invoke(method, args)
+    await waitFor(() => pending !== undefined)
+    parts.store.unshare(revoked)
+    parts.store.share(revoked)
+    pending()
+    const reply = await response
+    assert.equal(reply.status, 403)
+    assert.deepEqual(await reply.json(), { ok: false, error: { code: 'not-shared' } })
+  }
 })
 
 // ---- async compact: admission, capacity and handler lifetime ----------------------

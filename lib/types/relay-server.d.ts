@@ -133,6 +133,8 @@ export interface RelayHandlerOptions {
      *  an `ordinaryDevice`: a peer that can reach a shared session over the
      *  relay can compact it too. */
     supportsAsyncCompact?: () => boolean;
+    /** The live worker service, which the search plugin can add or remove independently. */
+    getConversationSearch?: () => unknown;
     /** Create and submit on behalf of an authenticated paired device. */
     describeDraftModelControls?: (address: DraftControlsAddress) => Promise<DraftModelControls>;
     createWithFirstMessage?: (device: string, request: unknown, authorize: (phase: 'admission' | 'share') => void) => Promise<{

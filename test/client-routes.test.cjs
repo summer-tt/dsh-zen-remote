@@ -2351,6 +2351,93 @@ test('MS-5 network-hint pool mode: one probe-and-restore sweep answers the hint'
   }
 })
 
+test('conversation search roster is local, owner-only, and includes offline pairings', async (t) => {
+  const pending = makeEntry('pending', 'eeeeeeee', gwUrl, 'Pending')
+  pending.identityPending = true
+  const pool = fakePool([
+    makeEntry('online', 'abcd1234', gwUrl, 'Online'),
+    makeEntry('offline', 'ffffffff', gwUrl, 'Offline', { state: 'offline', handshakeInfo: undefined }),
+    makeEntry('revoked', 'dddddddd', gwUrl, 'Revoked', { state: 'revoked' }),
+    makeEntry('unknown', undefined, gwUrl, 'Unknown', { state: 'connecting' }),
+    pending,
+  ])
+  const admit = req => ({ peer: { principal: { kind: req.headers['test-principal'] } } })
+  const { server, port } = await startClientServer(makeRow(), { pool, admit })
+  t.after(() => closeServer(server))
+  const path = routes.CLIENT_CONVERSATION_SEARCH_ROUTE
+  const headers = { 'test-principal': 'owner' }
+  assert.deepEqual(JSON.parse((await request(port, { path, headers })).body), { ok: true, hosts: [
+    { id: 'abcd1234', name: 'Online', online: true }, { id: 'ffffffff', name: 'Offline', online: false },
+  ] })
+  assert.equal((await request(port, { path })).status, 403)
+  assert.equal((await request(port, { path, headers: { 'test-principal': 'guest' } })).status, 403)
+  assert.equal((await request(port, { path, headers: { ...headers, 'x-zen-remote-via': 'gateway' } })).status, 403)
+  assert.equal((await request(port, { path, headers: { ...headers, 'sec-fetch-site': 'cross-site' } })).status, 403)
+  assert.equal((await request(port, { path, headers, method: 'PUT' })).status, 405)
+  assert.equal((await request(port, { path: `${path}?hostId=abcdef01`, headers })).status, 400)
+})
+
+test('conversation search rewrites only structured ids and rejects forged locators and options', async (t) => {
+  const hostId = 'ffffffff'
+  const original = 'session-shared~child'
+  const sessionId = toVirtual(hostId, original)
+  const calls = []
+  const target = makeEntry('target', hostId, gwUrl, 'Target', {
+    invoke: async (namespace, method, args, signal) => {
+      assert.equal(signal.aborted, false)
+      calls.push({ namespace, method, args })
+      if (args.query === 'unsupported') throw new RelayError('forbidden-method', '', 403)
+      if (args.query === 'replaced') target.client.authenticatedCredentialsIdentity = {}
+      if (method === 'search') return { query: { text: args.query }, tookMs: 2, totalSessions: 1, truncated: false, results: [
+        { sessionId: original, title: original, hits: [{ snippet: original }] },
+      ] }
+      if (method === 'sessionHits') return { sessionId: args.sessionId, title: 'Shared', hitCount: 0, hitsTruncated: false, hits: [] }
+      return { found: false, sessionId: args.sessionId, seq: args.seq }
+    },
+  })
+  const pool = fakePool([target, makeEntry('offline', 'abcd1234', gwUrl, 'Offline', { state: 'offline' })])
+  const { server, port } = await startClientServer(makeRow(), { pool, admit: () => ({ peer: { principal: { kind: 'owner' } } }) })
+  t.after(() => closeServer(server))
+  const post = async body => {
+    const response = await request(port, { path: routes.CLIENT_CONVERSATION_SEARCH_ROUTE, method: 'POST', body: { hostId, ...body } })
+    return { status: response.status, json: JSON.parse(response.body) }
+  }
+  for (const invalid of [
+    { operation: 'search', query: 'x', allowedSessionIds: [original] },
+    { operation: 'search', query: 'x', options: { allowedSessionIds: [original] } },
+    { operation: 'search', query: 'x', sessionId },
+    { operation: 'message', sessionId, seq: -1 },
+    { operation: 'message', sessionId, seq: 1, query: 'x' },
+    { operation: 'message', sessionId: original, seq: 1 },
+    { operation: 'sessionHits', sessionId: toVirtual('abcd1234', original), query: 'x' },
+    { operation: 'sessionHits', sessionId, query: 'x', options: { limit: 3 } },
+  ]) assert.equal((await post(invalid)).status, 400)
+  assert.equal((await post({ hostId: 'abcd1234', operation: 'search', query: 'x' })).status, 503)
+  assert.equal((await post({ hostId: 'aaaaaaaa', operation: 'search', query: 'x' })).status, 404)
+  assert.deepEqual(calls, [])
+  const options = { caseSensitive: true, kinds: ['tool'], includeSubagents: true, limit: 3 }
+  assert.deepEqual((await post({ operation: 'search', query: 'needle', options })).json, { ok: true, value: {
+    query: { text: 'needle' }, tookMs: 2, totalSessions: 1, truncated: false,
+    results: [{ sessionId, title: original, hits: [{ snippet: original }] }],
+  } })
+  assert.deepEqual((await post({ operation: 'sessionHits', sessionId, query: 'needle' })).json, { ok: true, value: {
+    sessionId, title: 'Shared', hitCount: 0, hitsTruncated: false, hits: [],
+  } })
+  assert.deepEqual((await post({ operation: 'message', sessionId, seq: 0 })).json, { ok: true, value: { found: false, sessionId, seq: 0 } })
+  assert.deepEqual(calls, [
+    { namespace: 'zenConversationSearch', method: 'search', args: { query: 'needle', options } },
+    { namespace: 'zenConversationSearch', method: 'sessionHits', args: { sessionId: original, query: 'needle' } },
+    { namespace: 'zenConversationSearch', method: 'message', args: { sessionId: original, seq: 0 } },
+  ])
+  assert.deepEqual(await post({ operation: 'search', query: 'unsupported' }), {
+    status: 501, json: { ok: false, error: { code: 'remote-unsupported' } },
+  })
+  const rebound = await post({ operation: 'search', query: 'replaced' })
+  assert.equal(rebound.status, 409)
+  assert.equal(rebound.json.error.code, 'remote-mismatch')
+  assert.equal(rebound.json.value, undefined)
+})
+
 test('session-hosts lists local and known paired identities without relay coordinates', async (t) => {
   const entries = [
     makeEntry('e1', 'abcd1234', 'http://10.0.0.1:3080', 'A'),

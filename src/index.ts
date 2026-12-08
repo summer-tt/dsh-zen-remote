@@ -1497,6 +1497,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             const controller = proxy?.[symbols.original] as { queueActionsVersion?: unknown } | undefined
             return controller?.queueActionsVersion === 2
           },
+          getConversationSearch: () => relayCtx.get('conversationSearch'),
           supportsAsyncCompact() {
             const commands = relayCtx.reflect.get('commands') as { execute?: unknown } | undefined
             return typeof commands?.execute === 'function'

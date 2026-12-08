@@ -29,6 +29,7 @@ import { DRAFT_PERMISSION_CATALOG, parseDraftPermissionAddress, type DraftPermis
 
 import { withPeer } from './owner-peer.js'
 import { ASYNC_COMPACT_NAMESPACE, CANCEL_COMPACT, COMPACT_STATUS, SUBMIT_COMPACT, createAsyncCompact, parseCompactRequest } from './async-compact.js'
+import { CONVERSATION_SEARCH_NAMESPACE, callConversationSearch, checkConversationSearchResult, isConversationSearchService, parseConversationSearchRequest } from './conversation-search.js'
 import { controlProjectionFrame } from './merge-streams.js'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { Readable, Transform } from 'node:stream'
@@ -315,6 +316,8 @@ export interface RelayHandlerOptions {
    *  an `ordinaryDevice`: a peer that can reach a shared session over the
    *  relay can compact it too. */
   supportsAsyncCompact?: () => boolean
+  /** The live worker service, which the search plugin can add or remove independently. */
+  getConversationSearch?: () => unknown
   /** Create and submit on behalf of an authenticated paired device. */
   describeDraftModelControls?: (address: DraftControlsAddress) => Promise<DraftModelControls>
   createWithFirstMessage?: (device: string, request: unknown, authorize: (phase: 'admission' | 'share') => void) => Promise<{ sessionId: string }>
@@ -2031,6 +2034,14 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
         return
       }
+      const isConversationSearch = namespace === CONVERSATION_SEARCH_NAMESPACE &&
+        (method === 'search' || method === 'sessionHits' || method === 'message')
+      const conversationSearch = isConversationSearch ? parseConversationSearchRequest(method, args) : undefined
+      if (isConversationSearch && (conversationSearch === undefined ||
+          Object.keys(body).some(key => key !== 'namespace' && key !== 'method' && key !== 'args'))) {
+        responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
+        return
+      }
       const queueEditDelivery = namespace === 'session' && method === 'promptQueueEdit'
       const isPrompt = queueEditDelivery || (namespace === 'session' && method === 'prompt')
       const promptRequest = isPrompt && isPlainObject(args) && isPlainObject(args.request) ? args.request : undefined
@@ -2149,6 +2160,77 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       res.on('close', onClientGone)
       if (res.destroyed) onClientGone()
       try {
+        if (conversationSearch !== undefined) {
+          if (hangUp.signal.aborted) return
+          if (device === '') {
+            responseJson(res, 403, { ok: false, error: { code: 'forbidden' } })
+            return
+          }
+          const service = options.getConversationSearch?.()
+          if (!isConversationSearchService(service)) {
+            responseJson(res, 501, { ok: false, error: { code: 'remote-unsupported' } })
+            return
+          }
+          const startedShareEpoch = shareEpoch
+          const allowed = new Set<string>()
+          if (conversationSearch.operation !== 'search') allowed.add(conversationSearch.sessionId)
+          const searchDeadline = AbortSignal.timeout(30_000)
+          const onTimeout = (): void => {
+            if (!res.destroyed && !res.writableEnded) responseJson(res, 504, { ok: false, error: { code: 'request-timeout' } })
+          }
+          const authorizationFailure = (): string | undefined => {
+            if (serverClosedReason !== null) return 'server-restart'
+            if (startedShareEpoch !== shareEpoch) return 'not-shared'
+            for (const id of allowed) if (!isAccessible(id)) return 'not-shared'
+            return undefined
+          }
+          const canSearch = (id: string): boolean => {
+            if (hangUp.signal.aborted || searchDeadline.aborted || serverClosedReason !== null ||
+                startedShareEpoch !== shareEpoch || !isAccessible(id)) return false
+            allowed.add(id)
+            return true
+          }
+          const denyIfChanged = (): boolean => {
+            const code = authorizationFailure()
+            if (code === undefined) return false
+            responseJson(res, 403, { ok: false, error: { code } })
+            return true
+          }
+          if (denyIfChanged()) return
+          searchDeadline.addEventListener('abort', onTimeout, { once: true })
+          try {
+            const value = await callConversationSearch(service, conversationSearch, canSearch)
+            if (hangUp.signal.aborted || searchDeadline.aborted || denyIfChanged()) return
+            const code = checkConversationSearchResult(conversationSearch, value, id => allowed.has(id))
+            if (code !== undefined) {
+              responseJson(res, code === 'not-shared' ? 403 : 502, { ok: false, error: { code } })
+              return
+            }
+            await responseCompressedJson(req, res, 200, { ok: true, value }, authorizationFailure)
+          } catch (error) {
+            if (hangUp.signal.aborted || searchDeadline.aborted || denyIfChanged()) return
+            const code = isPlainObject(error) ? error.code : undefined
+            switch (code) {
+              case 'bad-request':
+              case 'empty-query':
+              case 'bad-kinds':
+                responseJson(res, 400, { ok: false, error: { code } })
+                break
+              case 'unknown-session':
+                responseJson(res, 404, { ok: false, error: { code } })
+                break
+              case 'indexing':
+                responseJson(res, 503, { ok: false, error: { code } })
+                break
+              default:
+                responseJson(res, 502, { ok: false, error: { code: 'internal' } })
+            }
+          } finally {
+            // The worker API cannot cancel. Keep the invoke slot until the actual work settles.
+            searchDeadline.removeEventListener('abort', onTimeout)
+          }
+          return
+        }
         if (namespace === ASYNC_COMPACT_NAMESPACE && (method === SUBMIT_COMPACT || method === COMPACT_STATUS || method === CANCEL_COMPACT)) {
           if (hangUp.signal.aborted) return
           const request = parseCompactRequest(args)

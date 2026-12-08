@@ -83,6 +83,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { RelayError, defaultClock } from './relay-client.js'
 import { SharedReadStreams } from './shared-read-streams.js'
+import { CONVERSATION_SEARCH_NAMESPACE } from './conversation-search.js'
 import type { RelayClient, RelayClock, RelayState } from './relay-client.js'
 import type { RelayPool } from './relay-pool.js'
 import { checkGatewayShape } from './intercept-shape.js'
@@ -217,6 +218,9 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'zenRemote/submitCompact': ['agentId'],
   'zenRemote/compactStatus': ['agentId'],
   'zenRemote/cancelCompact': ['agentId'],
+  'zenConversationSearch/search': [],
+  'zenConversationSearch/sessionHits': ['sessionId'],
+  'zenConversationSearch/message': ['sessionId'],
   'agentPresets/select': ['agentId'],
   'sessionReferenceResolver/candidates': ['agentId'],
   // session feedback (T41a) — plain request.sessionId
@@ -452,6 +456,9 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   'toolResults/watch',
   'commands/list',
   'zenRemote/compactStatus',
+  'zenConversationSearch/search',
+  'zenConversationSearch/sessionHits',
+  'zenConversationSearch/message',
   'sessionReferenceResolver/candidates',
   'directoryPicker/list',
   'workspaceFiles/list',
@@ -7306,6 +7313,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     // contain id-shaped strings, and the deep scan below must never turn a
     // valid remote answer into a refusal.
     if (endpoint === '$events/result') return forwardEventResult(payload, signal, peer)
+    // These relay methods are reached through the owner-only HTTP route, which
+    // binds the chosen Host and virtualizes all three DTOs before returning them.
+    if (endpoint.startsWith(`${CONVERSATION_SEARCH_NAMESPACE}/`)) {
+      return failEnvelope(endpoint, 'remote-unsupported', copy().unsupported)
+    }
     let args = argsOf(payload)
     // The T52 selection split rides before the field scan: the provider is
     // not a registered field, so the scan below cannot see it — the route
