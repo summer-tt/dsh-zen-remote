@@ -191,6 +191,30 @@ test('a shape refusal installs nothing (wiring)', async () => {
   assert.ok(status.intercept.shape.reasons.length > 0)
 })
 
+test('client activation reconnects existing browser streams after the interceptor passes its probe', async (t) => {
+  const { apply } = await import(INDEX_URL)
+  const gateway = new Alpha3TypertGateway()
+  const peer = { principal: { kind: 'owner' }, interactions: 'answer', signal: new AbortController().signal }
+  const reconnected = []
+  gateway.reconnectBrowserStreams = function () {
+    assert.equal(this, gateway)
+    reconnected.push(this.streamCalls.at(-1)?.endpoint)
+  }
+  const wired = makeWiringCtx({
+    connection: { createPeer: () => peer },
+    typertGateway: { [symbols.original]: gateway },
+  })
+  t.after(() => { for (const dispose of wired.effects) dispose() })
+  apply(wired.ctx, { role: 'client' })
+  assert.deepEqual(reconnected, [], 'the browser stays connected while the probe is pending')
+  const deadline = Date.now() + 2_000
+  while (!wired.infos.some((args) => String(args[0]).includes('self-check passed'))) {
+    if (Date.now() > deadline) assert.fail('the interceptor did not pass self-check')
+    await flushAsync()
+  }
+  assert.deepEqual(reconnected, ['workspace/follow'])
+})
+
 test('issue #53: the intercept waits for the connection service — absent means no install, present means install + self-check pass', async () => {
   const { apply } = await import(INDEX_URL)
   const gateway = new Alpha3TypertGateway()

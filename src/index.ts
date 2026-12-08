@@ -2032,6 +2032,14 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         log: logWarn,
         info: (format, ...args) => { logInfo(`dsh-zen-remote ${format}`, ...args) },
         getPeer: createOwnerPeerSource(() => gatewayCtx.reflect.get('connection')),
+      }).then((result) => {
+        if (!result.ok || interceptHandle !== handle || !handle.diagnostics().installed) return
+        // A window can have opened local-only streams while the row was absent.
+        // A fresh browser carrier reopens them through the verified interceptor.
+        const reconnect: unknown = Reflect.get(raw, 'reconnectBrowserStreams')
+        if (typeof reconnect === 'function') Reflect.apply(reconnect, raw, [])
+      }).catch((error: unknown) => {
+        logWarn('dsh-zen-remote could not reconnect browser streams: %s', message(error))
       })
     })
     // The exact-fetch-route interception (T51): the local backend's
