@@ -205,8 +205,6 @@ export interface RelayHandlerOptions {
          * Absent/empty — the pluggable default — and `v1/plugin` serves
          * cooperative declarations only, exactly as before. */
         adapters?: readonly NormalizedAdapter[];
-        /** The live installed version for a connection-fetch adapter. */
-        getConnectionAdapterVersion?: (plugin: string) => string | undefined;
     };
 }
 /**

@@ -283,9 +283,8 @@ export interface ServerPluginEntry {
  *
  * Judged in this order, first hit wins: offline → the server predates the
  * plugins handshake field (`undefined`, so nothing can match) → the plugin
- * is absent server-side → version differs → version equal but digest
- * differs (same release, different declaration — a skew worth naming) → a
- * `scope:'server'` route without the server owner's consent → bridged.
+ * is absent server-side → a `scope:'server'` route without the server owner's consent → bridged.
+ * Version and digest are handshake metadata and do not gate forwarding.
  *
  * Consent is judged `!== true` on purpose, not `=== false`: an entry without
  * the field (an older server that learned the field later) means UNKNOWN

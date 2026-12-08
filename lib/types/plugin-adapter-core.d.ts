@@ -176,19 +176,9 @@ export declare const MAX_ADAPTER_BODY_BYTES: number;
  *
  * Raw HTTP routes exclude host-owned prefixes. Internal connection-fetch
  * adapters may target exact routes under their own plugin API namespace.
- * The installed version must be listed EXACTLY (`versions` are what the
- * adapter was written against) — with ONE out (PB-19): a version outside
- * the list is admitted anyway when `options.surfaceDigest` — the wiring's
- * extraction of the INSTALLED build's wire surface — is a key of the
- * adapter's `surfaces` table; the registration then carries the installed
- * version with the usual route-table digest, so two machines on the same
- * unlisted-but-surface-identical release still agree. A miss refuses with
- * the digest and the table's size in the message, for the logs.
  * @throws with a field-naming message on any illegal shape.
  */
-export declare function normalizeAdapter(input: unknown, installedVersion: string, options?: {
-    surfaceDigest?: string;
-}): NormalizedAdapter;
+export declare function normalizeAdapter(input: unknown, installedVersion: string): NormalizedAdapter;
 /** The digest of one adapter's route table: sha256 over a canonical JSON of
  * `{plugin, version, routes}` — the locator and the match mode INCLUDED (a
  * different locating rule is a different adapter), hex, first 16 chars.

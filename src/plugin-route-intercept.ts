@@ -395,7 +395,6 @@ export interface InstallPluginRouteInterceptOptions {
    * and this interception behaves exactly as before. */
   adapters?: readonly NormalizedAdapter[]
   /** The live installed version for a connection-fetch adapter. */
-  getConnectionAdapterVersion?: (plugin: string) => string | undefined
   /** The session id the browser is CURRENTLY looking at (T62's report,
    * read live per call). A VIRTUAL id means a remote session's panel is
    * the request's origin — the signal an adapter route's `deny` hook uses
@@ -1814,10 +1813,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           refuse('method-not-bridged')
           return
         }
-        if (route.transport === 'connection-fetch' && options.getConnectionAdapterVersion?.(plugin) !== adapter.installedVersion) {
-          refuse('version-mismatch')
-          return
-        }
         // MS-4: one home server for every located id.
         const home = serverOfHits(verdict.hits)
         if (home === 'bad-query' || home === 'server-changed') {
@@ -1825,7 +1820,7 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           return
         }
         const serverId = home.serverId
-        // The bridge verdicts (version skew, consent, offline…) judged from
+        // The bridge verdicts (consent, offline…) judged from
         // the SAME live table the cooperative surrogate reads — the
         // adapter's registry entry makes the plugin indistinguishable from
         // a cooperative one here.

@@ -134,10 +134,9 @@ test('e2e PB-2: the handshake plugins table drives every bridge verdict, and a c
 
   const serverRegistry = createBridgeRegistry()
   serverRegistry.register(BRIDGE_DECL('bridge-ok', '1.0.0', [{ path: '/ok', scope: 'session' }]))
-  // Same declaration, different version → version-mismatch.
+  // Same route, different version.
   serverRegistry.register(BRIDGE_DECL('bridge-ver', '2.0.0', [{ path: '/ver', scope: 'session' }]))
-  // Same version, one route's scope differs → the digests diverge →
-  // declaration-mismatch.
+  // Same version, different declaration digests.
   serverRegistry.register(BRIDGE_DECL('bridge-dec', '1.0.0', [{ path: '/dec', scope: 'server' }]))
   // Identical to the local one; its consent is a LIVE variable the callback
   // reads per handshake — the flip below is the acceptance case.
@@ -167,13 +166,11 @@ test('e2e PB-2: the handshake plugins table drives every bridge verdict, and a c
     assert.equal(ok.serverVersion, '1.0.0')
 
     const ver = verdicts.get('bridge-ver')
-    assert.equal(ver.bridged, false)
-    assert.equal(ver.reason, 'version-mismatch')
+    assert.equal(ver.bridged, true)
     assert.equal(ver.serverVersion, '2.0.0', 'the server version rides the status')
 
     const dec = verdicts.get('bridge-dec')
-    assert.equal(dec.bridged, false)
-    assert.equal(dec.reason, 'declaration-mismatch')
+    assert.equal(dec.bridged, true)
     assert.equal(dec.serverVersion, '1.0.0', 'the version agreed — only the digest differs')
 
     const consent = verdicts.get('bridge-consent')
@@ -899,7 +896,7 @@ test('e2e PB-11: a fake adapter forwards a JSON-body request for a remote sessio
 
 // ---- PB-12: the better-sidebar adapter crosses the whole chain -----------------
 
-test('e2e PB-12: the better-sidebar adapter reads, writes and serves the html preview across the full chain; a drifted version bridges only through its wire surface', async () => {
+test('e2e PB-12: the better-sidebar adapter reads, writes and serves the html preview across the full chain; an unlisted version also bridges', async () => {
   // The fake DSH: better-sidebar's real route shapes (the /sidebar/api
   // dispatcher, the file media route, the html preview with its CSP).
   const dshHits = []
@@ -1009,7 +1006,7 @@ test('e2e PB-12: the better-sidebar adapter reads, writes and serves the html pr
   // (0.27.0) sits OUTSIDE `versions` and gets in through the surfaces table
   // (the 0.28.1 generation digest stands in for "wire-identical upstream").
   const surfaceInput = { ...ADAPTER_INPUT, surfaces: { '65a0acaeb56f87d9': 'the 0.28.1 generation' } }
-  const surfaceAdapter = normalizeAdapter(surfaceInput, '0.27.0', { surfaceDigest: '65a0acaeb56f87d9' })
+  const surfaceAdapter = normalizeAdapter(surfaceInput, '0.27.0')
   const env = await boot({
     shared: ['session-a'],
     plugins: () => ({ 'dsh-better-sidebar': { version: '0.25.0', digest: adapter.digest, serverScopeConsent: true } }),
@@ -1110,25 +1107,7 @@ test('e2e PB-12: the better-sidebar adapter reads, writes and serves the html pr
     assert.equal(dshHits[3].query.get('path'), 'notes.md')
     assert.equal(dshHits[3].body, 'the document text', 'the text body crossed verbatim')
 
-    // (PB-19, case 1) A version outside the table whose surface MISSES never
-    // bridges — the original drifted behavior, twice over: normalizeAdapter
-    // refuses the registration outright (nothing exists to forward with),
-    // and a two-end version disagreement still reads version-mismatch.
-    assert.throws(() => normalizeAdapter(surfaceInput, '0.27.0', { surfaceDigest: '0000000000000000' }), /not among the adapter's versions/)
-    const driftedRegistry = createBridgeRegistry()
-    driftedRegistry.registerNormalized(adapter.declaration)
-    const driftedStatus = compareBridges(
-      driftedRegistry.list(),
-      { 'dsh-better-sidebar': { version: '0.27.0', digest: adapter.digest, serverScopeConsent: true } },
-      true,
-    )
-    assert.equal(driftedStatus[0].bridged, false)
-    assert.equal(driftedStatus[0].reason, 'version-mismatch')
-
-    // (PB-19, case 2) Version outside the table, surface HIT → the full
-    // PB-12 chain bridges: both ends register the surface-admitted 0.27.0,
-    // the server's plugins table announces the same version/digest pair, and
-    // a read crosses with the id rewrite — the exact relief ADR-0003 promises.
+    // An unlisted better-sidebar version also serves the declared routes.
     handle.uninstall()
     const surfaceEnv = await boot({
       shared: ['session-a'],
@@ -1782,11 +1761,11 @@ test('e2e PB-24: a declarative v2 plugin — json-body, prefix, deny, rewriteIds
   }
 })
 
-test('rewind 0.24.1 to 0.25.0: authenticated Fetch routes use the session owner and enforce the live share', async (t) => {
+test('rewind 0.24.1 to 0.26.0: authenticated Fetch routes use the session owner and enforce the live share', async (t) => {
   const adapter = normalizeAdapter(ADAPTERS.find(({ plugin }) => plugin === 'dsh-rewind-plugin'), '0.24.1')
-  const newerAdapter = normalizeAdapter(ADAPTERS.find(({ plugin }) => plugin === 'dsh-rewind-plugin'), '0.25.0')
-  assert.equal(newerAdapter.digest, adapter.digest)
-  assert.equal(newerAdapter.declaration.version, adapter.declaration.version)
+  const newerAdapter = normalizeAdapter(ADAPTERS.find(({ plugin }) => plugin === 'dsh-rewind-plugin'), '0.26.0')
+  assert.notEqual(newerAdapter.digest, adapter.digest)
+  assert.notEqual(newerAdapter.declaration.version, adapter.declaration.version)
   const candidates = '/api/dsh-rewind/candidates'
   const preview = '/api/dsh-rewind/v1/preview'
   const commit = '/api/dsh-rewind/v1/commit'
@@ -1876,14 +1855,12 @@ test('rewind 0.24.1 to 0.25.0: authenticated Fetch routes use the session owner 
 
   async function startOwner(side, bootHost, registered, beforeCookie) {
     const endpoint = await startEndpoint(side, hostHits, beforeCookie)
-    const installed = { version: registered.installedVersion }
     endpoint.registerRoutes()
     const env = await bootHost({
       shared: [sessionId],
       plugins: () => ({ [adapter.plugin]: { version: registered.declaration.version, digest: registered.digest, serverScopeConsent: false } }),
       pluginBridge: {
         registry: registry(registered), getConsent: () => ({}), adapters: [registered],
-        getConnectionAdapterVersion: () => installed.version,
         loopback: createPluginLoopback({
           getTarget: () => ({ protocol: 'http:', port: endpoint.port }),
           getTokenUrl: () => `http://127.0.0.1:${endpoint.port}/?token=${side}`,
@@ -1891,7 +1868,7 @@ test('rewind 0.24.1 to 0.25.0: authenticated Fetch routes use the session owner 
       },
     })
     t.after(() => env.stop())
-    return { ...env, installed }
+    return env
   }
 
   const ownerA = await startOwner('host-a', boot, adapter)
@@ -1911,10 +1888,8 @@ test('rewind 0.24.1 to 0.25.0: authenticated Fetch routes use the session owner 
 
   const local = await startEndpoint('client', localHits)
   const localRegistry = registry()
-  let localVersion = '0.24.1'
   const handle = installPluginRouteIntercept({
     webServer: local.raw, registry: localRegistry, adapters: [adapter],
-    getConnectionAdapterVersion: () => localVersion,
     getRelayForServer: (id) => owners.get(id),
     getStatusForServer: (id) => bridgeStatusOf(localRegistry, owners.get(id)),
   })
@@ -1964,18 +1939,6 @@ test('rewind 0.24.1 to 0.25.0: authenticated Fetch routes use the session owner 
   const conflict = await post(preview, { sessionId: da, seq: 99 })
   assert.equal(conflict.status, 404)
   assert.deepEqual(await conflict.json(), { ok: false, error: { code: 'target-missing', message: 'No such sequence' } })
-
-  ownerB.installed.version = '0.24.1'
-  const hostChanged = await post(commit, write)
-  assert.equal(hostChanged.status, 503)
-  assert.equal((await hostChanged.json()).error.reason, 'plugin-mismatch')
-  ownerB.installed.version = '0.25.0'
-  localVersion = '0.24.2'
-  local.registerRoutes()
-  const clientChanged = await post(commit, write)
-  assert.equal(clientChanged.status, 503)
-  assert.equal((await clientChanged.json()).error.reason, 'version-mismatch')
-  localVersion = '0.24.1'
 
   assert.equal(ownerB.store.unshare(sessionId, 'manual'), true)
   await assertUnshared(await post(commit, write))

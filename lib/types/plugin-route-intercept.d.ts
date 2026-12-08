@@ -134,7 +134,6 @@ export interface InstallPluginRouteInterceptOptions {
      * and this interception behaves exactly as before. */
     adapters?: readonly NormalizedAdapter[];
     /** The live installed version for a connection-fetch adapter. */
-    getConnectionAdapterVersion?: (plugin: string) => string | undefined;
     /** The session id the browser is CURRENTLY looking at (T62's report,
      * read live per call). A VIRTUAL id means a remote session's panel is
      * the request's origin — the signal an adapter route's `deny` hook uses

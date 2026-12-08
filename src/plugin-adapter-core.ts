@@ -189,17 +189,9 @@ function fail(field: string, detail: string): never {
  *
  * Raw HTTP routes exclude host-owned prefixes. Internal connection-fetch
  * adapters may target exact routes under their own plugin API namespace.
- * The installed version must be listed EXACTLY (`versions` are what the
- * adapter was written against) — with ONE out (PB-19): a version outside
- * the list is admitted anyway when `options.surfaceDigest` — the wiring's
- * extraction of the INSTALLED build's wire surface — is a key of the
- * adapter's `surfaces` table; the registration then carries the installed
- * version with the usual route-table digest, so two machines on the same
- * unlisted-but-surface-identical release still agree. A miss refuses with
- * the digest and the table's size in the message, for the logs.
  * @throws with a field-naming message on any illegal shape.
  */
-export function normalizeAdapter(input: unknown, installedVersion: string, options?: { surfaceDigest?: string }): NormalizedAdapter {
+export function normalizeAdapter(input: unknown, installedVersion: string): NormalizedAdapter {
   if (!isRecord(input)) fail('adapter', 'expected an object')
   for (const key of Object.keys(input)) {
     if (key !== 'plugin' && key !== 'versions' && key !== 'routes' && key !== 'client' && key !== 'server' && key !== 'surfaces' && key !== 'bridgeVersion') {
@@ -223,13 +215,6 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
     for (const [key, value] of Object.entries(input.surfaces)) {
       if (!/^[0-9a-f]{16}$/u.test(key)) fail(`surfaces.${key}`, 'the key must be a 16-hex surface digest')
       if (typeof value !== 'string' || value === '') fail(`surfaces.${key}`, 'the remark must be a non-empty string')
-    }
-  }
-  if (!versions.includes(installedVersion)) {
-    const surfaceDigest = options?.surfaceDigest
-    const surfaces = input.surfaces as Record<string, string> | undefined
-    if (!(surfaceDigest !== undefined && surfaces !== undefined && Object.hasOwn(surfaces, surfaceDigest))) {
-      fail('versions', `installed version "${installedVersion}" is not among the adapter's versions (surface ${surfaceDigest ?? 'not computed'} vs ${surfaces === undefined ? 0 : Object.keys(surfaces).length} listed)`)
     }
   }
   if (!Array.isArray(routes) || routes.length === 0) fail('routes', 'must be a non-empty array')

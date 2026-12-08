@@ -2635,13 +2635,13 @@ test('session-host favorites forward only the exact registered operation and kee
   remoteDeclaration.serverScopeConsent = false
   assert.deepEqual(await call(get), { ok: true, value }, 'stale handshake consent cannot block a retry')
   remoteDeclaration.version = 'other'
-  assert.equal((await call(get)).error.code, 'version-mismatch')
+  assert.deepEqual(await call(get), { ok: true, value })
   remoteDeclaration.version = version
   remoteDeclaration.digest = '0'.repeat(16)
-  assert.equal((await call(get)).error.code, 'declaration-mismatch')
+  assert.deepEqual(await call(get), { ok: true, value })
   entry.client.handshakeInfo.plugins = {}
   assert.equal((await call(get)).error.code, 'not-on-server')
   dispose()
   assert.equal((await call(get)).error.code, 'plugin-not-local')
-  assert.equal(calls.length, 4)
+  assert.equal(calls.length, 6)
 })

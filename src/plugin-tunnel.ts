@@ -99,9 +99,6 @@ export async function validatePluginCall(
 ): Promise<PluginCallValidation> {
   const declaration = bridge.registry.get(coords.pluginName)
   if (declaration === undefined) return { ok: false, status: 404, code: 'plugin-unknown' }
-  if (declaration.version !== coords.pluginVersion || declaration.digest !== coords.pluginDigest) {
-    return { ok: false, status: 409, code: 'plugin-mismatch' }
-  }
   // First hit in the declaration's (path-sorted) order wins. PB-23: an
   // exact-declared route matches equality alone; a `prefix: true` route also
   // admits every deeper RAW path (`x-zr-path` is matched undecoded, the

@@ -217,10 +217,9 @@ test('PB-10 tunnel: the validation chain answers through the tunnel lens', async
     assert.equal(unknown.status, 404)
     assert.equal(unknown.marker, 'plugin-unknown')
 
-    // Version mismatch.
+    // Version metadata does not gate the tunnel.
     const mismatch = await openTunnel(base, { version: '9.9.9' })
-    assert.equal(mismatch.status, 409)
-    assert.equal(mismatch.marker, 'plugin-mismatch')
+    assert.equal(mismatch.status, 200)
 
     // Unshared session.
     const unshared = await openTunnel(base, { query: 'sessionId=session-secret' })

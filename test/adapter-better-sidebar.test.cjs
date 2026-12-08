@@ -64,33 +64,13 @@ test('PB-18: extractBetterSidebarSurface is deterministic and groups synthetic s
 
 // ---- PB-19: the surfaces whitelist — version unlisted, wire surface known ------
 
-test('PB-19: an unlisted version registers through its surface digest; a miss, an unknown digest and the plain two-argument call refuse', async () => {
+test('better-sidebar registers an unlisted version using its declared routes', async () => {
   const core = await importLib('plugin-adapter-core.js')
-  const adaptersMod = await importLib('adapters/index.js')
-  const raw = adaptersMod.ADAPTERS.find((entry) => entry.plugin === 'dsh-better-sidebar')
-  // The literal the adapter pins as the 0.28.1 generation.
-  assert.equal(typeof raw.surfaces['65a0acaeb56f87d9'], 'string', 'the 0.28.1 generation is whitelisted')
-
-  // A hypothetical wire-identical future release: outside `versions`, inside
-  // the surface whitelist → it registers with the INSTALLED version and the
-  // usual route-table digest (version included), so two machines on the same
-  // unlisted release still agree at compareBridges time.
-  const normalized = core.normalizeAdapter(raw, '0.29.0', { surfaceDigest: '65a0acaeb56f87d9' })
+  const { ADAPTERS } = await importLib('adapters/index.js')
+  const raw = ADAPTERS.find((entry) => entry.plugin === 'dsh-better-sidebar')
+  const normalized = core.normalizeAdapter(raw, '0.29.0')
   assert.equal(normalized.declaration.version, '0.29.0')
-  assert.equal(normalized.digest, core.adapterDigestOf('dsh-better-sidebar', '0.29.0', normalized.routes))
-
-  // A digest the table does not list refuses — the deadbeef probe — and so
-  // does a call that offers no digest at all (the two-argument form).
-  assert.throws(() => core.normalizeAdapter(raw, '0.29.0', { surfaceDigest: 'deadbeefdeadbeef' }), /not among the adapter's versions/)
-  assert.throws(() => core.normalizeAdapter(raw, '0.29.0'), /not among the adapter's versions/)
-
-  // Listed versions register exactly as before: a table full of keys the
-  // installed version does not hash to never disturbs the normal path —
-  // here a key NO listed version hashes to.
-  const noised = { ...raw, surfaces: { ...raw.surfaces, abcdef0123456789: 'a key no version hashes to' } }
-  const listed = core.normalizeAdapter(noised, '0.25.0')
-  assert.equal(listed.declaration.version, '0.25.0')
-  assert.equal(listed.digest, core.adapterDigestOf('dsh-better-sidebar', '0.25.0', listed.routes))
+  assert.equal(normalized.digest, core.adapterDigestOf(raw.plugin, '0.29.0', normalized.routes))
 })
 
 test('PB-15: the 0.26.0 additions carry the right dispositions; both versions normalize; /sidebar/write is declared', async () => {

@@ -202,8 +202,6 @@ test('PB-3: the refusal codes each get their case, and every refusal carries the
   try {
     const cases = [
       ['plugin-unknown', 404, { plugin: 'never-registered' }],
-      ['plugin-mismatch', 409, { version: '9.9.9' }],
-      ['plugin-mismatch', 409, { digest: '0'.repeat(16) }],
       ['route-undeclared', 404, { zrPath: '/panel/undeclared' }],
       // Prefix semantics are opt-in (PB-23): without `prefix: true` a
       // declared exact path does not cover longer paths under it.
@@ -915,7 +913,7 @@ test('Task 3: v1/plugin slices >64 KiB chunks and renews endDrainTimeoutMs on dr
   assert.equal(stalledDestroyed, true, 'stalled client must still be destroyed by endDrainTimeoutMs watchdog')
 })
 
-test('T3 favorites require matching declaration, pairing, consent and any specified shared session', async (t) => {
+test('T3 favorites require a declared route, pairing, consent and any specified shared session', async (t) => {
   const plugin = 'dsh-t3-model-picker'
   const zrPath = '/api/t3-model-picker/favorites'
   const setPath = `${zrPath}/set`
@@ -937,8 +935,6 @@ test('T3 favorites require matching declaration, pairing, consent and any specif
   await expect({}, 403, 'consent-off')
   wiring.consentBox.map = { [plugin]: true }
   await expect({ device: '' }, 401, 'relay-unauthorized')
-  await expect({ digest: '0'.repeat(16) }, 409, 'plugin-mismatch')
-  await expect({ version: 'other' }, 409, 'plugin-mismatch')
   await expect({ zrPath: `${zrPath}/more` }, 404, 'route-undeclared')
   await expect({ headers: { 'x-zr-method': 'DELETE' } }, 405, 'method-undeclared')
   await expect({ query: 'sessionId=session-shared&other=1' }, 400, 'bad-query')
@@ -952,7 +948,7 @@ test('T3 favorites require matching declaration, pairing, consent and any specif
   await expect({ zrPath: setPath, headers, body: JSON.stringify({ ...favorite, model: 'x'.repeat(4096) }) }, 413, 'body-too-large')
   assert.equal(wiring.pluginServer.state.requests.length, 0)
   for (const query of ['', 'sessionId=session-shared']) {
-    const res = await call({ query })
+    const res = await call({ query, version: 'other', digest: '0'.repeat(16) })
     assert.equal(res.status, 200)
     assert.deepEqual(await res.json(), { panel: true, path: zrPath, query: '' })
   }

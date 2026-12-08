@@ -130,10 +130,8 @@ test('PB-11 core: the rewrite — query re-serialized, path segment re-encoded, 
   void fromVirtual
 })
 
-test('PB-11 core: validation — versions gate, typo guard, local routes stay out of the declaration', async () => {
+test('PB-11 core: validation — typo guard, local routes stay out of the declaration', async () => {
   const core = await importLib('plugin-adapter-core.js')
-  // the installed version must be listed EXACTLY
-  assert.throws(() => core.normalizeAdapter({ plugin: 'p', versions: ['2.0.0'], routes: [{ path: '/p/d', match: 'exact', locator: { in: 'query', name: 'sid' } }] }, '1.0.0'), /versions/)
   // host-owned prefixes refused
   assert.throws(() => core.normalizeAdapter({ plugin: 'p', versions: ['1'], routes: [{ path: '/api/x', match: 'exact', locator: { in: 'query', name: 'sid' } }] }, '1'), /host-owned/)
   // unknown field refused
@@ -155,12 +153,12 @@ test('PB-11 core: validation — versions gate, typo guard, local routes stay ou
   assert.equal(mixed.declaration.routes[0].path, '/p/data')
 })
 
-test('rewind only opts in exact buffered POST routes for the checked version', async () => {
+test('rewind only opts in exact buffered POST routes across plugin versions', async () => {
   const { ADAPTERS } = await importLib('adapters/index.js')
   const { normalizeAdapter, locateAdapterIds } = await importLib('plugin-adapter-core.js')
   const rewind = ADAPTERS.find(({ plugin }) => plugin === 'dsh-rewind-plugin')
   const adapter = normalizeAdapter(rewind, '0.24.1')
-  assert.throws(() => normalizeAdapter(rewind, '0.24.2'), /versions/)
+  assert.deepEqual(normalizeAdapter(rewind, '0.26.0').routes, adapter.routes)
   assert.deepEqual(adapter.declaration.routes.map(({ path, scope, methods, locator }) => ({ path, scope, methods, locator })), [
     '/api/dsh-rewind/candidates', '/api/dsh-rewind/v1/commit', '/api/dsh-rewind/v1/preview',
   ].map((path) => ({ path, scope: 'session', methods: ['POST'], locator: { in: 'json-body', fields: ['sessionId'] } })))
@@ -662,7 +660,7 @@ test('PB-11 server: the relocated ids are ALL share-checked; the server hook str
   }
 })
 
-test('PB-11 server: consent off refuses 403; stale (yielded) coordinates refuse plugin-mismatch; a wrong method answers 405', async () => {
+test('PB-11 server: consent off refuses even when bridge metadata differs', async () => {
   const core = await importLib('plugin-adapter-core.js')
   const loopbackHits = []
   const adapter = core.normalizeAdapter(
@@ -678,8 +676,8 @@ test('PB-11 server: consent off refuses 403; stale (yielded) coordinates refuse 
     assert.equal((await off.json()).error.code, 'consent-off')
 
     const stale = await server.pluginPost('/some-panel/api/open', '', { body: JSON.stringify({ sessionId: 'session-a' }), digest: 'deadbeefdeadbeef' })
-    assert.equal(stale.status, 409)
-    assert.equal((await stale.json()).error.code, 'plugin-mismatch')
+    assert.equal(stale.status, 403)
+    assert.equal((await stale.json()).error.code, 'consent-off')
     assert.equal(loopbackHits.length, 0, 'nothing reached the loopback')
   } finally {
     await server.stop()
@@ -699,7 +697,6 @@ test('rewind relay binds the exact route to the plugin identity and a scalar bod
   const body = JSON.stringify({ sessionId: 'session-a', seq: 17, headSeq: 22, mode: 'both' })
   for (const [path, options, status, code] of [
     [route, { plugin: 'other-plugin', body }, 409, 'plugin-mismatch'],
-    [route, { version: '0.24.2', body }, 409, 'plugin-mismatch'],
     [route, { method: 'GET' }, 405, 'method-undeclared'],
     [route, { body: JSON.stringify({ sessionId: ['session-a'] }) }, 400, 'bad-request'],
     [`${route}/extra`, { body }, 404, 'route-undeclared'],
@@ -740,11 +737,10 @@ test('PB-23b server: an illegal prefix tail refuses 400 before the loopback; leg
       assert.equal(loopbackHits.length, 0, `${path}: the loopback saw nothing`)
     }
 
-    // The red line sits AFTER the coordinate check: stale coordinates keep
-    // their 409 even with an illegal tail.
+    // A different digest still leaves the path subject to Host validation.
     const stale = await server.pluginPost('/some-panel/api/..%2fsecret', '', { digest: 'deadbeefdeadbeef' })
-    assert.equal(stale.status, 409)
-    assert.equal((await stale.json()).error.code, 'plugin-mismatch')
+    assert.equal(stale.status, 400)
+    assert.equal((await stale.json()).error.code, 'bad-request')
 
     // Legal tails keep forwarding VERBATIM (the loopback fake records the
     // path it received): a plain segment, dots inside a name, and an encoded

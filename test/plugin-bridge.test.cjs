@@ -467,17 +467,17 @@ test('compareBridges: a plugin the server never heard of is not-on-server', () =
   assert.equal(statuses[0].serverVersion, undefined)
 })
 
-test('compareBridges: a version difference is version-mismatch, with the server version reported', () => {
+test('compareBridges: different versions bridge, with the server version reported', () => {
   const statuses = compareBridges([normalizeDeclaration(DECL)], { 'task-panel': matchingEntry({ version: '9.9.9' }) }, true)
   assert.deepEqual(statuses, [{
-    plugin: 'task-panel', bridged: false, reason: 'version-mismatch', localVersion: '1.2.3', serverVersion: '9.9.9',
+    plugin: 'task-panel', bridged: true, localVersion: '1.2.3', serverVersion: '9.9.9',
   }])
 })
 
-test('compareBridges: same version, different declaration is declaration-mismatch', () => {
+test('compareBridges: different declaration digests bridge', () => {
   const local = normalizeDeclaration({ ...DECL, routes: [{ path: '/panel/tasks', scope: 'session' }, { path: '/panel/elsewhere', scope: 'server' }] })
   const statuses = compareBridges([local], { 'task-panel': matchingEntry() }, true)
-  assert.equal(statuses[0].reason, 'declaration-mismatch')
+  assert.equal(statuses[0].bridged, true)
   assert.equal(statuses[0].serverVersion, DECL.version, 'version agreed, so it rides along')
 })
 
@@ -519,7 +519,7 @@ test('compareBridges: one status per local declaration, in order, each judged on
   const statuses = compareBridges(local, server, true)
   assert.deepEqual(
     statuses.map((s) => [s.plugin, s.reason ?? 'bridged']),
-    [['a-bridged', 'bridged'], ['b-stale', 'version-mismatch'], ['c-unknown', 'not-on-server']],
+    [['a-bridged', 'bridged'], ['b-stale', 'bridged'], ['c-unknown', 'not-on-server']],
   )
 })
 

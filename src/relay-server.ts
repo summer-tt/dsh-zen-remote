@@ -385,8 +385,6 @@ export interface RelayHandlerOptions {
      * Absent/empty — the pluggable default — and `v1/plugin` serves
      * cooperative declarations only, exactly as before. */
     adapters?: readonly NormalizedAdapter[]
-    /** The live installed version for a connection-fetch adapter. */
-    getConnectionAdapterVersion?: (plugin: string) => string | undefined
   }
 }
 
@@ -2642,15 +2640,12 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       // already rewritten every virtual id to its real half, so what gets
       // validated here is exactly what the local plugin will see. A YIELDED
       // adapter (the plugin registered its own declaration) falls through to
-      // the cooperative chain below, whose digest check refuses the stale
-      // adapter coordinates with `plugin-mismatch`.
+      // the cooperative chain below, which validates the live declaration.
       const adapterHit = isT3FavoritesPath(routePath) ? undefined : matchAdapterRoute(options.pluginBridge?.adapters, routePath)
       if (adapterHit !== undefined) {
         const { adapter, route: adapterRoute } = adapterHit
         if (adapterOwnsRegistryEntry(adapter, bridge.registry.get(adapter.plugin))) {
-          // Coordinates first: the forwarded version/digest must be the
-          // adapter's registered pair.
-          if (pluginName !== adapter.plugin || pluginVersion !== adapter.declaration.version || pluginDigest !== adapter.digest) {
+          if (pluginName !== adapter.plugin) {
             relayPluginError(res, 409, 'plugin-mismatch')
             return
           }
@@ -2844,8 +2839,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
               adapterBodyStream,
               adapterHangUp.signal,
               adapterRoute.transport === 'connection-fetch' ? () => {
-                if (!adapterOwnsRegistryEntry(adapter, bridge.registry.get(adapter.plugin)) ||
-                    bridge.getConnectionAdapterVersion?.(adapter.plugin) !== adapter.installedVersion) {
+                if (!adapterOwnsRegistryEntry(adapter, bridge.registry.get(adapter.plugin))) {
                   dispatchRefusal = 'plugin-mismatch'
                 } else if (hits.some((hit) => !isAccessible(hit.value))) {
                   dispatchRefusal = 'not-shared'
