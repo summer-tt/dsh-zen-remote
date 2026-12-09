@@ -96,6 +96,7 @@ export type RenderDraftEditor = (props: import('react').HTMLAttributes<HTMLDivEl
   readonly text: string
   readonly references: readonly { offset: number; length: number; label: string; clipboardText: string }[]
   readonly fileReferences?: readonly import('./completion.ts').DraftFileReference[]
+  readonly referenceLexicon?: ReadonlyMap<'/' | '@', readonly string[]>
   readonly handle: { current: DraftEditorHandle | null }
   readonly editable: boolean
   readonly placeholder: string

@@ -5,7 +5,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import {
   detectDraftCompletion, draftFileReference, replaceDraftFileReferences, formatDraftFileMention, formatDraftSessionMention, matchDraftCompletionSessions,
-  isDraftSkillReserved, replaceDraftCompletion, replaceDraftSkill, SESSION_ONLY_COMMANDS, type DraftCompletionToken, type DraftFileCandidate,
+  replaceDraftCompletion, replaceDraftSkill, SESSION_ONLY_COMMANDS, type DraftCompletionToken, type DraftFileCandidate,
 } from './completion.ts'
 import type { NewConversationPanelActions, NewConversationView } from './NewConversationPanel.tsx'
 import type { DraftSkillCandidate } from '../../client-data/draft-skills.ts'
@@ -102,7 +102,8 @@ function sessionAge(at: number | undefined, zh: boolean): string | undefined {
 }
 
 export function useDraftCompletion(
-  view: NewConversationView, actions: NewConversationPanelActions, editor: RefObject<DraftEditorHandle>, disabled: boolean, legacy: boolean, pickImages?: () => void,
+  view: NewConversationView, actions: NewConversationPanelActions, editor: RefObject<DraftEditorHandle>, disabled: boolean,
+  legacy: boolean, skillRows: readonly DraftSkillCandidate[] | null | undefined, pickImages?: () => void,
 ) {
   const { target, text } = view
   const { generation, catalogGeneration } = target
@@ -132,23 +133,8 @@ export function useDraftCompletion(
   const { fileCandidatesRevision } = view
   const fileRequest = useMemo<FileRequest | null>(() => fileActive === null ? null : { snapshot: fileActive }, [fileActive, fileCandidatesRevision])
   const currentFiles = result?.request === fileRequest ? result?.rows : undefined
-  const skillActive = token?.trigger === '/' && online && (launched === null || target.workspaceId !== undefined)
-  const skillRequest = useMemo(() => skillActive ? { generation, catalogGeneration, preset: view.agentPreset } : null,
-    [skillActive, generation, catalogGeneration, view.agentPreset])
-  const [skillResult, setSkillResult] = useState<{ request: NonNullable<typeof skillRequest>; rows: readonly DraftSkillCandidate[] | null } | null>(null)
-  const skillRows = skillResult?.request === skillRequest ? skillResult?.rows : undefined
-  const { loadFileCandidates, loadSkillCandidates } = actions
-
-  useEffect(() => {
-    if (skillRequest === null) return
-    const controller = new AbortController()
-    void loadSkillCandidates(skillRequest.generation, skillRequest.preset, controller.signal).then(rows => {
-      if (!controller.signal.aborted) setSkillResult({ request: skillRequest, rows })
-    }, () => {
-      if (!controller.signal.aborted) setSkillResult({ request: skillRequest, rows: null })
-    })
-    return () => controller.abort()
-  }, [skillRequest, loadSkillCandidates])
+  const skillActive = online && (launched === null || target.workspaceId !== undefined)
+  const { loadFileCandidates } = actions
 
   useEffect(() => {
     if (fileRequest === null) return
@@ -195,12 +181,12 @@ export function useDraftCompletion(
   if (token?.trigger === '/') {
     rows.push(...slashRows(query).map(row => ({ ...row, id: row.name })))
     if (sessionCommands.length > 0) statuses.push(`${words.conversationOnly} · ${sessionCommands.map(row => `/${zh && query !== '' && row.label.includes(query) ? row.label : row.name}`).join(' · ')}`)
-    if (skillRequest === null) {
+    if (!skillActive) {
       if (!online) statuses.push(words.skillsUnavailable)
     } else if (skillRows === null) statuses.push(words.skillsUnavailable)
     else if (skillRows === undefined) statuses.push(words.skillLoading)
     else {
-      const ranked = rankByName(skillRows.filter(skill => !isDraftSkillReserved(skill.name)), query)
+      const ranked = rankByName(skillRows, query)
       for (const scope of ['user', 'project'] as const) {
         for (const skill of ranked.filter(row => row.scope === scope).slice(0, 50)) {
           rows.push({ id: `skill:${skill.name}`, kind: 'skill', section: scope === 'user' ? 'userSkills' : 'projectSkills',
@@ -310,7 +296,7 @@ export function useDraftCompletion(
     }
     if (disabled || event.shiftKey) return false
     if ((event.key === 'Enter' || event.key === 'Tab') && token?.trigger === '/' && query !== '' &&
-      skillRequest !== null && skillRows === undefined && exact === undefined && highlight?.request !== active) return true
+      skillActive && skillRows === undefined && exact === undefined && highlight?.request !== active) return true
     if (event.key === 'Enter') {
       if (activeRow !== undefined && pick(activeRow, false)) {
         pickedWithEnter.current = true
@@ -324,7 +310,7 @@ export function useDraftCompletion(
       const live = { text: current.text, caret: current.start, generation, catalogGeneration }
       if (sameEditor(dismissed, live)) return false
       const liveToken = detectDraftCompletion(live.text, live.caret, view.fileReferences)
-      return liveToken?.trigger === '@' || (liveToken?.trigger === '/' && (slashRows(liveToken.query).length > 0 || (skillRequest !== null && skillRows === undefined)))
+      return liveToken?.trigger === '@' || (liveToken?.trigger === '/' && (slashRows(liveToken.query).length > 0 || (skillActive && skillRows === undefined)))
     }
     if (active === null || token === null) return false
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {

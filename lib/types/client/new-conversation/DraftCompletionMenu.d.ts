@@ -1,7 +1,8 @@
 import { type KeyboardEvent, type RefObject } from 'react';
 import type { NewConversationPanelActions, NewConversationView } from './NewConversationPanel.tsx';
+import type { DraftSkillCandidate } from '../../client-data/draft-skills.ts';
 import type { DraftEditorHandle } from './register.ts';
-export declare function useDraftCompletion(view: NewConversationView, actions: NewConversationPanelActions, editor: RefObject<DraftEditorHandle>, disabled: boolean, legacy: boolean, pickImages?: () => void): {
+export declare function useDraftCompletion(view: NewConversationView, actions: NewConversationPanelActions, editor: RefObject<DraftEditorHandle>, disabled: boolean, legacy: boolean, skillRows: readonly DraftSkillCandidate[] | null | undefined, pickImages?: () => void): {
     readCaret: () => void;
     toggleCommandMenu: () => void;
     commandMenuOpen: boolean;

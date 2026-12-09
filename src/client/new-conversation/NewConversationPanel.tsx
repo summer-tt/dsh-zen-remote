@@ -32,9 +32,10 @@ import type { DraftEditorHandle, DraftSlotProps, RenderCommandTrigger, RenderDra
 import { fromVirtual } from '../../virtual-id.js'
 import { NativeRemoteWorkspaceDialog } from './NativeRemoteWorkspaceDialog.tsx'
 import { remoteWorkspaceCopy, type RemoteWorkspaceActions } from './RemoteWorkspaceDialog.tsx'
+import type { DraftSkillCandidate } from '../../client-data/draft-skills.ts'
 import { useDraftCompletion } from './DraftCompletionMenu.tsx'
 import { DraftPermissionPicker, draftPermissionMessage, type DraftPermissionOption, type DraftPermissionState } from './DraftPermissionPicker.tsx'
-import { draftSessionReferenceSpans, type DraftCompletionSession, type DraftFileCandidate, type DraftFileReference } from './completion.ts'
+import { draftSessionReferenceSpans, isDraftSkillReserved, type DraftCompletionSession, type DraftFileCandidate, type DraftFileReference } from './completion.ts'
 import {
   Button, IconChevronLeftOutlineRegular, IconChevronRightOutlineRegular, IconCloseFillRegular,
   IconFolderCloseRegular, IconPlusOutlineMedium, IconPlusOutlineRegular, ImageLightbox, Menu, observeComposition, type ImageLightboxLabels, type MenuEntry,
@@ -272,7 +273,7 @@ export interface NewConversationPanelActions {
   readonly onSelectPreset?: (id: string) => void
   readonly onSelectPermission?: (value: string | undefined, generation: number) => void
   readonly onTextChange: (text: string, expectedGeneration?: number, expectedText?: string, fileReferences?: readonly DraftFileReference[], expectedFileCandidatesRevision?: number) => boolean
-  readonly loadSkillCandidates: (generation: number, preset: string | undefined, signal: AbortSignal) => Promise<readonly import('../../client-data/draft-skills.ts').DraftSkillCandidate[]>
+  readonly loadSkillCandidates: (generation: number, preset: string | undefined, signal: AbortSignal) => Promise<readonly DraftSkillCandidate[]>
   readonly loadFileCandidates: (generation: number, query: string, signal: AbortSignal, expectedRevision?: number) => Promise<readonly DraftFileCandidate[]>
   /**
    * Add pasted image files to the current draft. `generation` names the
@@ -726,6 +727,26 @@ export function NewConversationTarget({ useView, actions, renderWorkspace, rende
  * Composer for a draft that has no Session binding yet: its text, and the
  * images pasted into it.
  */
+function useDraftSkillCatalog(view: NewConversationView, load: NewConversationPanelActions['loadSkillCandidates']) {
+  const { hostId, generation, catalogGeneration } = view.target
+  const { agentPreset, directory } = view
+  const online = directory.phase === 'ready' && (hostId === LOCAL_HOST || hostEntry(directory, hostId)?.status === 'paired')
+  const request = useMemo(() => online ? { generation, preset: agentPreset } : null,
+    [online, hostId, generation, catalogGeneration, agentPreset])
+  const [result, setResult] = useState<{ request: NonNullable<typeof request>; rows: readonly DraftSkillCandidate[] | null } | null>(null)
+  useEffect(() => {
+    if (request === null) return
+    const controller = new AbortController()
+    void load(request.generation, request.preset, controller.signal).then(rows => {
+      if (!controller.signal.aborted) setResult({ request, rows: rows.filter(skill => !isDraftSkillReserved(skill.name)) })
+    }, () => {
+      if (!controller.signal.aborted) setResult({ request, rows: null })
+    })
+    return () => controller.abort()
+  }, [request, load])
+  return result?.request === request ? result.rows : undefined
+}
+
 export function NewConversationComposer({ useView, actions, legacy = false, renderDraftEditor, renderCommandTrigger }: NewConversationPanelProps & { legacy?: boolean; renderDraftEditor?: RenderDraftEditor; renderCommandTrigger?: RenderCommandTrigger }) {
   // One subscription to the whole view: every member is published together
   // as one snapshot, so selecting members separately would gain nothing.
@@ -793,7 +814,10 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
   const bareFile = !pending && text.trim() === '/file'
   const localAction = bareModel || bareFile
   const block = localAction ? null : submitBlock(view)
-  const completion = useDraftCompletion(view, actions, editor, pasteLocked, legacy, pickImages)
+  const skillRows = useDraftSkillCatalog(view, actions.loadSkillCandidates)
+  const referenceLexicon = useMemo<Parameters<RenderDraftEditor>[0]['referenceLexicon']>(() =>
+    skillRows?.length ? new Map([['/', skillRows.map(skill => skill.name)]]) : undefined, [skillRows])
+  const completion = useDraftCompletion(view, actions, editor, pasteLocked, legacy, skillRows, pickImages)
   const commandTrigger = {
     label: copy.title === '新会话' ? '命令' : 'Commands',
     open: completion.commandMenuOpen,
@@ -960,6 +984,7 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
               }} />
           ) : renderDraftEditor({
             ...editorProps, text, references, fileReferences: view.fileReferences ?? [], handle: editor, editable: !locked,
+            ...(referenceLexicon === undefined ? {} : { referenceLexicon }),
             onTextChange: (value, files) => { setFeedback(null); actions.onTextChange(value, target.generation, undefined, files) },
             onSelectionChange: completion.readCaret,
           })}

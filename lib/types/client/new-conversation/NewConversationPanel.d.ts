@@ -30,6 +30,7 @@
 import { type ReactNode } from 'react';
 import type { DraftSlotProps, RenderCommandTrigger, RenderDraftEditor, NativeDraftPreset, NativeWorkspaceControl, RenderNativeDirectoryBrowser } from './register.ts';
 import { type RemoteWorkspaceActions } from './RemoteWorkspaceDialog.tsx';
+import type { DraftSkillCandidate } from '../../client-data/draft-skills.ts';
 import { type DraftPermissionOption, type DraftPermissionState } from './DraftPermissionPicker.tsx';
 import { type DraftCompletionSession, type DraftFileCandidate, type DraftFileReference } from './completion.ts';
 import { type DraftTargetState, type HostDirectorySnapshot, type HostId, type WorkspaceId } from './target.ts';
@@ -259,7 +260,7 @@ export interface NewConversationPanelActions {
     readonly onSelectPreset?: (id: string) => void;
     readonly onSelectPermission?: (value: string | undefined, generation: number) => void;
     readonly onTextChange: (text: string, expectedGeneration?: number, expectedText?: string, fileReferences?: readonly DraftFileReference[], expectedFileCandidatesRevision?: number) => boolean;
-    readonly loadSkillCandidates: (generation: number, preset: string | undefined, signal: AbortSignal) => Promise<readonly import('../../client-data/draft-skills.ts').DraftSkillCandidate[]>;
+    readonly loadSkillCandidates: (generation: number, preset: string | undefined, signal: AbortSignal) => Promise<readonly DraftSkillCandidate[]>;
     readonly loadFileCandidates: (generation: number, query: string, signal: AbortSignal, expectedRevision?: number) => Promise<readonly DraftFileCandidate[]>;
     /**
      * Add pasted image files to the current draft. `generation` names the
@@ -299,10 +300,6 @@ export declare function NewConversationTarget({ useView, actions, renderWorkspac
     renderDraftPreset?: NativeDraftPreset;
     supportsWorkspaceAddAction?: true;
 }): import("react").JSX.Element;
-/**
- * Composer for a draft that has no Session binding yet: its text, and the
- * images pasted into it.
- */
 export declare function NewConversationComposer({ useView, actions, legacy, renderDraftEditor, renderCommandTrigger }: NewConversationPanelProps & {
     legacy?: boolean;
     renderDraftEditor?: RenderDraftEditor;
