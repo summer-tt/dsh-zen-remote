@@ -843,7 +843,7 @@ test('verified history invalidates inactive descendant history and resumes other
   assert.equal(env.handler.viewerCount('child'), 0)
   env.store.unshare('grandparent', 'manual')
   const nextEpoch = await browser.nextRoute(epoch)
-  assert.deepEqual(browser.frames.filter(frame => frame.event === 'api-session/history-invalidated').map(frame => frame.args[0]), [
+  assert.deepEqual(browser.frames.filter(frame => frame.event === 'api-session/history-unshared').map(frame => frame.args[0]), [
     { serverId: browser.serverId, routeEpoch: epoch, sessionId: toVirtual(browser.serverId, 'grandparent') },
   ])
   assert.ok(browser.frames.some(frame => frame.event === 'api-session/history-route' &&
@@ -865,11 +865,12 @@ test('the browser receives a rewind and keeps its verified route for the next pa
   assert.ok(before.ok)
   assert.deepEqual((await browser.page()).value, before.value)
   env.handler.invalidateHistoryPages('session-a')
-  const notifications = () => browser.frames.filter(frame => frame.event === 'api-session/history-invalidated')
+  const notifications = () => browser.frames.filter(frame => frame.event === 'api-session/history-rewound')
   await waitFor(() => notifications().length === 1)
   assert.deepEqual(notifications()[0].args[0], {
-    serverId: browser.serverId, routeEpoch: epoch, sessionId: toVirtual(browser.serverId, 'session-a'), reason: 'rewind',
+    serverId: browser.serverId, routeEpoch: epoch, sessionId: toVirtual(browser.serverId, 'session-a'),
   })
+  assert.ok(!browser.frames.some(frame => frame.event === 'api-session/history-unshared'))
   assert.equal(browser.handle.historyCacheStats().pageCount, 0)
   const fresh = await browser.page(epoch)
   assert.ok(fresh.ok)

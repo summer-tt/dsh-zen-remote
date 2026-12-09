@@ -4513,8 +4513,8 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       if (route !== undefined && route.shareEpoch !== undefined && route.shareEpoch === frame.shareEpoch
         && route.leg === frame.leg && typeof frame.sessionId === 'string' && frame.sessionId !== ''
         && deps.history?.rewind(route, frame.sessionId) === true) {
-        if (localOpened) channel.push({ type: 'emit', event: 'api-session/history-invalidated', args: [{
-          serverId: slot.serverId, routeEpoch: route.epoch, sessionId: toVirtual(slot.serverId, frame.sessionId), reason: 'rewind',
+        if (localOpened) channel.push({ type: 'emit', event: 'api-session/history-rewound', args: [{
+          serverId: slot.serverId, routeEpoch: route.epoch, sessionId: toVirtual(slot.serverId, frame.sessionId),
         }] })
       }
       return true
@@ -4546,7 +4546,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     }
     const { authorization: cacheAuthorization } = observation
     if (previous !== undefined && localOpened && typeof frame.sessionId === 'string') {
-      channel.push({ type: 'emit', event: 'api-session/history-invalidated', args: [{
+      channel.push({ type: 'emit', event: 'api-session/history-unshared', args: [{
         serverId: slot.serverId, routeEpoch: previous.epoch, sessionId: toVirtual(slot.serverId, frame.sessionId),
       }] })
     }
