@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useSyncExternalStore, type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { getRemoteStatusStore } from '../client-data/remote-status.ts'
 import { HOST_GLYPHS } from '../client-data/host-glyphs.ts'
@@ -68,13 +68,6 @@ function NamedHostGlyph({ hostId, config, surface, t }: {
   const host = useHostName(hostId, config, t)
   const style = resolveHostStyle(config, hostId)
   return <HostGlyph {...style} size={surface === 'sidebar' ? 14 : 16} surface={surface} label={t('hostAppearance.hostLabel', { host })} />
-}
-
-function SessionHostIcon({ appearance, sessionId, surface, t }: SessionHostIconProps & { surface: 'sidebar' | 'header' }) {
-  const config = useSyncExternalStore(appearance.subscribe, appearance.getSnapshot)
-  const hostId = visibleSessionHostId(config, sessionId, surface)
-  if (hostId === undefined) return null
-  return <NamedHostGlyph hostId={hostId} config={config} surface={surface} t={t} />
 }
 
 export type SidebarSessionHostIconProps = SessionHostIconProps & PropsRuntime<'sidebar.session.row.trailing'> & {
@@ -188,8 +181,17 @@ function WorkspaceHostLabel({ config, hostId, title, statusLabel, t }: {
   )
 }
 
-export function HeaderSessionHostIcon(props: SessionHostIconProps) {
-  return <SessionHostIcon {...props} surface="header" />
+export type HeaderSessionHostIconProps = SessionHostIconProps & {
+  children?: ReactNode
+  workspaceIconActive?: { subscribe(listener: () => void): () => void; getSnapshot(): boolean }
+}
+
+export function HeaderSessionHostIcon({ appearance, sessionId, t, children, workspaceIconActive = inactiveWorkspaceIdentity }: HeaderSessionHostIconProps) {
+  const embedded = useSyncExternalStore(workspaceIconActive.subscribe, workspaceIconActive.getSnapshot)
+  const config = useSyncExternalStore(appearance.subscribe, appearance.getSnapshot)
+  const hostId = visibleSessionHostId(config, sessionId, 'header')
+  if (embedded || hostId === undefined) return children ?? null
+  return <NamedHostGlyph hostId={hostId} config={config} surface="header" t={t} />
 }
 
 function HostHoverLabel({ hostId, config, t }: { hostId: string, config: HostAppearance, t: SessionHostIconProps['t'] }) {

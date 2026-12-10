@@ -1,8 +1,15 @@
 import type { ClientContext, SessionId } from './compat/types.ts';
 import type { HostAppearanceStore } from '../client-data/session-host-appearance.ts';
-import type { SessionHostIconProps, SidebarSessionHostHoverProps, SidebarSessionHostIconProps, WorkspaceHostIdentityProps } from './SessionHostIcon.tsx';
+import type { HeaderSessionHostIconProps, SidebarSessionHostHoverProps, SidebarSessionHostIconProps, WorkspaceHostIdentityProps } from './SessionHostIcon.tsx';
 declare module '@deepseek-ai/dsh-client-ui-slots' {
     interface SlotMap {
+        'better-session-topbar.workspace.icon': {
+            kind: 'hoc';
+            scope: 'root';
+            owner: {
+                readonly sessionId: string;
+            };
+        };
         'sidebar.session.row.trailing': {
             kind: 'list';
             scope: 'root';
@@ -33,7 +40,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
         };
     }
 }
-type HostIconComponent = (props: SessionHostIconProps) => import('react').ReactNode;
+type HostIconComponent = (props: HeaderSessionHostIconProps) => import('react').ReactNode;
 export declare function registerSessionHostIcons(ctx: ClientContext, appearance: HostAppearanceStore, sidebar: (props: SidebarSessionHostIconProps) => import('react').ReactNode, header: HostIconComponent, hover: (props: SidebarSessionHostHoverProps) => import('react').ReactNode, workspace: (props: WorkspaceHostIdentityProps) => import('react').ReactNode): void;
 export {};
 //# sourceMappingURL=session-host-register.d.ts.map

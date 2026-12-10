@@ -1,3 +1,4 @@
+import { type ReactNode } from 'react';
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 import { type HostAppearanceStore, type HostColor, type HostIcon } from '../client-data/session-host-appearance.ts';
 import { NS } from './locales.ts';
@@ -23,7 +24,14 @@ export type WorkspaceHostIdentityProps = PropsLocale<typeof NS> & PropsRuntime<'
     appearance: HostAppearanceStore;
 };
 export declare function WorkspaceHostIdentity({ appearance, workspaceId, title, originalTitle, statusLabel, t }: WorkspaceHostIdentityProps): import("react").JSX.Element | null;
-export declare function HeaderSessionHostIcon(props: SessionHostIconProps): import("react").JSX.Element;
+export type HeaderSessionHostIconProps = SessionHostIconProps & {
+    children?: ReactNode;
+    workspaceIconActive?: {
+        subscribe(listener: () => void): () => void;
+        getSnapshot(): boolean;
+    };
+};
+export declare function HeaderSessionHostIcon({ appearance, sessionId, t, children, workspaceIconActive }: HeaderSessionHostIconProps): string | number | boolean | import("react").JSX.Element | Iterable<ReactNode> | null;
 export type SidebarSessionHostHoverProps = SessionHostIconProps & PropsRuntime<'sidebar.session.row.hover'>;
 export declare function SidebarSessionHostHover({ appearance, sessionId, useSessions, t }: SidebarSessionHostHoverProps): import("react").JSX.Element | null;
 //# sourceMappingURL=SessionHostIcon.d.ts.map

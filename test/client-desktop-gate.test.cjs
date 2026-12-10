@@ -175,7 +175,8 @@ test('session ownership uses the native sidebar trailing and hover slots', async
   registerSessionHostIcons(ctx, appearance, sidebar, header, hover, workspace)
   const byName = new Map(calls.slotsRegistered.map(entry => [entry.options.name, entry]))
   assert.deepEqual([...byName.keys()], [
-    'sidebar.workspace.row.identity', 'sidebar.session.row.trailing', 'sidebar.session.row.hover', 'conversation.session.header.actions',
+    'sidebar.workspace.row.identity', 'sidebar.session.row.trailing', 'sidebar.session.row.hover',
+    'better-session-topbar.workspace.icon', 'conversation.session.header.actions',
   ])
   assert.equal(byName.get('sidebar.workspace.row.identity').component, workspace)
   assert.equal(byName.get('sidebar.session.row.trailing').component, sidebar)
@@ -186,7 +187,14 @@ test('session ownership uses the native sidebar trailing and hover slots', async
   ctx.slots.entriesOfSlot = () => [{ component: () => null }]
   assert.equal(occupancy.getSnapshot(), false, 'another winning provider leaves the session glyph visible')
   assert.equal(byName.get('sidebar.session.row.hover').component, hover)
-  assert.equal(byName.get('conversation.session.header.actions').component, header)
+  const headerEntry = byName.get('conversation.session.header.actions')
+  assert.equal(headerEntry.component, header)
+  assert.equal(byName.get('better-session-topbar.workspace.icon').component, header)
+  const embedded = headerEntry.options.inject().workspaceIconActive
+  ctx.slots.entriesOfSlot = () => []
+  assert.equal(embedded.getSnapshot(), false, 'older topbars keep the separate Host icon')
+  ctx.slots.entriesOfSlot = key => [byName.get(key)]
+  assert.equal(embedded.getSnapshot(), true, 'the embedded icon replaces the separate Host icon')
   for (const { options } of byName.values()) {
     assert.equal(options.inject().appearance, appearance)
     assert.equal(options.locale, 'mobileNav')

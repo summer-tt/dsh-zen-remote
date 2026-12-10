@@ -1,12 +1,13 @@
 import type { ClientContext, SessionId } from './compat/types.ts'
 import type { HostAppearanceStore } from '../client-data/session-host-appearance.ts'
-import type { SessionHostIconProps, SidebarSessionHostHoverProps, SidebarSessionHostIconProps, WorkspaceHostIdentityProps } from './SessionHostIcon.tsx'
+import type { HeaderSessionHostIconProps, SidebarSessionHostHoverProps, SidebarSessionHostIconProps, WorkspaceHostIdentityProps } from './SessionHostIcon.tsx'
 import { NS } from './locales.ts'
 
 // Structural mirror of ui-workspace's public slot. Older hosts simply never
 // declare it, so the lazy registration leaves the sidebar untouched there.
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotMap {
+    'better-session-topbar.workspace.icon': { kind: 'hoc'; scope: 'root'; owner: { readonly sessionId: string } }
     'sidebar.session.row.trailing': {
       kind: 'list'
       scope: 'root'
@@ -33,7 +34,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
   }
 }
 
-type HostIconComponent = (props: SessionHostIconProps) => import('react').ReactNode
+type HostIconComponent = (props: HeaderSessionHostIconProps) => import('react').ReactNode
 
 export function registerSessionHostIcons(
   ctx: ClientContext,
@@ -74,12 +75,23 @@ export function registerSessionHostIcons(
     inject: () => ({ appearance }),
   }, hover))
 
+  const workspaceIconSlot = 'better-session-topbar.workspace.icon'
+  const workspaceIconActive = {
+    subscribe: (listener: () => void) => ctx.slots.subscribe(workspaceIconSlot, listener),
+    getSnapshot: () => ctx.slots.entriesOfSlot?.(workspaceIconSlot).some(entry => entry.component === header) ?? false,
+  }
+  ctx.slots.inject(workspaceIconSlot, () => ctx.slots.register({
+    name: workspaceIconSlot,
+    locale: NS,
+    inject: () => ({ appearance }),
+  }, header))
+
   ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
     name: 'conversation.session.header.actions',
     id: 'zr-session-host',
-    // Place the host before Better Session Topbar's breadcrumb (order -40).
+    // Older topbars still use a separate Host icon.
     order: -41,
     locale: NS,
-    inject: () => ({ appearance }),
+    inject: () => ({ appearance, workspaceIconActive }),
   }, header))
 }
