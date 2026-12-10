@@ -4,10 +4,11 @@ import type { HeaderSessionHostIconProps, SidebarSessionHostHoverProps, SidebarS
 declare module '@deepseek-ai/dsh-client-ui-slots' {
     interface SlotMap {
         'better-session-topbar.workspace.icon': {
-            kind: 'hoc';
+            kind: 'single';
             scope: 'root';
             owner: {
                 readonly sessionId: string;
+                readonly fallback: import('react').ReactNode;
             };
         };
         'sidebar.session.row.trailing': {

@@ -7,7 +7,7 @@ import { NS } from './locales.ts'
 // declare it, so the lazy registration leaves the sidebar untouched there.
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotMap {
-    'better-session-topbar.workspace.icon': { kind: 'hoc'; scope: 'root'; owner: { readonly sessionId: string } }
+    'better-session-topbar.workspace.icon': { kind: 'single'; scope: 'root'; owner: { readonly sessionId: string; readonly fallback: import('react').ReactNode } }
     'sidebar.session.row.trailing': {
       kind: 'list'
       scope: 'root'

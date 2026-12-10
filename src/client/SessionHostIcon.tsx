@@ -182,15 +182,15 @@ function WorkspaceHostLabel({ config, hostId, title, statusLabel, t }: {
 }
 
 export type HeaderSessionHostIconProps = SessionHostIconProps & {
-  children?: ReactNode
+  fallback?: ReactNode
   workspaceIconActive?: { subscribe(listener: () => void): () => void; getSnapshot(): boolean }
 }
 
-export function HeaderSessionHostIcon({ appearance, sessionId, t, children, workspaceIconActive = inactiveWorkspaceIdentity }: HeaderSessionHostIconProps) {
+export function HeaderSessionHostIcon({ appearance, sessionId, t, fallback, workspaceIconActive = inactiveWorkspaceIdentity }: HeaderSessionHostIconProps) {
   const embedded = useSyncExternalStore(workspaceIconActive.subscribe, workspaceIconActive.getSnapshot)
   const config = useSyncExternalStore(appearance.subscribe, appearance.getSnapshot)
   const hostId = visibleSessionHostId(config, sessionId, 'header')
-  if (embedded || hostId === undefined) return children ?? null
+  if (embedded || hostId === undefined) return fallback ?? null
   return <NamedHostGlyph hostId={hostId} config={config} surface="header" t={t} />
 }
 
