@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { readdirSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -20,6 +20,18 @@ const testFiles = readdirSync(testDir)
 
 const extraArgs = process.argv.slice(2)
 const nodeArgs = ['--test', `--test-concurrency=${concurrency}`, ...extraArgs, ...testFiles]
-const testRun = spawnSync(process.execPath, nodeArgs, { cwd: root, stdio: 'inherit' })
-if (testRun.status !== 0) process.exit(testRun.status ?? 1)
+// DSH tools inherit the active Host's profile and Zen identity. Keep only
+// the explicit fixture inputs that point to installed code, not runtime state.
+const fixtureInputs = new Set(['DSH_INSTALL_DIR', 'DSH_AT_ENHANCEMENT_ENTRY'])
+const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+  fixtureInputs.has(name) || !/^(DSH_|ZR_)/iu.test(name)))
+const testHome = mkdtempSync(join(os.tmpdir(), 'dsh-zen-remote-tests-'))
+try {
+  env.DSH_HOME = testHome
+  const testRun = spawnSync(process.execPath, nodeArgs, { cwd: root, stdio: 'inherit', env })
+  if (testRun.error !== undefined) throw testRun.error
+  process.exitCode = testRun.status ?? 1
+} finally {
+  rmSync(testHome, { recursive: true, force: true })
+}
 
