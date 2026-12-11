@@ -75,12 +75,11 @@ function sleepBounded(ms: number, signal: AbortSignal | undefined): Promise<void
 //
 // Network admission (`gatewayState === 'authorized'` with a non-empty `nodeId`)
 // IS join readiness (`peer join` exits 0 immediately even on an empty network,
-// when all peers are ignored, or while handshakes are still converging). Only
-// gateway-level terminal verdicts (`revoked` / `paused` / `mismatch` /
-// `identity-error`) abort the wait with exit 1.
+// when all peers are ignored, or while handshakes are still converging).
+// A terminal gateway or local identity verdict aborts the wait with exit 1.
 
 /** Why the wait stopped on a gateway or local-identity terminal verdict. */
-type PeerJoinBlockReason = 'revoked' | 'paused' | 'mismatch' | 'identity-error'
+type PeerJoinBlockReason = 'revoked' | 'paused' | 'replaced' | 'mismatch' | 'identity-error'
 
 /** One poll's verdict: network admission succeeded, a terminal failure fired,
  * or still waiting on gateway admission. */
@@ -91,6 +90,7 @@ type PeerJoinProgress =
 
 const PEER_JOIN_BLOCK_COPY: Readonly<Record<PeerJoinBlockReason, string>> = {
   revoked: 'peer.join.revoked',
+  replaced: 'peer.gateway.replaced',
   paused: 'peer.join.paused',
   mismatch: 'peer.join.mismatch',
   'identity-error': 'peer.status.identityError',
@@ -101,7 +101,7 @@ const PEER_JOIN_BLOCK_COPY: Readonly<Record<PeerJoinBlockReason, string>> = {
 function classifyPeerJoinProgress(status: ServerRow | null): PeerJoinProgress {
   if (status === null) return { kind: 'wait' }
   const state = typeof status.gatewayState === 'string' ? status.gatewayState : 'offline'
-  if (state === 'revoked' || state === 'paused' || state === 'mismatch' || state === 'identity-error') {
+  if (state === 'revoked' || state === 'paused' || state === 'replaced' || state === 'mismatch' || state === 'identity-error') {
     return { kind: 'blocked', reason: state }
   }
   if (state === 'authorized' && stringOf(status, 'nodeId') !== '') {

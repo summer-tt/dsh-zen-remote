@@ -313,6 +313,7 @@ function peerStateCopyOf(state: string, t: SectionT, deniedReason?: string): str
     case 'mismatch': return t('wizard.peer.mismatch')
     case 'identity-error': return t('wizard.peer.identityError')
     case 'incompatible': return t('wizard.peer.incompatible')
+    case 'replaced': return t('wizard.peer.replaced')
     case 'paused': return t('wizard.peer.revoked')
     case 'revoked': {
       if (deniedReason === 'join key rejected') return t('wizard.peer.deniedBadKey')
@@ -1589,7 +1590,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                   <span
                     className="zr-settings-badge"
                     data-live={peerView.gatewayState === 'authorized' ? 'true' : undefined}
-                    data-invalid={peerView.gatewayState === 'mismatch' || peerView.gatewayState === 'revoked' || peerView.gatewayState === 'paused' || peerView.gatewayState === 'incompatible' ? 'true' : undefined}
+                    data-invalid={peerView.gatewayState === 'mismatch' || peerView.gatewayState === 'revoked' || peerView.gatewayState === 'paused' || peerView.gatewayState === 'incompatible' || peerView.gatewayState === 'replaced' ? 'true' : undefined}
                   >
                     {peerStateCopyOf(peerView.gatewayState, t, peerView.deniedReason)}
                   </span>

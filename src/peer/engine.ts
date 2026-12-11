@@ -31,6 +31,7 @@ import { hostname as osHostname } from 'node:os'
 
 import {
   computeJoinKeyProof,
+  fingerprintPeerPublicKey,
   parseInviteUri,
   signGatewayChallenge,
   signGatewayLeave,
@@ -64,6 +65,9 @@ import type { RelayPool, RelayPoolEntryView } from '../relay-pool.js'
 import type { AgentSessionPeer, AgentSessionPeerRequest } from '../agent-sessions-rpc.js'
 import { WsClient } from './ws-client.js'
 
+// Existing gateways send this literal in the denied frame and the 1008 close.
+const CONNECTION_REPLACED_REASON = 'replaced by a new connection'
+
 export type PeerGatewayState =
   | 'unconfigured'
   | 'connecting'
@@ -72,6 +76,7 @@ export type PeerGatewayState =
   | 'mismatch'
   | 'paused'
   | 'revoked'
+  | 'replaced'
   | 'incompatible'
   | 'offline'
 
@@ -213,6 +218,7 @@ export interface PeerEngine {
   refreshMounts(): void
   status(): PeerEngineStatus
   agentSessionIdentity(): { nodeId: string }
+  agentSessionLocalFingerprint(): string
   agentSessionPeers(): AgentSessionPeer[]
   agentSessionFetch(nodeId: string): typeof fetch | undefined
   stop(): void
@@ -804,8 +810,15 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     wsAuthTimer = null
   }
 
+  const onConnectionReplaced = (): void => {
+    resetActiveSession()
+    deniedReason = CONNECTION_REPLACED_REASON
+    gatewayState = 'replaced'
+    log('peer engine: gateway connection replaced — stopping reconnect')
+  }
+
   const connectWs = (): void => {
-    if (stopped || ws !== null) return
+    if (stopped || !wsReconnectable || ws !== null) return
     const net = readPeerNetwork(stateFile)
     if (net === undefined) {
       gatewayState = 'unconfigured'
@@ -872,6 +885,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (ws !== client) return
       clearAuthDeadline()
       ws = null
+      if (code === 1008 && reason === CONNECTION_REPLACED_REASON) {
+        onConnectionReplaced()
+        return
+      }
       if (wsHadOpen) wsClosedAfterOpen = true
       // 连接结束即换代（PC-01b fix1）：本连接在途探测的迟到结果随之作废，
       // 重连后的新连接按新代次重新探测登记反射端点。
@@ -1047,6 +1064,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       // authorized 闸之前处理，否则挂在 connecting/pending 的连接会把拒绝
       // 静默吞掉，永远停在旧状态；同时卸载全部已挂载的远端工作区。
       const reason = typeof message['reason'] === 'string' ? message['reason'] : ''
+      if (reason === CONNECTION_REPLACED_REASON) {
+        onConnectionReplaced()
+        return
+      }
       if (reason.startsWith('version-incompatible:')) {
         deniedReason = reason
         wsReconnectable = false
@@ -1849,7 +1870,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     },
 
     resumeFromState() {
-      if (stopped) return false
+      if (stopped || gatewayState === 'replaced') return false
       const net = readPeerNetwork(stateFile)
       if (net === undefined) return false
       capFromGateway = net.peerDirectMaxRttMsFromGateway ?? null
@@ -1997,6 +2018,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     refreshMounts,
 
     agentSessionIdentity: () => ({ nodeId: identity.nodeId }),
+
+    agentSessionLocalFingerprint: () => fingerprintPeerPublicKey(identity.publicKeyHex),
 
     agentSessionPeers() {
       return (mux?.authenticatedPeers() ?? []).map(peer => ({ ...peer, online: agentSessionOnline(peer.nodeId) }))

@@ -1369,6 +1369,12 @@ async function startFakeWsGateway() {
     set welcome(value) { welcome = value },
     upgradeCount: () => upgrades,
     send(msg) { const s = sockets.at(-1); if (s && !s.destroyed) s.write(wsFrame(msg)) },
+    sendClose(code, reason) {
+      const body = Buffer.alloc(2 + Buffer.byteLength(reason))
+      body.writeUInt16BE(code)
+      body.write(reason, 2)
+      sockets.at(-1)?.write(Buffer.concat([Buffer.from([0x88, body.length]), body]))
+    },
     dropCurrentConnection() { sockets.at(-1)?.destroy() },
     resendWelcome() { const s = sockets.at(-1); if (s && welcome !== null) s.write(wsFrame(welcome)) },
     close: async () => { for (const s of sockets.splice(0)) s.destroy(); await new Promise((resolve) => server.close(resolve)) },
@@ -1532,6 +1538,44 @@ test('gateway control signaling: manual pending, paused/resume & denied/removed 
   await waitFor(() => node.engine.status().gatewayState === 'revoked', 'revoked')
   assert.ok(readPeerRevokedNotice(node.stateFile), 'revoked notice persisted')
 })
+
+for (const signal of ['denied', '1008 close']) {
+  test(`connection replacement via legacy ${signal} retains pending configuration and disarms reconnect`, async (t) => {
+    const gateway = await startFakeWsGateway()
+    t.after(() => gateway.close())
+    gateway.welcome = { type: 'welcome', status: 'pending', maxPeers: 8, peers: [] }
+
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-peer-replaced-'))
+    const { engine, clock, socket, stateFile } = buildResumeEngine(home)
+    t.after(() => {
+      engine.stop()
+      try { socket.close() } catch { /* closed */ }
+      fs.rmSync(home, { recursive: true, force: true })
+    })
+    writePeerNetwork(stateFile, {
+      gatewayWsUrl: `ws://127.0.0.1:${gateway.port}`,
+      gatewayHttpOrigin: `http://127.0.0.1:${gateway.port}`,
+      networkId: NET_ID,
+      joinedAt: 1,
+      joinKey: 'fixture-key',
+    })
+    assert.equal(engine.resumeFromState(), true)
+    await waitFor(() => engine.status().gatewayState === 'pending-approval', 'pending peer connected')
+    const before = readPeerNetwork(stateFile)
+
+    const reason = 'replaced by a new connection'
+    if (signal === 'denied') gateway.send({ type: 'denied', reason })
+    else gateway.sendClose(1008, reason)
+    await waitFor(() => engine.status().gatewayState === 'replaced', 'peer displaced')
+    assert.equal(engine.status().deniedReason, reason)
+    assert.equal(engine.status().networkId, NET_ID)
+    assert.equal(readPeerRevokedNotice(stateFile), undefined)
+    assert.deepEqual(readPeerNetwork(stateFile), before)
+    assert.equal(engine.resumeFromState(), false)
+    assert.deepEqual(clock.timers, [])
+    assert.equal(gateway.upgradeCount(), 1)
+  })
+}
 
 function makeP2pNatSocket(realSocket, clock) {
   const pingSends = []

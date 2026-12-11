@@ -160,7 +160,7 @@ test('deriveClientWizardLights, derivePeerDiscoveryLight, derivePeerWizardLights
   for (const amber of ['pending-approval', 'connecting', 'offline', 'unconfigured']) {
     assert.equal(derivePeerWizardLights({ identityReady: true, gatewayState: amber, mismatchCount: 0 }).admission, 'pending')
   }
-  for (const red of ['mismatch', 'revoked', 'paused', 'identity-error']) {
+  for (const red of ['mismatch', 'revoked', 'paused', 'replaced', 'identity-error']) {
     assert.equal(derivePeerWizardLights({ identityReady: true, gatewayState: red, mismatchCount: 0 }).admission, 'fail')
   }
   assert.deepEqual(derivePeerWizardLights({ identityReady: false, gatewayState: 'identity-error', mismatchCount: 0 }), { identity: 'fail', admission: 'fail', discovery: 'pending' })

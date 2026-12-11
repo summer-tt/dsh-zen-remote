@@ -213,6 +213,7 @@ function peerStateCopy(state: string, t: GatewayWizardProps['t'], deniedReason?:
     case 'mismatch': return t('wizard.peer.mismatch')
     case 'identity-error': return t('wizard.peer.identityError')
     case 'incompatible': return t('wizard.peer.incompatible')
+    case 'replaced': return t('wizard.peer.replaced')
     case 'paused': return t('wizard.peer.revoked')
     case 'revoked': {
       if (deniedReason === 'join key rejected') return t('wizard.peer.deniedBadKey')

@@ -484,6 +484,12 @@ zr-net://<host>[:port]/<networkId>[?tls=0|1][#<joinKey>]
 - 链接在网关 Web 控制台生成；解析实现见 `src/peer/crypto.ts` 的 `parseInviteUri`。
 - CLI 入网：`npx dsh-zen-remote setup --role peer --invite "zr-net://…"`，或 `dsh-zen-remote peer join <uri>`；`peer status` 查看本机 nodeId、准入状态与网内设备的连接路径；`peer trust <nodeId>` 在身份变更拦截后显式信任新身份；`peer leave` 退网。
 
+### 同一节点的连接替换
+
+同一虚拟网络内，网关只保留同一 `nodeId` 的一条连接。新连接接替后，旧实例进入 `replaced` 状态，卸载远端设备并停止自动重连。入网凭据和本地已信任的对端公钥仍保存在磁盘上，下一次启动可以直接使用保存的配置。若管理员随后移除该成员，网关会拒绝凭旧配置重新接入，收到撤销的实例会清除入网凭据。
+
+节点端识别既有网关发送的 `denied` 原因 `replaced by a new connection`，也识别带同一原因的 WebSocket 关闭码 `1008`。修复可随节点端升级生效。
+
 ### 连接路径优先级
 
 每对网内节点之间按此优先级选路：
