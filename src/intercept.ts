@@ -174,6 +174,7 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'session/cancel': ['request.sessionId'],
   'session/rename': ['request.sessionId'],
   'session/selectModel': ['request.sessionId'],
+  'session/selectSessionModel': ['request.sessionId'],
   'session/updateQueue': ['request.sessionId'],
   'session/updateQueueAdvanced': ['request.sessionId'],
   'session/attachment': ['request.sessionId'],
@@ -1626,7 +1627,7 @@ export function rewriteResult(endpoint: string, value: unknown, serverId: string
     }
     return { ...withKind, values: nextValues }
   }
-  if (endpoint === 'session/selectModel') {
+  if (endpoint === 'session/selectModel' || endpoint === 'session/selectSessionModel') {
     // T52: the result echoes the selection it accepted (`{selected:
     // {provider, model, …}}`, RT lib/typert.remote-client.js:716-722) — the
     // provider traveled as the server's ORIGINAL id (restored from the
@@ -7325,10 +7326,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     // group id already restored; those RESTORED args flow into the generic
     // path below (the virtual sessionId is untouched, so forwarding still
     // triggers, and structuredClone+restoreRegisteredFields then map it).
-    if (endpoint === 'session/selectModel') {
+    if (endpoint === 'session/selectModel' || endpoint === 'session/selectSessionModel') {
       const routed = routeSelectModel(args)
       if (routed !== undefined) {
-        if ('code' in routed) return failEnvelope('session/selectModel', routed.code, routed.message)
+        if ('code' in routed) return failEnvelope(endpoint, routed.code, routed.message)
         // The RESTORED args flow into the generic path below — it reads
         // `args` (never the raw payload): the virtual sessionId is untouched
         // so forwarding still triggers, and structuredClone +

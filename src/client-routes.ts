@@ -451,7 +451,7 @@ export type SessionHostOperation =
   | { operation: 'agentPresets'; hostId: string }
   | WorkspaceHostOperation
   | ({ operation: 'setFavorite' } & SessionHostLocator & FavoriteUpdate)
-  | { operation: 'selectModel'; sessionId: string; provider: string; model: string; reasoningEffort?: string }
+  | { operation: 'selectModel' | 'selectSessionModel'; sessionId: string; provider: string; model: string; reasoningEffort?: string }
 
 function invokeWorkspaceHost(
   relay: RelayClient,
@@ -532,7 +532,8 @@ async function invokeSessionHost(
 ): Promise<unknown> {
   const { operation, hostId, sessionId, ...input } = body
   const workspaceOperation = operation === 'listDirectories' || operation === 'createDirectory' || operation === 'createWorkspace'
-  const modelOperation = operation === 'modelCatalog' || operation === 'selectModel' || operation === 'getFavorites' || operation === 'setFavorite'
+  const selecting = operation === 'selectModel' || operation === 'selectSessionModel'
+  const modelOperation = operation === 'modelCatalog' || selecting || operation === 'getFavorites' || operation === 'setFavorite'
   if (!workspaceOperation && operation !== 'agentPresets' && !modelOperation) {
     throw new ClientRouteError(400, 'bad-operation', 'Unknown session Host operation')
   }
@@ -543,7 +544,7 @@ async function invokeSessionHost(
   if ((workspaceOperation || operation === 'agentPresets') && sessionId !== undefined) {
     throw new ClientRouteError(400, 'bad-request', 'This operation requires a Host ID')
   }
-  if ((hostId !== undefined && parts !== undefined) || (operation === 'selectModel' && parts === undefined)) {
+  if ((hostId !== undefined && parts !== undefined) || (selecting && parts === undefined)) {
     throw new ClientRouteError(400, 'bad-request', 'Specify exactly one target locator. Model selection requires sessionId')
   }
   const serverId = parts?.serverId ?? hostId
@@ -559,13 +560,13 @@ async function invokeSessionHost(
     : serverId
   const relay = requireSessionHostRelay(pool, routeId)
   if (workspaceOperation) return invokeWorkspaceHost(relay, operation, input, signal)
-  if (operation === 'selectModel') {
+  if (selecting) {
     const { provider, model, reasoningEffort, ...extra } = input
     if (Object.keys(extra).length !== 0 || typeof provider !== 'string' || provider.trim() === '' || fromVirtual(provider) !== undefined ||
       typeof model !== 'string' || model.trim() === '' || (reasoningEffort !== undefined && typeof reasoningEffort !== 'string')) {
       throw new ClientRouteError(400, 'bad-request', 'Model selection requires an original provider, model and optional reasoningEffort')
     }
-    return relay.invoke('session', 'selectModel', { request: { sessionId: parts?.id, provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) } }, signal)
+    return relay.invoke('session', operation, { request: { sessionId: parts?.id, provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) } }, signal)
   }
   if (operation === 'setFavorite') {
     const update = parseFavoriteUpdate(input)
@@ -1372,12 +1373,14 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             const awaitingHandshake = client.state === 'online' && client.handshakeInfo === undefined
               && options.pool?.isVirtual(entryId) !== true
             if (awaitingHandshake) void client.connect().catch(() => {})
+            const pool = options.pool
+            const peerNodeId = entryId === serverId && pool?.isVirtual(entryId) === true && identityPending !== true
+              && peerNodes.has(entryId) ? entryId : pool === undefined ? undefined : legacySessionPeerId(options, pool, serverId)
             hosts.push({
               hostId: serverId,
               displayName: serverName ? displayName : serverId,
               state: awaitingHandshake ? 'connecting' : client.state,
-              ...(entryId === serverId && options.pool?.isVirtual(entryId) === true && identityPending !== true
-                && peerNodes.has(entryId) ? { peerNodeId: entryId } : {}),
+              ...(peerNodeId === undefined ? {} : { peerNodeId }),
               ...(client.handshakeInfo?.supportsCreateDraft === true ? { supportsCreateDraft: true } : {}),
               ...(client.handshakeInfo?.supportsCreateDraftImages === true ? { supportsCreateDraftImages: true } : {}),
               ...(client.handshakeInfo?.supportsDraftSessionReferences === true ? { supportsDraftSessionReferences: true } : {}),

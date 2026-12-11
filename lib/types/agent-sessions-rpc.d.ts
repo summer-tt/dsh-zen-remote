@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 export declare const AGENT_SESSIONS_RPC_PATH = "/_dsh/zen-remote/relay/v1/agent-sessions";
-export type AgentSessionOperation = 'create' | 'send' | 'delivery' | 'list';
+export type AgentSessionOperation = 'create' | 'createWithModel' | 'send' | 'delivery' | 'list';
 export interface AuthenticatedPeerIdentity {
     readonly peerNodeId: string;
     readonly peerFingerprint: string;
@@ -16,6 +16,7 @@ export type AgentSessionHandler = (request: AuthenticatedPeerIdentity & {
     payload: unknown;
 }) => Record<string, unknown> | Promise<Record<string, unknown>>;
 export interface AgentSessionsService {
+    readonly supportsCreateWithModel: true;
     register(handler: AgentSessionHandler): () => void;
     invoke(peerNodeId: string, operation: AgentSessionOperation, payload: unknown, signal?: AbortSignal): Promise<Record<string, unknown>>;
     peers(): AgentSessionPeer[];

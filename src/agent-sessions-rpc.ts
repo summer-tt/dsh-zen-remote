@@ -7,7 +7,7 @@ export const AGENT_SESSIONS_RPC_PATH = '/_dsh/zen-remote/relay/v1/agent-sessions
 const RPC_TIMEOUT_MS = 30_000
 const MAX_INBOUND_REQUESTS = 16
 
-export type AgentSessionOperation = 'create' | 'send' | 'delivery' | 'list'
+export type AgentSessionOperation = 'create' | 'createWithModel' | 'send' | 'delivery' | 'list'
 
 export interface AuthenticatedPeerIdentity {
   readonly peerNodeId: string
@@ -27,6 +27,7 @@ export type AgentSessionHandler = (request: AuthenticatedPeerIdentity & {
 }) => Record<string, unknown> | Promise<Record<string, unknown>>
 
 export interface AgentSessionsService {
+  readonly supportsCreateWithModel: true
   register(handler: AgentSessionHandler): () => void
   invoke(peerNodeId: string, operation: AgentSessionOperation, payload: unknown, signal?: AbortSignal): Promise<Record<string, unknown>>
   peers(): AgentSessionPeer[]
@@ -63,7 +64,7 @@ class TransportError extends Error {
 }
 
 function isOperation(value: unknown): value is AgentSessionOperation {
-  return value === 'create' || value === 'send' || value === 'delivery' || value === 'list'
+  return value === 'create' || value === 'createWithModel' || value === 'send' || value === 'delivery' || value === 'list'
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -134,6 +135,7 @@ export function createAgentSessionsRpc(transport: () => PeerTransport | undefine
   let activeRequests = 0
 
   const service: AgentSessionsService = {
+    supportsCreateWithModel: true,
     register(handler) {
       if (disposed) throw new Error('Agent session RPC service was disposed')
       if (typeof handler !== 'function') throw new TypeError('Agent session RPC handler must be a function')

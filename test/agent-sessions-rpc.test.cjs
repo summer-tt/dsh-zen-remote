@@ -81,6 +81,11 @@ for (const direct of [false, true]) {
     assert.deepEqual(fromAlpha, { ok: true, peerNodeId: a.identity.nodeId, peerFingerprint: fingerprintOf(a.identity), operation: 'create', payload: { title: '远程会话' } })
     assert.deepEqual(fromBeta, { ok: true, peerNodeId: b.identity.nodeId, peerFingerprint: fingerprintOf(b.identity), operation: 'delivery', payload: { messageId: 'receipt-1' } })
 
+    const model = { provider: 'fixture', model: 'flash', reasoningEffort: 'high' }
+    const requested = await a.service.invoke(b.identity.nodeId, 'createWithModel', { modelSelection: model })
+    assert.deepEqual(requested, { ok: true, peerNodeId: a.identity.nodeId, peerFingerprint: fingerprintOf(a.identity),
+      operation: 'createWithModel', payload: { modelSelection: model } })
+
     const forged = { peerNodeId: 'badbad00', peerFingerprint: 'f'.repeat(64) }
     const response = await a.mux.createFetchForPeer(b.identity.nodeId)(rpcUrl, {
       method: 'POST',

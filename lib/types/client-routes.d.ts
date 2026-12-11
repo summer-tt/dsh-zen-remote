@@ -294,7 +294,7 @@ export type SessionHostOperation = ({
 } | WorkspaceHostOperation | ({
     operation: 'setFavorite';
 } & SessionHostLocator & FavoriteUpdate) | {
-    operation: 'selectModel';
+    operation: 'selectModel' | 'selectSessionModel';
     sessionId: string;
     provider: string;
     model: string;

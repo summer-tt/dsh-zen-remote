@@ -2700,20 +2700,23 @@ test('session-host accepts a configured legacy session only through the currentl
 
   const model = favorites.favorites[0]
   const select = { operation: 'selectModel', sessionId, ...model }
+  const selectSessionModel = { ...select, operation: 'selectSessionModel' }
   const get = { operation: 'getFavorites', sessionId }
   const set = { operation: 'setFavorite', sessionId, ...model, favorite: true }
   assert.deepEqual(await call(catalogRequest), { ok: true, value: catalog })
   assert.deepEqual(await call(select), { ok: true, value: { selected: model } })
+  assert.deepEqual(await call(selectSessionModel), { ok: true, value: { selected: model } })
   assert.deepEqual(await call(get), { ok: true, value: favorites })
   assert.deepEqual(await call(set), { ok: true, value: favorites })
   assert.deepEqual(calls, [
     { namespace: 'session', method: 'modelCatalogForSession', args: { request: { sessionId: 'shared' } } },
     { namespace: 'session', method: 'selectModel', args: { request: { sessionId: 'shared', ...model } } },
+    { namespace: 'session', method: 'selectSessionModel', args: { request: { sessionId: 'shared', ...model } } },
     { path: T3_FAVORITES_PATH, method: 'GET', query: 'sessionId=shared', body: undefined },
     { path: T3_FAVORITES_SET_PATH, method: 'POST', query: 'sessionId=shared', body: { ...model, favorite: true } },
   ])
   shared = false
-  for (const request of [catalogRequest, select, get, set]) {
+  for (const request of [catalogRequest, select, selectSessionModel, get, set]) {
     assert.equal((await call(request)).error.code, 'not-shared')
   }
   shared = true
@@ -2722,6 +2725,12 @@ test('session-host accepts a configured legacy session only through the currentl
 
   const direct = makeEntry('direct', legacyHostId, gwUrl, 'Direct', { invoke: async () => ({ groups: [] }) })
   entries.push(direct)
+  const legacyRow = async () => JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_SESSION_HOSTS_ROUTE })).body)
+    .value.find(host => host.hostId === legacyHostId)
+  assert.equal((await legacyRow()).peerNodeId, peerId)
+  setBinding(peerId + '1'.repeat(56))
+  assert.equal((await legacyRow()).peerNodeId, undefined)
+  setBinding(fingerprint)
   assert.deepEqual(await call(catalogRequest), { ok: true, value: { groups: [] } })
   direct.client.state = 'revoked'
   await assertUnpaired() // Never fall through an existing entry's refusal.
