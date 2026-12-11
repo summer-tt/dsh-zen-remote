@@ -2586,6 +2586,119 @@ test('session-host scopes reads and original-provider model selection to one pai
   assert.equal(calls.length, before)
 })
 
+test('session-host accepts a configured legacy session only through the currently authenticated peer', async (t) => {
+  const legacyHostId = '01234567'
+  const peerId = 'abcdef01'
+  const fingerprint = peerId + '0'.repeat(56)
+  const registry = createBridgeRegistry()
+  t.after(registry.register({ plugin: T3_FAVORITES_PLUGIN, version: 'test', routes: [
+    { path: T3_FAVORITES_PATH, scope: 'server', locator: { in: 'host' }, methods: ['GET'] },
+    { path: T3_FAVORITES_SET_PATH, scope: 'server', locator: { in: 'host' }, methods: ['POST'], maxBody: 4096 },
+  ] }))
+  const { version, digest } = registry.get(T3_FAVORITES_PLUGIN)
+  const catalog = { groups: [{ id: 'magpie' }] }
+  const favorites = { favorites: [{ provider: 'magpie', model: 'example' }] }
+  const calls = []
+  let shared = true
+  let consent = true
+  const entry = makeEntry(peerId, peerId, gwUrl, 'Peer', {
+    invoke: async (namespace, method, args) => {
+      calls.push({ namespace, method, args })
+      if (!shared) throw new RelayError('not-shared', '', 403)
+      return method === 'modelCatalogForSession' ? catalog : { selected: favorites.favorites[0] }
+    },
+    pluginRequest: async ({ path, method, query, body }) => {
+      calls.push({ path, method, query, body: body === undefined ? undefined : await new Response(body).json() })
+      const code = !shared ? 'not-shared' : !consent ? 'consent-off' : undefined
+      return code === undefined
+        ? Response.json({ ok: true, value: favorites })
+        : Response.json({ ok: false, error: { code } }, { status: 403 })
+    },
+  })
+  const handshake = entry.client.handshakeInfo
+  handshake.serverId = legacyHostId
+  handshake.plugins = { [T3_FAVORITES_PLUGIN]: { version, digest, serverScopeConsent: true } }
+  const authenticatedPeer = { nodeId: peerId, peerFingerprint: fingerprint, online: true }
+  const entries = [entry]
+  let mounted = true
+  const pool = fakePool(entries, { isVirtual: (entryId) => entryId === peerId && mounted })
+  let bindings
+  const row = { ...makeRow(), role: 'peer', legacySessionHostBindings: { get: () => bindings } }
+  const { server, port } = await startClientServer(row, {
+    pool,
+    bridgeRegistry: registry,
+    getPeerEngine: () => ({ agentSessionPeers: () => [authenticatedPeer], agentSessionIdentity: () => ({ nodeId: '87654321' }) }),
+  })
+  t.after(() => closeServer(server))
+  const sessionId = toVirtual(legacyHostId, 'shared')
+  const catalogRequest = { operation: 'modelCatalog', sessionId }
+  const call = async (body, headers = sameOrigin(port)) => JSON.parse((await request(port, {
+    method: 'POST', path: routes.CLIENT_SESSION_HOST_ROUTE, headers, body,
+  })).body)
+  const setBinding = (fullFingerprint) => { bindings = { [legacyHostId]: fullFingerprint } }
+  const assertUnpaired = async () => assert.equal((await call(catalogRequest)).error.code, 'remote-unpaired')
+
+  await assertUnpaired() // A matching self-reported relay ID alone is insufficient.
+  setBinding(peerId)
+  await assertUnpaired()
+  setBinding(peerId + '1'.repeat(56)) // Same short node ID, different full identity.
+  await assertUnpaired()
+  setBinding(fingerprint)
+  authenticatedPeer.online = false
+  await assertUnpaired()
+  authenticatedPeer.online = true
+  mounted = false
+  await assertUnpaired()
+  mounted = true
+  entry.identityPending = true
+  await assertUnpaired()
+  delete entry.identityPending
+  entry.client.handshakeInfo = undefined
+  await assertUnpaired()
+  entry.client.handshakeInfo = handshake
+  handshake.serverId = '12345678'
+  await assertUnpaired()
+  handshake.serverId = legacyHostId
+  assert.equal((await call(catalogRequest, { 'x-zen-remote-via': 'gateway' })).error.code, 'via-gateway')
+  for (const operation of ['modelCatalog', 'getFavorites', 'agentPresets', 'listDirectories']) {
+    assert.equal((await call({ operation, hostId: legacyHostId })).error.code, 'remote-unpaired')
+  }
+  assert.deepEqual(calls, [])
+  const hosts = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_SESSION_HOSTS_ROUTE })).body)
+  assert.deepEqual(hosts.value.map(host => host.hostId), ['local', peerId])
+
+  const model = favorites.favorites[0]
+  const select = { operation: 'selectModel', sessionId, ...model }
+  const get = { operation: 'getFavorites', sessionId }
+  const set = { operation: 'setFavorite', sessionId, ...model, favorite: true }
+  assert.deepEqual(await call(catalogRequest), { ok: true, value: catalog })
+  assert.deepEqual(await call(select), { ok: true, value: { selected: model } })
+  assert.deepEqual(await call(get), { ok: true, value: favorites })
+  assert.deepEqual(await call(set), { ok: true, value: favorites })
+  assert.deepEqual(calls, [
+    { namespace: 'session', method: 'modelCatalogForSession', args: { request: { sessionId: 'shared' } } },
+    { namespace: 'session', method: 'selectModel', args: { request: { sessionId: 'shared', ...model } } },
+    { path: T3_FAVORITES_PATH, method: 'GET', query: 'sessionId=shared', body: undefined },
+    { path: T3_FAVORITES_SET_PATH, method: 'POST', query: 'sessionId=shared', body: { ...model, favorite: true } },
+  ])
+  shared = false
+  for (const request of [catalogRequest, select, get, set]) {
+    assert.equal((await call(request)).error.code, 'not-shared')
+  }
+  shared = true
+  consent = false
+  for (const request of [get, set]) assert.equal((await call(request)).error.code, 'consent-off')
+
+  const direct = makeEntry('direct', legacyHostId, gwUrl, 'Direct', { invoke: async () => ({ groups: [] }) })
+  entries.push(direct)
+  assert.deepEqual(await call(catalogRequest), { ok: true, value: { groups: [] } })
+  direct.client.state = 'revoked'
+  await assertUnpaired() // Never fall through an existing entry's refusal.
+  entries.pop()
+  bindings = {}
+  await assertUnpaired()
+})
+
 test('remote model controls route keeps capabilities and writes on the selected Host', async (t) => {
   const calls = []
   const address = { sessionId: toVirtual('ffffffff', 'shared'), provider: toVirtual('ffffffff', 'group'), model: 'gpt-6.2-sol' }

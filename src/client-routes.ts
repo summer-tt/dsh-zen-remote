@@ -418,6 +418,29 @@ export function requireSessionHostRelay(pool: RelayPool | undefined, hostId: str
   return relay
 }
 
+function legacySessionPeerId(
+  options: ClientHandlerOptions,
+  pool: RelayPool,
+  legacyHostId: string,
+): string | undefined {
+  const row = options.getRowConfig() as { legacySessionHostBindings?: unknown } | null | undefined
+  const bindings = unwrapVolatile(row?.legacySessionHostBindings)
+  if (bindings === null || typeof bindings !== 'object' || Array.isArray(bindings) || !Object.hasOwn(bindings, legacyHostId)) {
+    return undefined
+  }
+  const fingerprint = (bindings as Record<string, unknown>)[legacyHostId]
+  if (typeof fingerprint !== 'string' || !/^[0-9a-f]{64}$/u.test(fingerprint)) return undefined
+
+  // Only the authenticated mux identifies the peer. The relay handshake
+  // confirms that this peer still serves the configured legacy Host ID.
+  const peer = options.getPeerEngine?.()?.agentSessionPeers().find(item => item.online && item.peerFingerprint === fingerprint)
+  if (peer === undefined) return undefined
+  const entry = pool.getByServerId(peer.nodeId)
+  if (entry?.entryId !== peer.nodeId || !pool.isVirtual(entry.entryId) || entry.identityPending === true ||
+    entry.client.handshakeInfo?.serverId !== legacyHostId) return undefined
+  return peer.nodeId
+}
+
 export type SessionHostLocator = { hostId: string; sessionId?: never } | { hostId?: never; sessionId: string }
 
 export type SessionHostOperation =
@@ -506,7 +529,8 @@ async function invokeSessionHost(
 ): Promise<unknown> {
   const { operation, hostId, sessionId, ...input } = body
   const workspaceOperation = operation === 'listDirectories' || operation === 'createDirectory' || operation === 'createWorkspace'
-  if (!workspaceOperation && operation !== 'agentPresets' && operation !== 'modelCatalog' && operation !== 'selectModel' && operation !== 'getFavorites' && operation !== 'setFavorite') {
+  const modelOperation = operation === 'modelCatalog' || operation === 'selectModel' || operation === 'getFavorites' || operation === 'setFavorite'
+  if (!workspaceOperation && operation !== 'agentPresets' && !modelOperation) {
     throw new ClientRouteError(400, 'bad-operation', 'Unknown session Host operation')
   }
   const parts = sessionId === undefined ? undefined : fromVirtual(sessionId)
@@ -524,7 +548,13 @@ async function invokeSessionHost(
   if (typeof serverId !== 'string' || !/^[0-9a-f]{8}$/u.test(serverId)) {
     throw new ClientRouteError(400, 'bad-request', 'hostId must be a remote serverId')
   }
-  const relay = requireSessionHostRelay(options.pool, serverId)
+  const pool = options.pool
+  // Only an existing session can use the compatibility route. Never publish
+  // the old ID or turn it into a Host-wide route for drafts or workspaces.
+  const routeId = modelOperation && parts !== undefined && pool !== undefined && pool.getByServerId(serverId) === undefined
+    ? legacySessionPeerId(options, pool, serverId) ?? serverId
+    : serverId
+  const relay = requireSessionHostRelay(pool, routeId)
   if (workspaceOperation) return invokeWorkspaceHost(relay, operation, input, signal)
   if (operation === 'selectModel') {
     const { provider, model, reasoningEffort, ...extra } = input
