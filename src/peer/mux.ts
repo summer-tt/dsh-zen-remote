@@ -39,10 +39,13 @@ import { ServerResponse } from 'node:http'
 import type { IncomingMessage } from 'node:http'
 import { Readable, Writable } from 'node:stream'
 
+import { AGENT_SESSIONS_RPC_PATH } from '../agent-sessions-rpc.js'
+import type { AgentSessionPeer, AgentSessionPeerRequest } from '../agent-sessions-rpc.js'
 import { PeerArqSession } from './arq.js'
 import {
   buildPeerHandshakeEnvelope,
   derivePeerSessionCiphers,
+  fingerprintPeerPublicKey,
   generateEphemeralX25519,
   parsePeerHandshakeEnvelope,
   verifySelfCertifyingNodeId,
@@ -133,6 +136,8 @@ interface MuxStream {
 interface MuxSession {
   nodeId: string
   peerPublicKeyHex: string
+  peerFingerprint: string
+  authenticated: boolean
   peerName: string
   path: PeerPath
   /** 网关中转握手的密码器（该握手完成前为 null）。 */
@@ -175,6 +180,8 @@ export interface PeerMuxOptions {
   sendGatewayBinary: ((bytes: Uint8Array) => void) | null
   /** 本机服务半边的 relayHandler；未挂载（无 webServer 的组合）时回答 undefined。 */
   relayHandler: () => ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | undefined
+  /** A mux-private request handler. Its caller identity never enters HTTP headers. */
+  agentSessionRequest?: AgentSessionPeerRequest
   /** 每条入站虚拟请求都要盖上的本机标记密文（relayHandler 自己的门）。 */
   relaySecret: () => string
   clock?: MuxClock
@@ -241,6 +248,8 @@ export class PeerMux {
     const session: MuxSession = {
       nodeId: id,
       peerPublicKeyHex,
+      peerFingerprint: fingerprintPeerPublicKey(peerPublicKeyHex),
+      authenticated: false,
       peerName,
       path: 'none',
       ciphers: null,
@@ -389,6 +398,21 @@ export class PeerMux {
     return this.sessions.get(nodeId.toLowerCase())?.path ?? 'none'
   }
 
+  /** An announcement alone cannot make a key available for an agent grant. */
+  authenticatedPeers(): AgentSessionPeer[] {
+    const peers: AgentSessionPeer[] = []
+    for (const session of this.sessions.values()) {
+      if (!session.authenticated || session.closed) continue
+      peers.push({
+        nodeId: session.nodeId,
+        displayName: session.peerName,
+        peerFingerprint: session.peerFingerprint,
+        online: session.path !== 'none',
+      })
+    }
+    return peers
+  }
+
   /** 存活会话 id（诊断用）。 */
   sessionIds(): string[] {
     return [...this.sessions.keys()]
@@ -429,6 +453,7 @@ export class PeerMux {
   setDirectPath(nodeId: string, sender: PunchFrameSender): void {
     const session = this.sessions.get(nodeId.toLowerCase())
     if (!session || session.closed || this.closed) return
+    session.authenticated = true
     session.punchSender = sender
     session.wsSeqAtDirectPromote = session.lastInboundWsSeq
     session.directPromotedAt = this.clock.now()
@@ -475,6 +500,7 @@ export class PeerMux {
   handleOpenedFrame(header: PeerFrameHeader, plaintext: Uint8Array): void {
     const session = this.sessions.get(header.srcNodeId)
     if (!session || session.closed) return
+    session.authenticated = true
     if (session.path === 'udp') {
       session.peerConfirmedDirect = true
       if (session.firstDirectRxAt === null) session.firstDirectRxAt = this.clock.now()
@@ -886,6 +912,7 @@ export class PeerMux {
       return // Signed but invalid/low-order DH key; retain the established cipher.
     }
     session.peerEphPubHex = peerEphPubHex
+    session.authenticated = true
     session.ciphers = ciphers
     session.nonce = null // consume only after successful derivation
     // 新钥 = 对端新会话，其 WS seq 从 0 重起：旧序号残留会吞掉后续降级帧。
@@ -1064,7 +1091,7 @@ export class PeerMux {
     this.onFragment(session, stream, chunk, final)
   }
 
-  /** 构造虚拟 `req`/`res` 并直接调用本机 relayHandler。 */
+  /** Construct virtual `req`/`res` and dispatch to a local in-process handler. */
   private materializeInboundRequest(
     session: MuxSession,
     stream: MuxStream,
@@ -1081,6 +1108,7 @@ export class PeerMux {
         }
       },
     })
+    const agentSessions = meta.p === AGENT_SESSIONS_RPC_PATH
     Object.assign(req, {
       method: meta.m,
       url: meta.p,
@@ -1090,7 +1118,7 @@ export class PeerMux {
       rawHeaders: [] as string[],
       // 密码学认证后的标记头（PG-8）：E2EE 会话本身就是认证——mux 盖上与网关
       // 标记等价的头，relayHandler 的密钥门照常应答。
-      headers: {
+      headers: agentSessions ? {} : {
         ...meta.h,
         'x-zen-remote-secret': this.options.relaySecret(),
         'x-zen-remote-via': 'gateway',
@@ -1156,6 +1184,18 @@ export class PeerMux {
       // 服务半边未挂载（无 webServer 的组合）：如实应答并收尾。
       res.writeHead(503, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ ok: false, error: { code: 'relay-unavailable' } }))
+    }
+    if (agentSessions) {
+      const handlePeerRequest = this.options.agentSessionRequest
+      // The session was authenticated by the signed WS handshake or UDP punch.
+      // Neither the claimed HTTP headers nor body fields are identity inputs.
+      if (handlePeerRequest === undefined || !session.authenticated) {
+        unavailable()
+      } else {
+        const peer = { peerNodeId: session.nodeId, peerFingerprint: session.peerFingerprint }
+        dispatch((request, response) => handlePeerRequest(peer, request, response))
+      }
+      return
     }
     const handler = this.options.relayHandler()
     if (handler !== undefined) {

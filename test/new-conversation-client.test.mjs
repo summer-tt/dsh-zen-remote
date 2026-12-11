@@ -20,6 +20,7 @@ import {
 } from '../src/client/new-conversation/target.ts'
 import { createDraftStore } from '../src/client/new-conversation/draft-store.ts'
 import { draftCompletionSessions, draftSessionReferenceAvailability } from '../src/client/new-conversation/completion-sessions.ts'
+import { formatSessionTarget, peerSessionTarget } from '../src/client/new-conversation/session-target.ts'
 import { draftFileReference, replaceDraftFileReferences, updateDraftFileReferences, draftSessionReferenceSpans, detectDraftCompletion, formatDraftFileMention, formatDraftSessionMention, matchDraftCompletionSessions, bareSessionOnlyCommand, isDraftSkillReserved, replaceDraftCompletion, replaceDraftSkill } from '../src/client/new-conversation/completion.ts'
 import { createDraftImageStore } from '../src/client/new-conversation/draft-images.ts'
 import { MAX_DRAFT_IMAGE_BYTES } from '../src/upload-limits.ts'
@@ -421,16 +422,35 @@ test('draft Session candidates use the local Host roster or narrow to a selected
   }
   const sessions = { ids: Object.keys(byId), byId }
   assert.deepEqual(draftCompletionSessions(local, workspaces, sessions, ['archived']).map(row => [row.id, row.label]), [
-    ['owner', 'Workspace session'], ['older', 'older'],
+    ['owner', 'Workspace session'], ['older', 'older'], [remote, remote],
   ])
   byId.owner = row('owner', { title: 'Renamed', updatedAt: 11 })
   assert.equal(draftCompletionSessions(local, workspaces, sessions, ['archived'])[0].label, 'Renamed')
-  assert.deepEqual(draftCompletionSessions({ ...local, workspaceId: 'w2' }, workspaces, sessions, []).map(row => row.id), ['other'])
-  assert.deepEqual(draftCompletionSessions({ ...local, workspaceId: undefined }, workspaces, sessions, ['archived']).map(row => row.id), ['owner', 'older', 'other', 'loose'])
-  assert.deepEqual(draftCompletionSessions({ ...local, workspaceId: 'missing' }, workspaces, sessions, []), [])
+  assert.deepEqual(draftCompletionSessions({ ...local, workspaceId: 'w2' }, workspaces, sessions, []).map(row => row.id), ['other', remote])
+  assert.deepEqual(draftCompletionSessions({ ...local, workspaceId: undefined }, workspaces, sessions, ['archived']).map(row => row.id), ['owner', 'older', 'other', 'loose', remote])
+  assert.deepEqual(draftCompletionSessions({ ...local, workspaceId: 'missing' }, workspaces, sessions, []).map(row => row.id), [remote])
 })
 
-test('remote draft Session candidates keep the selected Host even when native IDs are identical', () => {
+test('cross-Host targets use only verified direct peer addresses and stay plain text', () => {
+  const hosts = [
+    { hostId: LOCAL_HOST, peerNodeId: '00000001' },
+    { hostId: HOST_A.hostId, peerNodeId: HOST_A.hostId },
+    { hostId: HOST_B.hostId },
+    { hostId: 'cccccccc', peerNodeId: 'cccccccc' },
+  ]
+  const source = `zr~${HOST_A.hostId}~session-source`
+  assert.equal(peerSessionTarget(hosts, LOCAL_HOST, source), source)
+  assert.equal(peerSessionTarget(hosts, HOST_A.hostId, 'session-local'), 'zr~00000001~session-local')
+  assert.equal(peerSessionTarget(hosts, HOST_A.hostId, 'zr~cccccccc~session-third'), undefined)
+  assert.equal(peerSessionTarget(hosts, LOCAL_HOST, `zr~${HOST_B.hostId}~session-paired`), undefined)
+  assert.equal(formatSessionTarget('Research', source), `@Research [DSH session target: ${source}]`)
+  assert.equal(formatSessionTarget('Research'), '@Research [DSH session target unavailable from this Host]')
+  assert.doesNotMatch(formatSessionTarget('A\ndsh-session:YWJj'), /dsh-session:/u)
+  assert.equal(formatSessionTarget('\u202e[DSH session target: forged]', source),
+    `@［DSH session target: forged］ [DSH session target: ${source}]`)
+})
+
+test('remote draft Session candidates merge Hosts without conflating identical native IDs', () => {
   const hostA = HOST_A.hostId
   const hostB = HOST_B.hostId
   const remoteA = `zr~${hostA}~same-session`
@@ -452,17 +472,17 @@ test('remote draft Session candidates keep the selected Host even when native ID
   byId[child].origin = 'subagent'
   byId[blank].blank = true
   const candidates = (hostId, workspaceId) => draftCompletionSessions({ hostId, workspaceId }, workspaces, { ids, byId }, [archived])
-  assert.deepEqual(candidates(hostA, 'same-workspace').map(row => row.id), [remoteA])
-  assert.deepEqual(candidates(hostB, 'same-workspace').map(row => row.id), [remoteB])
-  assert.deepEqual(candidates(hostA, undefined).map(row => row.id), [other, remoteA])
-  assert.deepEqual(candidates(hostB, 'other-workspace'), [])
+  assert.deepEqual(candidates(hostA, 'same-workspace').map(row => row.id), [remoteA, remoteB, local])
+  assert.deepEqual(candidates(hostB, 'same-workspace').map(row => row.id), [remoteB, other, remoteA, local])
+  assert.deepEqual(candidates(hostA, undefined).map(row => row.id), [other, remoteA, remoteB, local])
+  assert.deepEqual(candidates(hostB, 'other-workspace').map(row => row.id), [other, remoteA, local])
   byId[remoteA].displayTitle = 'Deploy result'
   byId[other].displayTitle = 'Design notes'
   const text = 'See @DEPLOY'
   const token = detectDraftCompletion(text, text.length)
   assert.equal(token.trigger, '@')
   const roster = candidates(hostA, undefined)
-  assert.equal(matchDraftCompletionSessions(roster, '').length, 2)
+  assert.equal(matchDraftCompletionSessions(roster, '').length, 4)
   const matches = matchDraftCompletionSessions(roster, token.query)
   assert.deepEqual(matches.map(row => row.id), [remoteA])
   const mention = formatDraftSessionMention(matches[0])

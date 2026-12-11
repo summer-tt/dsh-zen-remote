@@ -43,6 +43,7 @@ export interface SessionHostSummary {
     hostId: string;
     displayName: string;
     state: RelayClient['state'];
+    peerNodeId?: string;
     supportsCreateDraft?: true;
     supportsCreateDraftImages?: true;
     supportsDraftSessionReferences?: true;
@@ -249,6 +250,8 @@ export interface ClientHandlerOptions {
      * non-peer composition — every peer route then answers 503
      * `peer-unavailable`). Wired only by the connects-role mount. */
     getPeerEngine?: () => PeerEngine | undefined;
+    /** Only the private CLI IPC handler publishes authenticated peer fingerprints. */
+    includePeerFingerprints?: boolean;
     /** PS-2: sanitized identity load error (`'state-file-unreadable'`) when a
      * peer row failed to read or chmod `zen-remote-state.json` at apply time. */
     getPeerIdentityError?: () => string | undefined;

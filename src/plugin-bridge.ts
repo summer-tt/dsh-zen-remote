@@ -22,6 +22,7 @@
 
 import { createHash } from 'node:crypto'
 import { MAX_UPLOAD_BYTES } from './upload-limits.js'
+import type { AgentSessionsService } from './agent-sessions-rpc.js'
 
 /** Where a bridged route's caller supplies the session id. `'session'` — the
  * data is scoped to one session, forwarded after the server checks the share.
@@ -531,6 +532,7 @@ export function normalizeDeclaration(input: unknown): NormalizedDeclaration {
  * nothing here leaks into compositions without this plugin. */
 export interface ZenRemoteService {
   readonly supportsHostLocator: true
+  readonly agentSessions: AgentSessionsService
   /** Register this process's bridge declaration. Throws on an illegal
    * declaration (nothing is registered); on success returns the dispose that
    * removes exactly this registration. */

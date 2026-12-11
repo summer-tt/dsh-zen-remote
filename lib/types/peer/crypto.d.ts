@@ -49,6 +49,8 @@ export declare function generatePeerIdentity(): PeerIdentityKeyPair;
  * `sha256(key bytes)` truncated to 8 lowercase hex chars (32 bits).
  */
 export declare function deriveNodeIdFromPublicKey(publicKeyHex: string): string;
+/** Full SHA-256 of the raw Ed25519 public key for authorization. */
+export declare function fingerprintPeerPublicKey(publicKeyHex: string): string;
 /**
  * True iff `nodeId` is a well-formed 8-hex id AND is exactly the hash of
  * `publicKeyHex` — the whole PKI of the peer network in one line.

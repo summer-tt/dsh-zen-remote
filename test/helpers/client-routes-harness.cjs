@@ -138,6 +138,7 @@ function createClientRoutesHarness() {
       ...(overrides.getPluginVersion !== undefined ? { getPluginVersion: overrides.getPluginVersion } : {}),
       ...(overrides.getMaxServers !== undefined ? { getMaxServers: overrides.getMaxServers } : {}),
       ...(overrides.getPeerEngine !== undefined ? { getPeerEngine: overrides.getPeerEngine } : {}),
+      ...(overrides.includePeerFingerprints !== undefined ? { includePeerFingerprints: overrides.includePeerFingerprints } : {}),
       ...(overrides.getPeerIdentityError !== undefined ? { getPeerIdentityError: overrides.getPeerIdentityError } : {}),
       ...(overrides.getPeerNetworkOrigin !== undefined ? { getPeerNetworkOrigin: overrides.getPeerNetworkOrigin } : {}),
     })

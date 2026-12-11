@@ -35,6 +35,7 @@
  */
 import { ServerResponse } from 'node:http';
 import type { IncomingMessage } from 'node:http';
+import type { AgentSessionPeer, AgentSessionPeerRequest } from '../agent-sessions-rpc.js';
 import type { PeerIdentityKeyPair } from './crypto.js';
 import type { PunchFrameSender } from './punch.js';
 import type { PeerFrameHeader } from './wire.js';
@@ -47,6 +48,8 @@ export interface PeerMuxOptions {
     sendGatewayBinary: ((bytes: Uint8Array) => void) | null;
     /** 本机服务半边的 relayHandler；未挂载（无 webServer 的组合）时回答 undefined。 */
     relayHandler: () => ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | undefined;
+    /** A mux-private request handler. Its caller identity never enters HTTP headers. */
+    agentSessionRequest?: AgentSessionPeerRequest;
     /** 每条入站虚拟请求都要盖上的本机标记密文（relayHandler 自己的门）。 */
     relaySecret: () => string;
     clock?: MuxClock;
@@ -110,6 +113,8 @@ export declare class PeerMux {
     resetSession(nodeId: string): void;
     hasSession(nodeId: string): boolean;
     sessionPath(nodeId: string): PeerPath;
+    /** An announcement alone cannot make a key available for an agent grant. */
+    authenticatedPeers(): AgentSessionPeer[];
     /** 存活会话 id（诊断用）。 */
     sessionIds(): string[];
     /** 拆掉全部会话并拒绝所有在途交换（engine stop / 退网）。 */
@@ -175,7 +180,7 @@ export declare class PeerMux {
     private resetStream;
     /** 对端发起了一条流：建流并交给 onFragment 累积/解析请求元数据与体。 */
     private openInbound;
-    /** 构造虚拟 `req`/`res` 并直接调用本机 relayHandler。 */
+    /** Construct virtual `req`/`res` and dispatch to a local in-process handler. */
     private materializeInboundRequest;
     /** Decode bounded slices, including partial HTTP chunks; never accumulate a body. */
     private parseCapture;

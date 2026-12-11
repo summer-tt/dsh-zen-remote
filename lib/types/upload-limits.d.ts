@@ -68,6 +68,8 @@ export declare const MAX_INVOKE_BODY_BYTES: number;
 export declare const MAX_DRAFT_IMAGE_BYTES: number;
 /** Base64 (including per-image padding) plus the existing text and JSON envelope budget. */
 export declare const MAX_DRAFT_REQUEST_BYTES: number;
+/** Per-direction JSON ceiling for text and metadata on the peer-only agent session RPC. */
+export declare const MAX_AGENT_SESSIONS_RPC_BYTES: number;
 /**
  * Cap for ONE forwarded `/api/file` media answer (P55-2): the sub-client's
  * fetch-route wrap pulls a remote session's inline image / media file

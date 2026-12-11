@@ -521,6 +521,14 @@ zr-net://<host>[:port]/<networkId>[?tls=0|1][#<joinKey>]
 - 极端的非连续流 ID 会消耗永久终止记录的区间预算。若保护预算耗尽，节点保留既有活跃流、明确拒绝创建新流，需要重新入网建立新会话；不会丢弃防重放记录来强行恢复。正常连续 ID 会合并记录，不会每完成一个请求就消耗一个永久区间。
 - 网关账户禁用的修复需要同时更新独立的 `gateway-server` 服务；仅更新桌面插件不会替换已部署网关的认证逻辑。
 
+### 宿主插件的会话 RPC
+
+`ctx.zenRemote.agentSessions` 提供 `register(handler)`、`invoke(peerNodeId, operation, payload, signal?)`、`peers()` 和 `identity()`。两台主机通过 `peer` 模式传输 `create`、`send`、`delivery` 和 `list` 请求。`register` 返回注销函数，`invoke` 直接返回接收端 handler 的 JSON 对象。连接不可用、取消和其他传输失败通过带 `code` 的 `Error` 返回。
+
+接收端 handler 获得 `peerNodeId`、`peerFingerprint`、`operation` 和 `payload`。身份来自已通过密码学认证的 mux 会话。`peerFingerprint` 是 Ed25519 原始公钥的完整 SHA-256，采用 64 个小写十六进制字符表示。业务插件负责操作授权，应绑定完整指纹。`peers()` 提供已完成认证的节点及其可用状态。普通网关 HTTP 和桌面中继请求无法调用该 handler。会话 RPC 的请求和响应各限 1 MiB，单次调用限 30 秒。
+
+在节点本机运行 `dsh-zen-remote peer status --json`，从 `peers[].peerFingerprint` 读取已认证对端的完整指纹。节点仅在公告中出现或身份校验失败时，状态行没有该字段。
+
 ### 安全模型与零知识边界
 
 - **自证明身份**：`nodeId = sha256(Ed25519 公钥)[0..8]`——拿到 `(nodeId, 公钥)` 二元组即可自行验证，网关无法伪造一台它没见过的设备。

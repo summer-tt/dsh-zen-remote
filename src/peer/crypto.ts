@@ -153,8 +153,13 @@ export function generatePeerIdentity(): PeerIdentityKeyPair {
  * `sha256(key bytes)` truncated to 8 lowercase hex chars (32 bits).
  */
 export function deriveNodeIdFromPublicKey(publicKeyHex: string): string {
+  return fingerprintPeerPublicKey(publicKeyHex).slice(0, 8)
+}
+
+/** Full SHA-256 of the raw Ed25519 public key for authorization. */
+export function fingerprintPeerPublicKey(publicKeyHex: string): string {
   const raw = requireHex(publicKeyHex, 32, 'publicKeyHex')
-  return createHash('sha256').update(Buffer.from(raw, 'hex')).digest('hex').slice(0, 8)
+  return createHash('sha256').update(rawKeyBytes(raw)).digest('hex')
 }
 
 /**

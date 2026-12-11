@@ -20,6 +20,7 @@
  * that consume a {@link BridgeRegistry} through src/index.ts.
  */
 import { MAX_UPLOAD_BYTES } from './upload-limits.js';
+import type { AgentSessionsService } from './agent-sessions-rpc.js';
 /** Where a bridged route's caller supplies the session id. `'session'` — the
  * data is scoped to one session, forwarded after the server checks the share.
  * `'server'` — whole-machine data (e.g. every zcode task), which the server
@@ -215,6 +216,7 @@ export declare function normalizeDeclaration(input: unknown): NormalizedDeclarat
  * nothing here leaks into compositions without this plugin. */
 export interface ZenRemoteService {
     readonly supportsHostLocator: true;
+    readonly agentSessions: AgentSessionsService;
     /** Register this process's bridge declaration. Throws on an illegal
      * declaration (nothing is registered); on success returns the dispose that
      * removes exactly this registration. */

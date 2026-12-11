@@ -63,6 +63,7 @@ import { createRemoteModelControlsRoute, REMOTE_MODEL_CONTROLS_ROUTE } from './m
 import type { RelayPool } from './relay-pool.js'
 import { createPeerEngine } from './peer/engine.js'
 import type { PeerEngine } from './peer/engine.js'
+import { createAgentSessionsRpc } from './agent-sessions-rpc.js'
 import { volatileUpdateTouchesServerName } from './relay-client.js'
 import type { RelayClient } from './relay-client.js'
 import { computeFingerprints } from './fingerprint.js'
@@ -109,6 +110,7 @@ import type { CliIpcDelegate, CliRouteHandler } from './cli/ipc-server.js'
 // author can `import type { … } from 'dsh-zen-remote'` without reaching into
 // lib/types. Type-only: no runtime code, no Context augmentation.
 export type { BridgeDeclaration, ZenRemoteService } from './plugin-bridge.js'
+export type { AgentSessionHandler, AgentSessionOperation, AgentSessionPeer, AgentSessionsService } from './agent-sessions-rpc.js'
 
 // The loader's config schema (settings form) and the role normalizer live in
 // src/config.ts next to the resolution they describe; re-exported so the
@@ -746,9 +748,12 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     warn: (text) => { logWarn('dsh-zen-remote plugin bridge: %s', text) },
   })
   bridgeRegistry = registry
+  let peerEngineForAgentSessions: PeerEngine | undefined
+  const agentSessionsRpc = createAgentSessionsRpc(() => peerEngineForAgentSessions)
   try {
     const service: ZenRemoteService = {
       supportsHostLocator: true,
+      agentSessions: agentSessionsRpc.service,
       bridge: (declaration: BridgeDeclaration) => registry.register(declaration),
     }
     ctx.provide('zenRemote', service)
@@ -756,6 +761,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     logWarn('dsh-zen-remote: cannot provide the "zenRemote" service: %s', message(error))
   }
   ctx.effect(() => () => {
+    agentSessionsRpc.dispose()
     if (bridgeRegistry === registry) bridgeRegistry = undefined
   }, 'dsh-zen-remote: plugin bridge registry disposal')
   // Register adapters for installed packages. A plugin's own declaration takes precedence.
@@ -1789,6 +1795,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           // undefined until the relay route's own effect mounts it (and on
           // compositions with no webServer — the mux then answers 503).
           relayHandler: () => servingRelayHandler,
+          agentSessionRequest: agentSessionsRpc.handlePeerRequest,
           relaySecret: () => servingRelaySecret ?? '',
           serverName: () => resolveConfig(config, readFileConfig(), process.env).values.serverName,
           pluginVersion: () => pluginVersion,
@@ -1814,6 +1821,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         })()
       : undefined
     livePeerEngine = peerEngine
+    peerEngineForAgentSessions = peerEngine
     // PG-9 启动自动恢复：state 文件里已有 peerNetwork 记录（本机曾入网）
     // 就直接按 join 序列连回——重启 DSH 不再需要重新粘贴邀请链接。未入网
     // 时 resumeFromState() 自己回答 false，什么也不做。
@@ -1826,6 +1834,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // The peer engine (when present) dies in the same breath — its virtual
     // mounts, its WS link and its punch sockets all belong to this row.
     ctx.effect(() => () => {
+      peerEngineForAgentSessions = undefined
       peerEngine?.stop()
       if (livePeerEngine === peerEngine) livePeerEngine = undefined
       relayPool.stop()
@@ -2356,7 +2365,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       getPluginVersion: () => pluginVersion,
       lang: resolveActiveLang,
     })
-    cliClientHandler = createClientHandler(clientOptionsFor(noopAdmit, ctx))
+    cliClientHandler = createClientHandler({ ...clientOptionsFor(noopAdmit, ctx), includePeerFingerprints: true })
     ctx.inject(['webServer', 'connection'], (clientCtx) => {
       const admit = createAdmitFn(clientCtx)
       clientCtx.effect(() => clientCtx.webServer.register({

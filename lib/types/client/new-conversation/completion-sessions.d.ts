@@ -9,7 +9,7 @@ interface SessionRow {
     readonly origin?: string | undefined;
     readonly updatedAt: number;
 }
-/** List visible sessions on the draft's Host, narrowed to its workspace when selected. */
+/** List visible Sessions, favoring the draft's Host and narrowing its native rows to the selected workspace. */
 export declare function draftCompletionSessions(target: {
     hostId: string;
     workspaceId: string | undefined;
@@ -23,6 +23,7 @@ export declare function draftCompletionSessions(target: {
     updatedAt: number;
     cwd?: string;
     id: string;
+    hostId: string;
     label: string;
 }[];
 export {};

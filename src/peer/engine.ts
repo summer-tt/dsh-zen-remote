@@ -61,6 +61,7 @@ import {
 } from '../state-store.js'
 import type { PeerRevokedNotice } from '../state-store.js'
 import type { RelayPool, RelayPoolEntryView } from '../relay-pool.js'
+import type { AgentSessionPeer, AgentSessionPeerRequest } from '../agent-sessions-rpc.js'
 import { WsClient } from './ws-client.js'
 
 export type PeerGatewayState =
@@ -142,6 +143,7 @@ export interface PeerEngineOptions {
   relayPool: RelayPool
   /** 本机服务半边的 relayHandler（未挂载时回答 undefined）。 */
   relayHandler: () => ((req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => Promise<void>) | undefined
+  agentSessionRequest?: AgentSessionPeerRequest
   /** 每条入站虚拟请求盖的本机标记密文。 */
   relaySecret: () => string
   /** 公告与虚拟条目显示名。 */
@@ -210,6 +212,9 @@ export interface PeerEngine {
   /** Re-read the live pool cap and fill free slots; never evict existing mounts. */
   refreshMounts(): void
   status(): PeerEngineStatus
+  agentSessionIdentity(): { nodeId: string }
+  agentSessionPeers(): AgentSessionPeer[]
+  agentSessionFetch(nodeId: string): typeof fetch | undefined
   stop(): void
 }
 
@@ -508,6 +513,12 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     } catch {
       // 控制面失败等下一拍重连兜底。
     }
+  }
+
+  const agentSessionOnline = (nodeId: string): boolean => {
+    if (stopped || members.get(nodeId)?.state !== 'eligible') return false
+    const path = mux?.sessionPath(nodeId)
+    return path === 'udp' || (path === 'ws' && gatewayState === 'authorized' && ws?.state === 'open')
   }
 
   // ------------------------------------------------------------ 挂载与卸载
@@ -1703,6 +1714,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       identity,
       sendGatewayBinary,
       relayHandler: options.relayHandler,
+      agentSessionRequest: options.agentSessionRequest,
       relaySecret: options.relaySecret,
       clock,
       relayHandlerWaitMs: options.relayHandlerWaitMs ?? 3_000,
@@ -1983,6 +1995,16 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     },
 
     refreshMounts,
+
+    agentSessionIdentity: () => ({ nodeId: identity.nodeId }),
+
+    agentSessionPeers() {
+      return (mux?.authenticatedPeers() ?? []).map(peer => ({ ...peer, online: agentSessionOnline(peer.nodeId) }))
+    },
+
+    agentSessionFetch(nodeId) {
+      return agentSessionOnline(nodeId) ? mux?.createFetchForPeer(nodeId) : undefined
+    },
 
     status() {
       const peers: PeerEnginePeerStatus[] = []

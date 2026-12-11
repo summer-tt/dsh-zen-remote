@@ -10,6 +10,7 @@ import {
 import type { NewConversationPanelActions, NewConversationView } from './NewConversationPanel.tsx'
 import type { DraftSkillCandidate } from '../../client-data/draft-skills.ts'
 import { draftSessionReferenceAvailability } from './completion-sessions.ts'
+import { formatSessionTarget } from './session-target.ts'
 import type { DraftEditorHandle } from './register.ts'
 import { LOCAL_HOST } from './target.ts'
 
@@ -53,6 +54,7 @@ type Row = {
   | { readonly kind: 'attach' }
   | { readonly kind: 'skill'; readonly name: string }
   | { readonly kind: 'file' | 'folder' | 'session'; readonly mention: string; readonly drill?: string; readonly browseOnly?: true }
+  | { readonly kind: 'session-target'; readonly sessionId: string }
 )
 
 interface EditorSnapshot {
@@ -134,7 +136,11 @@ export function useDraftCompletion(
   const fileRequest = useMemo<FileRequest | null>(() => fileActive === null ? null : { snapshot: fileActive }, [fileActive, fileCandidatesRevision])
   const currentFiles = result?.request === fileRequest ? result?.rows : undefined
   const skillActive = online && (launched === null || target.workspaceId !== undefined)
-  const { loadFileCandidates } = actions
+  const { loadFileCandidates, refreshSessionCandidates } = actions
+  const sessionActive = token?.trigger === '@' && !token.quoted && query !== '~' && !/[\\/]/u.test(query)
+  useEffect(() => {
+    if (sessionActive) refreshSessionCandidates()
+  }, [sessionActive, generation, refreshSessionCandidates])
 
   useEffect(() => {
     if (fileRequest === null) return
@@ -196,8 +202,7 @@ export function useDraftCompletion(
       if (rows.length === 0 && sessionCommands.length === 0) statuses.push(words.noCommands)
     }
   } else if (token?.trigger === '@') {
-    const availability = !token.quoted && query !== '~' && !/[\\/]/u.test(query)
-      ? draftSessionReferenceAvailability(view.directory, target.hostId) : undefined
+    const availability = sessionActive ? draftSessionReferenceAvailability(view.directory, target.hostId) : undefined
     if (target.workspaceId === undefined) statuses.push(words.chooseWorkspace)
     else if (!online) statuses.push(availability === 'offline' ? words.remoteReferencesOffline : words.offline)
     else if (currentFiles === null) statuses.push(words.fileError)
@@ -206,19 +211,27 @@ export function useDraftCompletion(
 
     if (availability === 'unsupported') statuses.push(words.remoteSessions)
     if (availability === 'offline' && target.workspaceId === undefined) statuses.push(words.remoteSessionsOffline)
-    if (availability === 'available' && (fileRequest === null || currentFiles !== undefined)) {
-      // Files rank before Sessions; wait for that section before exposing a
-      // default selection so a late response cannot change what Enter picks.
-      const matchingSessions = matchDraftCompletionSessions(view.completionSessions, query)
-      if (target.workspaceId === undefined && matchingSessions.length === 0) {
+    if (availability !== undefined) {
+      const hosts = view.directory.phase === 'ready' ? view.directory.hosts : undefined
+      const matchingSessions = matchDraftCompletionSessions(view.completionSessions.filter(session => {
+        const hostId = session.hostId ?? LOCAL_HOST
+        if (hostId === target.hostId) return availability === 'available'
+        return hostId === LOCAL_HOST || hosts === undefined || hosts.some(host => host.hostId === hostId && host.status !== 'unpaired')
+      }), query)
+      if (availability === 'available' && target.workspaceId === undefined && matchingSessions.length === 0) {
         statuses.push(target.hostId === LOCAL_HOST ? words.noSessions : words.noSharedSessions)
       }
       for (const session of matchingSessions) {
+        const hostId = session.hostId ?? LOCAL_HOST
+        const foreign = hostId !== target.hostId
+        const host = foreign ? hostId === LOCAL_HOST ? view.copy.localHost : hosts?.find(row => row.hostId === hostId)?.label ?? hostId : undefined
         const age = sessionAge(session.updatedAt, zh)
-        const description = target.workspaceId === undefined && session.cwd !== undefined
-          ? [session.cwd, age].filter(Boolean).join(' · ') : age
-        rows.push({ id: `session:${session.id}`, section: 'sessions', kind: 'session', label: session.label,
-          ...(description === undefined ? {} : { description }), mention: formatDraftSessionMention(session) })
+        const cwd = foreign || target.workspaceId === undefined ? session.cwd : undefined
+        const description = [host, cwd, age].filter(Boolean).join(' · ')
+        const row = { id: `session:${session.id}`, section: 'sessions' as const, label: session.label,
+          ...(description === '' ? {} : { description }) }
+        rows.push(foreign ? { ...row, kind: 'session-target', sessionId: session.id }
+          : { ...row, kind: 'session', mention: formatDraftSessionMention(session) })
       }
     }
     if (rows.length === 0 && statuses.length === 0) {
@@ -230,8 +243,13 @@ export function useDraftCompletion(
   const exactQuery = query.toLowerCase()
   const exact = token?.trigger === '/' && exactQuery !== ''
     ? rows.find(row => row.id === exactQuery || (row.kind === 'skill' && row.name === exactQuery)) : undefined
-  const activeRow = (highlight?.request === active ? rows.find(row => row.id === highlight.id) : undefined) ?? exact ?? rows[0]
+  const activeRow = highlight?.request === active ? rows.find(row => row.id === highlight.id) : exact ?? rows[0]
   const activeIndex = activeRow === undefined ? -1 : rows.indexOf(activeRow)
+  useLayoutEffect(() => {
+    if (sessionActive && active !== null && activeRow !== undefined && highlight?.request !== active) {
+      setHighlight({ request: active, id: activeRow.id })
+    }
+  }, [active, activeRow, highlight, sessionActive])
   const readCaret = (): void => {
     const live = editor.current?.read()
     if (disabled || composing.current || live?.focused !== true || live.start === null || live.start !== live.end) {
@@ -262,7 +280,9 @@ export function useDraftCompletion(
     const action = row.kind === 'attach' || row.kind === 'model'
     const next = row.kind === 'skill'
       ? replaceDraftSkill(active.text, token, row.name)
-      : replaceDraftCompletion(active.text, token, action ? '' : descent ?? row.mention, !action && descent === undefined)
+      : replaceDraftCompletion(active.text, token, action ? '' : row.kind === 'session-target'
+        ? formatSessionTarget(row.label, actions.locateSessionTarget(target.hostId, row.sessionId))
+        : descent ?? row.mention, !action && descent === undefined)
     const { start, end } = token.span
     const files = row.kind === 'skill' ? undefined : replaceDraftFileReferences(view.fileReferences ?? [], start, end, next.caret - start)
     if (files !== undefined && descent === undefined && (row.kind === 'file' || row.kind === 'folder')) {
@@ -314,9 +334,10 @@ export function useDraftCompletion(
     }
     if (active === null || token === null) return false
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      if (activeIndex < 0) return false
+      if (rows.length === 0) return false
       const offset = event.key === 'ArrowDown' ? 1 : -1
-      const row = rows[(activeIndex + offset + rows.length) % rows.length]
+      const row = activeIndex < 0 ? rows[offset === 1 ? 0 : rows.length - 1]
+        : rows[(activeIndex + offset + rows.length) % rows.length]
       if (row !== undefined) select(row)
       return true
     }
@@ -395,7 +416,7 @@ function DraftCompletionMenu({ id, rows, activeIndex, statuses, words, anchorSig
                   onMouseDown={event => { event.preventDefault() }}
                   onMouseMove={index === activeIndex ? undefined : () => { onHighlight(row) }}
                   onClick={() => { onPick(row, false) }}>
-                  {row.kind === 'model' ? <IconDataOutlineRegular size={14} /> : row.kind === 'attach' ? <IconPaperclipOutlineRegular size={14} /> : row.kind === 'skill' ? <IconSkillOutlineRegular size={14} /> : <ReferenceIconRegular kind={row.kind} size={14} />}
+                  {row.kind === 'model' ? <IconDataOutlineRegular size={14} /> : row.kind === 'attach' ? <IconPaperclipOutlineRegular size={14} /> : row.kind === 'skill' ? <IconSkillOutlineRegular size={14} /> : <ReferenceIconRegular kind={row.kind === 'session-target' ? 'session' : row.kind} size={14} />}
                   <span className="zr-newc-completionLabel" title={row.label}>{row.label}</span>
                   {(row.kind === 'model' || row.kind === 'attach') && <span className="zr-newc-completionAlias">{row.kind === 'model' ? '/model' : '/file'}</span>}
                   {row.description !== undefined && <span className="zr-newc-completionDetail" title={row.description}>{row.description}</span>}

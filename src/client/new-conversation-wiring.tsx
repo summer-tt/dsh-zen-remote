@@ -7,6 +7,7 @@ import { browserDraftStorage, createDraftStore } from './new-conversation/draft-
 import { readRecentTargets, rememberTarget } from './new-conversation/recent-targets.ts'
 import { isDesktopShell } from './compat/desktop.ts'
 import { draftCompletionSessions } from './new-conversation/completion-sessions.ts'
+import { peerSessionTarget } from './new-conversation/session-target.ts'
 import { bareSessionOnlyCommand, type DraftFileCandidate } from './new-conversation/completion.ts'
 import { createDraftImageStore, createPendingImageStorage, encodeDraftImage, type DraftImageFailure, type DraftImageFile } from './new-conversation/draft-images.ts'
 import { NativeDraftComposer, NativeDraftTarget, NewConversationPanel, type ModelSelection, type NewConversationView, type SubmitInput, type SubmitResult } from './new-conversation/NewConversationPanel.tsx'
@@ -28,6 +29,7 @@ interface HostRow {
   hostId: string
   displayName: string
   state: string
+  peerNodeId?: string
   supportsCreateDraft?: true
   supportsCreateDraftImages?: true
   supportsDraftSessionReferences?: true
@@ -498,6 +500,28 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     }
     publish()
   }
+
+  const locateSessionTarget = (hostId: HostId, sessionId: string) => directory.getSnapshot().phase === 'ready'
+    ? peerSessionTarget(hosts, hostId, sessionId) : undefined
+  let targetHostsRequest: Promise<void> | undefined
+  let targetHostsRefreshedAt = 0
+  function refreshTargetHosts(): Promise<void> {
+    if (targetHostsRequest !== undefined) return targetHostsRequest
+    if (Date.now() - targetHostsRefreshedAt < 1000) return Promise.resolve()
+    targetHostsRequest = reloadHosts().finally(() => {
+      targetHostsRequest = undefined
+      targetHostsRefreshedAt = Date.now()
+    })
+    return targetHostsRequest
+  }
+  ctx.effect(() => ctx.provide('zenSessionTargets', {
+    locate: (composerId: string, sessionId: string) => locateSessionTarget(fromVirtual(composerId)?.serverId ?? 'local', sessionId),
+    hostLabel: (sessionId: string) => {
+      const hostId = fromVirtual(sessionId)?.serverId ?? 'local'
+      return hosts.find(row => row.hostId === hostId)?.displayName ?? (hostId === 'local' ? strings().localHost : hostId)
+    },
+    refresh: refreshTargetHosts,
+  }), 'zen-remote: session target directory')
 
   async function loadCatalog() {
     const request = ++catalogRequest
@@ -1036,6 +1060,10 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       signal.throwIfAborted()
       return isCurrent() ? candidates : []
     },
+    refreshSessionCandidates() {
+      void Promise.allSettled([refreshTargetHosts(), ctx.sessions.refresh()])
+    },
+    locateSessionTarget,
     async loadFileCandidates(generation, query, signal, expectedRevision) {
       const requested = target.state.getSnapshot()
       if (disposed || !isOpen() || requested.generation !== generation || requested.workspaceId === undefined

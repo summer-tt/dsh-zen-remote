@@ -93,6 +93,7 @@ async function bench(t, {
       register(options) { registrations.set(options.name, options); return () => {} },
     },
     effect(register) { effects.push(register()) },
+    provide() { return () => {} },
     inject() {},
     get: name => name === 'uiWorkspace' ? workspace : name === 'uiSession' ? { current: { value: mainSession === undefined ? undefined : { key: mainSession } } } : undefined,
   }

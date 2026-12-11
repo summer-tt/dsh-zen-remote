@@ -275,6 +275,8 @@ export interface NewConversationPanelActions {
   readonly onTextChange: (text: string, expectedGeneration?: number, expectedText?: string, fileReferences?: readonly DraftFileReference[], expectedFileCandidatesRevision?: number) => boolean
   readonly loadSkillCandidates: (generation: number, preset: string | undefined, signal: AbortSignal) => Promise<readonly DraftSkillCandidate[]>
   readonly loadFileCandidates: (generation: number, query: string, signal: AbortSignal, expectedRevision?: number) => Promise<readonly DraftFileCandidate[]>
+  readonly refreshSessionCandidates: () => void
+  readonly locateSessionTarget: (hostId: HostId, sessionId: string) => string | undefined
   /**
    * Add pasted image files to the current draft. `generation` names the
    * target the paste was made on: the wiring drops it when the target has

@@ -1,5 +1,6 @@
 export interface DraftCompletionSession {
     readonly id: string;
+    readonly hostId?: string;
     readonly label: string;
     readonly cwd?: string;
     readonly updatedAt?: number;

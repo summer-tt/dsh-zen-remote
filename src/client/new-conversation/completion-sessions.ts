@@ -19,27 +19,28 @@ interface SessionRow {
   readonly updatedAt: number
 }
 
-/** List visible sessions on the draft's Host, narrowed to its workspace when selected. */
+/** List visible Sessions, favoring the draft's Host and narrowing its native rows to the selected workspace. */
 export function draftCompletionSessions(target: { hostId: string; workspaceId: string | undefined },
   workspaces: readonly { workspaceId: string; sessionIds: readonly string[] }[],
   sessions: { readonly ids: readonly string[]; readonly byId: Readonly<Record<string, SessionRow | undefined>> },
   archivedIds: readonly string[],
 ) {
-  // A closed remote session can keep a sidebar row. Require Host-list
-  // membership as well, and exclude the sidebar's archived tombstones below.
-  const listed = target.hostId === LOCAL_HOST ? undefined : new Set(sessions.ids)
-  const ids = target.workspaceId === undefined
-    ? listed === undefined ? Object.keys(sessions.byId) : sessions.ids
-    : workspaces.find(row => {
-      const workspace = hostWorkspace(row.workspaceId)
-      return workspace.hostId === target.hostId && workspace.workspaceId === target.workspaceId
-    })?.sessionIds ?? []
+  const workspaceIds = target.workspaceId === undefined ? undefined : new Set(workspaces.find(row => {
+    const workspace = hostWorkspace(row.workspaceId)
+    return workspace.hostId === target.hostId && workspace.workspaceId === target.workspaceId
+  })?.sessionIds ?? [])
   const archived = new Set(archivedIds)
-  return ids.flatMap(id => {
-    if ((fromVirtual(id)?.serverId ?? LOCAL_HOST) !== target.hostId || archived.has(id)) return []
-    if (listed !== undefined && !listed.has(id)) return []
+  // A retained local summary can be useful before the Host list arrives.
+  // A remote hint needs actual Host-list membership.
+  const ids = target.hostId === LOCAL_HOST
+    ? new Set([...Object.keys(sessions.byId).filter(id => fromVirtual(id) === undefined), ...sessions.ids])
+    : new Set(sessions.ids)
+  return [...ids].flatMap(id => {
+    const hostId = fromVirtual(id)?.serverId ?? LOCAL_HOST
+    if (archived.has(id) || (hostId === target.hostId && workspaceIds !== undefined && !workspaceIds.has(id))) return []
     const row = sessions.byId[id]
     if (row === undefined || row.id !== id || row.blank === true || row.origin === 'subagent') return []
-    return [{ id, label: row.displayTitle?.trim() || row.title?.trim() || id, ...(row.cwd === undefined ? {} : { cwd: row.cwd }), updatedAt: row.updatedAt }]
-  }).sort((left, right) => right.updatedAt - left.updatedAt)
+    return [{ id, hostId, label: row.displayTitle?.trim() || row.title?.trim() || id,
+      ...(row.cwd === undefined ? {} : { cwd: row.cwd }), updatedAt: row.updatedAt }]
+  }).sort((left, right) => Number(right.hostId === target.hostId) - Number(left.hostId === target.hostId) || right.updatedAt - left.updatedAt)
 }
