@@ -36,6 +36,7 @@ const wiring = wrapped.replace(entry, 'module.exports = { ...__localRequire("./c
 async function bench(t, {
   legacy = false, permissionOptions = [], defaultPreset, noWorkspace = false, oldHost = false, secondary = false,
   nativeDesktopUi = false, desktop = true, preference, legacyLastHost = HOST, hostsGate, skipOpen = false,
+  remoteWorkspaces = async () => [],
 } = {}) {
   const posts = []
   const lookups = []
@@ -138,6 +139,7 @@ async function bench(t, {
         posts.push(body)
         return { json: () => receipt.promise }
       }
+      if (body.operation === 'workspaces') return response(await remoteWorkspaces(body.hostId, init.signal))
       if (body.operation === 'modelCatalog') return response(catalog)
       if (body.operation === 'agentPresets') return response({ presets: [] })
       throw new Error(`Unexpected fixture request: ${url}`)
@@ -191,6 +193,27 @@ async function bench(t, {
     timerCount: () => timers.size,
   }
 }
+
+test('desktop draft can select a workspace when its merged inventory has no rows for that Host', async t => {
+  const delayed = Promise.withResolvers()
+  const requests = []
+  const benchResult = await bench(t, { noWorkspace: true, nativeDesktopUi: true, remoteWorkspaces: (hostId, signal) => {
+    requests.push({ hostId, signal })
+    return hostId === HOST ? delayed.promise : [{ workspaceId: WORKSPACE, label: 'Other workspace', path: '/other/workspace' }]
+  } })
+  const { actions, target, view, workspaces } = benchResult
+  assert.equal(workspaces.getSnapshot().items.length, 0)
+  assert.equal(requests[0].hostId, HOST)
+  actions.onSelectHost(OTHER)
+  await tick()
+  assert.equal(requests[0].signal.aborted, true)
+  delayed.resolve([{ workspaceId: WORKSPACE, label: 'Stale workspace' }])
+  await tick()
+  assert.equal(view.getSnapshot().workspaces[0].label, 'Other workspace')
+  actions.onSelectWorkspace(view.getSnapshot().workspaces[0].workspaceId, target())
+  assert.equal(target().workspaceId, WORKSPACE)
+  assert.equal(target().hostId, OTHER)
+})
 
 test('second window remote hero scopes the native workspace menu without changing the original draft', async t => {
   const full = 'danger-full-access'

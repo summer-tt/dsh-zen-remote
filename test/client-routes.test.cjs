@@ -2525,6 +2525,42 @@ test('session-hosts publishes fingerprints only for the owner and authenticated 
   assert.equal((await get())[1].peerNodeId, undefined)
 })
 
+test('session-host reads only the selected Host workspace baseline and closes its stream', async (t) => {
+  const peerId = 'abcd1234'
+  let closed = 0
+  const peer = makeEntry(peerId, peerId, gwUrl, 'Peer', {
+    async *openStream(namespace, method, args, signal) {
+      assert.deepEqual([namespace, method, args], ['workspace', 'follow', {}])
+      assert.equal(signal.aborted, false)
+      try {
+        yield { type: 'baseline', value: { items: [
+          { workspaceId: 'workspace-1', title: 'First', path: '/project', sessionIds: ['private'] },
+          { workspaceId: 'workspace-2', title: 'Empty', sessionIds: [] },
+          { title: 'Bad frame' },
+        ] } }
+        assert.fail('Workspace request must stop after the baseline')
+      } finally { closed++ }
+    },
+  })
+  const pool = fakePool([peer], { virtualIds: [peerId] })
+  const { server, port } = await startClientServer(makeRow(), { pool })
+  t.after(() => closeServer(server))
+  const fetch = (hostId, extra = {}) => request(port, { method: 'POST', path: routes.CLIENT_SESSION_HOST_ROUTE,
+    headers: sameOrigin(port), body: { operation: 'workspaces', hostId, ...extra } })
+  const res = await fetch(peerId)
+  assert.equal(res.status, 200)
+  assert.deepEqual(JSON.parse(res.body), { ok: true, value: [
+    { workspaceId: 'workspace-1', label: 'First', path: '/project' },
+    { workspaceId: 'workspace-2', label: 'Empty' },
+  ] })
+  assert.equal(closed, 1)
+  assert.equal((await fetch('deaddead')).status, 404)
+  assert.equal((await fetch(peerId, { sessionId: `zr~${peerId}~wrong` })).status, 400)
+  peer.client.state = 'offline'
+  assert.equal((await fetch(peerId)).status, 503)
+  assert.equal(closed, 1)
+})
+
 test('session-hosts renews a missing handshake before advertising draft support', async (t) => {
   const entry = makeEntry('e1', 'abcd1234', gwUrl, 'A')
   const handshake = { ...entry.client.handshakeInfo, supportsCreateDraft: true }

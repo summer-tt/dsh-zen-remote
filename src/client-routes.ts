@@ -526,6 +526,21 @@ async function requestFavorites(
   throw new ClientRouteError(response.status >= 400 ? response.status : 502, code ?? 'invalid-favorites-response', 'The selected Host could not complete the T3 favorites operation')
 }
 
+/** Read the selected Host's current workspace projection through its paired relay. */
+async function readSessionHostWorkspaces(relay: RelayClient, signal: AbortSignal) {
+  for await (const frame of relay.openStream('workspace', 'follow', {}, signal)) {
+    const snapshot = frame as { type?: string; value?: { items?: unknown } } | null
+    if (snapshot?.type !== 'baseline' || !Array.isArray(snapshot.value?.items)) break
+    return snapshot.value.items.flatMap((item: unknown) => {
+      const row = item as { workspaceId?: unknown; title?: unknown; path?: unknown } | null
+      return typeof row?.workspaceId === 'string' && row.workspaceId !== '' && typeof row.title === 'string'
+        ? [{ workspaceId: row.workspaceId, label: row.title, ...(typeof row.path === 'string' ? { path: row.path } : {}) }]
+        : []
+    })
+  }
+  throw new ClientRouteError(502, 'remote-workspaces-unavailable', 'The selected Host did not return a workspace snapshot')
+}
+
 async function invokeSessionHost(
   options: ClientHandlerOptions,
   body: Record<string, unknown>,
@@ -535,14 +550,14 @@ async function invokeSessionHost(
   const workspaceOperation = operation === 'listDirectories' || operation === 'createDirectory' || operation === 'createWorkspace'
   const selecting = operation === 'selectModel' || operation === 'selectSessionModel'
   const modelOperation = operation === 'modelCatalog' || selecting || operation === 'getFavorites' || operation === 'setFavorite'
-  if (!workspaceOperation && operation !== 'agentPresets' && !modelOperation) {
+  if (!workspaceOperation && operation !== 'workspaces' && operation !== 'agentPresets' && !modelOperation) {
     throw new ClientRouteError(400, 'bad-operation', 'Unknown session Host operation')
   }
   const parts = sessionId === undefined ? undefined : fromVirtual(sessionId)
   if (sessionId !== undefined && (parts === undefined || parts.id === '')) {
     throw new ClientRouteError(400, 'not-virtual', 'sessionId must be a virtual session id')
   }
-  if ((workspaceOperation || operation === 'agentPresets') && sessionId !== undefined) {
+  if ((workspaceOperation || operation === 'workspaces' || operation === 'agentPresets') && sessionId !== undefined) {
     throw new ClientRouteError(400, 'bad-request', 'This operation requires a Host ID')
   }
   if ((hostId !== undefined && parts !== undefined) || (selecting && parts === undefined)) {
@@ -575,6 +590,14 @@ async function invokeSessionHost(
     return requestFavorites(relay, options.bridgeRegistry, parts?.id, update, signal)
   }
   if (Object.keys(input).length !== 0) throw new ClientRouteError(400, 'bad-request', 'Unexpected operation fields')
+  if (operation === 'workspaces') {
+    const workspaces = await readSessionHostWorkspaces(relay, signal)
+    signal.throwIfAborted()
+    if (requireSessionHostRelay(pool, routeId) !== relay) {
+      throw new ClientRouteError(409, 'remote-mismatch', 'The selected Host connection changed')
+    }
+    return workspaces
+  }
   if (operation === 'agentPresets') return relay.invoke('agentPresets', 'list', {}, signal)
   if (operation === 'getFavorites') return requestFavorites(relay, options.bridgeRegistry, parts?.id, undefined, signal)
   return parts === undefined

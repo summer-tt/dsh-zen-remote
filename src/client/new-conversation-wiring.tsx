@@ -343,7 +343,38 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     return preset === undefined || permissionCatalog.options.some(option => option.value === preset) ? 'ready' : 'preset-unavailable'
   }
 
+  type DraftWorkspace = NewConversationView['workspaces'][number]
+  let remoteWorkspaceCatalog: { hostId: HostId; controller: AbortController; rows?: readonly DraftWorkspace[] } | undefined
+
+  function clearRemoteWorkspaceCatalog(): void {
+    remoteWorkspaceCatalog?.controller.abort()
+    remoteWorkspaceCatalog = undefined
+  }
+
+  function loadRemoteWorkspaces(): void {
+    if (disposed) return
+    const { hostId } = target.state.getSnapshot()
+    const available = isOpen() && hostId !== 'local'
+      && hosts.some(host => host.hostId === hostId && host.state === 'online' && host.supportsCreateDraft === true)
+      && !ctx.workspaces.list.getSnapshot().items.some(row => hostWorkspace(row.workspaceId).hostId === hostId)
+    if (available && remoteWorkspaceCatalog?.hostId === hostId) return
+    clearRemoteWorkspaceCatalog()
+    if (!available) return
+    const request: NonNullable<typeof remoteWorkspaceCatalog> = { hostId, controller: new AbortController() }
+    remoteWorkspaceCatalog = request
+    void call<readonly DraftWorkspace[]>(HOST, { operation: 'workspaces', hostId }, request.controller.signal).then(rows => {
+      if (remoteWorkspaceCatalog !== request) return
+      request.rows = rows
+      if (!restoreSelectedWorkspace()) publish()
+    }, () => {
+      if (remoteWorkspaceCatalog !== request) return
+      clearRemoteWorkspaceCatalog()
+      publish()
+    })
+  }
+
   function closeDraftRequests(): void {
+    clearRemoteWorkspaceCatalog()
     loadModelControls()
     loadPermissionCatalog()
     permissionPreset = undefined
@@ -383,6 +414,9 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       const label = original ?? (prefix !== undefined && row.title.startsWith(prefix) ? row.title.slice(prefix.length) : row.title)
       return ws.hostId === state.hostId ? [{ workspaceId: ws.workspaceId, displayId: row.workspaceId, label, path: row.path }] : []
     })
+    if (workspaces.length === 0 && remoteWorkspaceCatalog?.hostId === state.hostId) {
+      workspaces.push(...remoteWorkspaceCatalog.rows ?? [])
+    }
     if (addedWorkspace?.hostId === state.hostId && addedWorkspace.workspaceId === state.workspaceId) {
       const added = addedWorkspace
       if (workspaces.some(row => row.workspaceId === added.workspaceId)) addedWorkspace = undefined
@@ -486,6 +520,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
         status: row.state === 'revoked' || row.state === 'unpaired' ? 'unpaired' : row.state === 'online' && row.supportsCreateDraft === true ? 'paired' : 'offline',
         ...(row.supportsDraftSessionReferences === true ? { supportsDraftSessionReferences: true as const } : {}),
       })) })
+      loadRemoteWorkspaces()
       if (!wasOnline && rows.some(row => row.hostId === selectedHost && row.state === 'online')) {
         if (selectedHost === target.state.getSnapshot().hostId) {
           void loadCatalog()
@@ -628,7 +663,10 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
         }
       }
     }
-    if (id === undefined || !rows.some(row => hostWorkspace(row.workspaceId).workspaceId === id)) return false
+    const available = rows.length > 0
+      ? rows.some(row => hostWorkspace(row.workspaceId).workspaceId === id)
+      : remoteWorkspaceCatalog?.hostId === state.hostId && remoteWorkspaceCatalog.rows?.some(row => row.workspaceId === id)
+    if (id === undefined || !available) return false
     restoreWorkspace = undefined
     const hostDraft = draftKey(state.hostId, undefined)
     if (editedHostDrafts.has(state.hostId) && (drafts.read(state.hostId, undefined) !== '' || draftImages.read(hostDraft).length > 0)) return false
@@ -637,6 +675,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
   }
 
   function targetChanged() {
+    loadRemoteWorkspaces()
     if (restoreSelectedWorkspace()) return
     const state = target.state.getSnapshot()
     if (state.generation !== fileTargetGeneration) {
@@ -1142,7 +1181,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       if (!restoreSelectedWorkspace()) publish()
     }
     const stopSessions = ctx.sessions.list.subscribe(catalogChanged)
-    const stopWorkspaces = ctx.workspaces.list.subscribe(catalogChanged)
+    const stopWorkspaces = ctx.workspaces.list.subscribe(() => { loadRemoteWorkspaces(); catalogChanged() })
     const stopMain = desktop ? mainSource()?.subscribe?.(observeLocalCreation) : undefined
     observeLocalCreation()
     const stopPanel = ctx.layout.panelInfo.subscribe(() => {
@@ -1160,6 +1199,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     return () => {
       disposed = true
       lifetime.abort()
+      clearRemoteWorkspaceCatalog()
       controlsRequest?.controller.abort()
       permissionCatalog?.controller.abort()
       permissionCatalog = undefined

@@ -525,7 +525,8 @@ function DraftWorkspacePicker({ view, actions, renderFactorySlot, renderWorkspac
   })
   const selected = workspaces.find(workspace => workspace.workspaceId === target.workspaceId)
   return <>
-    {renderWorkspace !== undefined && (hostId === LOCAL_HOST || supportsWorkspaceAddAction === true) ? renderWorkspace({
+    {renderWorkspace !== undefined && (hostId === LOCAL_HOST ||
+      (supportsWorkspaceAddAction === true && workspaces.some(row => row.displayId !== undefined))) ? renderWorkspace({
         label: selected?.label,
         selectedId: selected?.displayId,
         filterWorkspace: id => hostWorkspace(id).hostId === hostId,
