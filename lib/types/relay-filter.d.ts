@@ -24,6 +24,15 @@
  */
 /** The accessibility oracle: true when a session may travel to this client. */
 export type Accessibility = (sessionId: string) => boolean;
+/** Project the Host's selectable presets to the fields used by a new-session draft. */
+export declare function filterDraftAgentPresets(value: unknown): {
+    presets: {
+        description?: string | undefined;
+        name?: string | undefined;
+        id: string;
+        isDefault: boolean;
+    }[];
+};
 /**
  * Filter one `workspace/follow` frame. `baseline` and `upsert` keep every
  * workspace but narrow each `sessionIds`; `archived` / `pinned` narrow their

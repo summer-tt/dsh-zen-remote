@@ -57,6 +57,7 @@ import {
   createWorkspaceFollowState,
   filterControlFrame,
   filterJobListFrame,
+  filterDraftAgentPresets,
   filterModelCatalogResult,
   filterSessionListResult,
   filterSessionSearchResult,
@@ -83,6 +84,9 @@ import { IF_VERSION_HEADER } from './preview-cache.js'
 import { MAX_INVOKE_BODY_BYTES, MAX_UPLOAD_BYTES } from './upload-limits.js'
 import type { NormalizedAdapter, AdapterVerdict } from './plugin-adapter-core.js'
 import { matchAdapterRoute, adapterTailShapeViolation, locateAdapterIds, adapterOwnsRegistryEntry, AdapterMultiValueQueryError } from './plugin-adapter-core.js'
+
+/** Relay-only preset catalog for composing a new remote session. */
+export const DRAFT_AGENT_PRESETS_METHOD = 'draftAgentPresets'
 
 /**
  * Registration prefix on the host webServer. Deliberately WITHOUT the
@@ -2301,6 +2305,21 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           if (hangUp.signal.aborted) return
           if (store.list().length === 0) throw new NewConversationError(403, 'forbidden', 'Draft skill discovery is no longer shared')
           responseJson(res, 200, { ok: true, value: draftSkillRows(value, request) })
+          return
+        }
+        if (namespace === 'session' && method === DRAFT_AGENT_PRESETS_METHOD) {
+          if (device === '' || options.createWithFirstMessage === undefined) {
+            responseJson(res, 403, { ok: false, error: { code: 'unsupported' } })
+            return
+          }
+          if (!isPlainObject(args) || Object.keys(args).length !== 0) {
+            responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
+            return
+          }
+          const value = await gateway.invoke(withPeer({
+            namespace: 'agentPresets', method: 'list', args: {}, signal: hangUp.signal,
+          }, options.getPeer))
+          if (!hangUp.signal.aborted) responseJson(res, 200, { ok: true, value: filterDraftAgentPresets(value) })
           return
         }
         if (isDraftPermissions) {

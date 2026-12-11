@@ -377,6 +377,8 @@ sudo cloudflared service install      # 通了再装成常驻服务
 
 `/v1/upload` 这条路由的起点在**子客户端本机**：DSH 的非图片附件上传走 Web Worker 里发出的请求，`window.fetch` 包装与 typert 拦截都够不到它，所以插件在子客户端本机后台包装宿主连接服务 `fetchRoutes` 表里的上传路由（`/api/session/uploadFileBinary`）把请求接住——带虚拟会话 id 的上传经中继流式转到服务端（本机 id 的上传原样放行、请求体一个字节不碰），超上限在子客户端本地直接拒，慢链路受客户端侧 300 秒超时约束且上传的超时与传输失败不改连接状态。本地失败也按宿主自己的「200 + 失败信封」格式回给界面，中文错误文案直接落在附件卡片上。导出（`/api/session.export`）是同一次包装的另一项：虚拟 id 的导出请求后台直接 403 `remote-unsupported`（界面里菜单项也已隐藏）。
 
+支持新建远程会话的 Host 允许已认证的配对设备通过 `session/draftAgentPresets` 获取可选 Agent 预设，即使当前没有共享会话。接口只返回可用预设的 ID、显示名称、描述和默认标记。预设 YAML 仍由 `agentPresets/read` 提供，并遵循既有会话共享规则。
+
 **安全边界**：
 
 - 中继执行时用的是 DSH 网关服务的公开调用方法，身份是操作者身份，**不在服务端替换任何 DSH 内部方法**；

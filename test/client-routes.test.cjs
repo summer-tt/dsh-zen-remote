@@ -2642,6 +2642,11 @@ test('session-host scopes reads and original-provider model selection to one pai
   const relay = (id) => async (namespace, method, args) => {
     calls.push({ id, namespace, method, args })
     if (args.request?.sessionId === 'unshared') throw new RelayError('not-shared', '', 403)
+    if (method === 'draftAgentPresets') {
+      if (id === 'a') throw new RelayError('forbidden-method', '', 403)
+      return { presets: [{ id: 'standard', isDefault: true }] }
+    }
+    if (namespace === 'agentPresets') return { presets: [{ id: 'custom', name: 'Custom', isDefault: true, content: 'private YAML' }] }
     return method === 'selectModel' ? { selected: { provider: args.request.provider, model: args.request.model, reasoningEffort: args.request.reasoningEffort } } : catalog(id)
   }
   const a = makeEntry('e1', 'abcd1234', gwUrl, 'A', { invoke: relay('a') })
@@ -2664,8 +2669,17 @@ test('session-host scopes reads and original-provider model selection to one pai
     { id: 'a', namespace: 'session', method: 'selectModel', args: { request: selected } },
   ])
   assert.equal((await call({ ...input, sessionId: toVirtual('abcd1234', 'unshared') })).error.code, 'not-shared')
-  assert.equal((await call({ operation: 'agentPresets', hostId: 'ffffffff' })).ok, true)
-  assert.deepEqual(calls.at(-1), { id: 'b', namespace: 'agentPresets', method: 'list', args: {} })
+  assert.deepEqual(await call({ operation: 'agentPresets', hostId: 'ffffffff' }), {
+    ok: true, value: { presets: [{ id: 'standard', isDefault: true }] },
+  })
+  assert.deepEqual(await call({ operation: 'agentPresets', hostId: 'abcd1234' }), {
+    ok: true, value: { presets: [{ id: 'custom', name: 'Custom', isDefault: true }] },
+  })
+  assert.deepEqual(calls.slice(-3), [
+    { id: 'b', namespace: 'session', method: 'draftAgentPresets', args: {} },
+    { id: 'a', namespace: 'session', method: 'draftAgentPresets', args: {} },
+    { id: 'a', namespace: 'agentPresets', method: 'list', args: {} },
+  ])
   assert.equal((await call({ operation: 'agentPresets', sessionId })).error.code, 'bad-request')
   const before = calls.length
   assert.equal((await call({ ...input, hostId: 'ffffffff' })).error.code, 'bad-request')

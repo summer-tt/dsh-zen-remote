@@ -60,7 +60,8 @@ import { relayCredentialsDigest, RelayError } from './relay-client.js'
 import type { RelayClient, RelayHttpResult } from './relay-client.js'
 import { MAX_PAIRED_SERVERS } from './relay-pool.js'
 import type { RelayPool, RelayPoolEntryView } from './relay-pool.js'
-import { resolveDshVersion } from './relay-server.js'
+import { filterDraftAgentPresets } from './relay-filter.js'
+import { DRAFT_AGENT_PRESETS_METHOD, resolveDshVersion } from './relay-server.js'
 import { fromVirtual } from './virtual-id.js'
 import type { WorkspaceHostOperation } from './client-data/workspace-host.js'
 
@@ -598,7 +599,15 @@ async function invokeSessionHost(
     }
     return workspaces
   }
-  if (operation === 'agentPresets') return relay.invoke('agentPresets', 'list', {}, signal)
+  if (operation === 'agentPresets') {
+    try {
+      return await relay.invoke('session', DRAFT_AGENT_PRESETS_METHOD, {}, signal)
+    } catch (error) {
+      // Older relays only offer the shared-session catalog. Keep its access policy.
+      if (!(error instanceof RelayError) || error.code !== 'forbidden-method') throw error
+      return filterDraftAgentPresets(await relay.invoke('agentPresets', 'list', {}, signal))
+    }
+  }
   if (operation === 'getFavorites') return requestFavorites(relay, options.bridgeRegistry, parts?.id, undefined, signal)
   return parts === undefined
     ? relay.invoke('session', 'modelCatalog', {}, signal)

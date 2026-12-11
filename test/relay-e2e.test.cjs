@@ -9,7 +9,7 @@ const { createShareStore } = require('../lib/share-store.js')
 const { createRelayPool } = require('../lib/relay-pool.js')
 const { createRelayClient, RelayError } = require('../lib/relay-client.js')
 const { waitUntil } = require('./helpers/intercept-harness.cjs')
-const { createClientHandler } = require('../lib/client-routes.js')
+const { createClientHandler, CLIENT_SESSION_HOST_ROUTE } = require('../lib/client-routes.js')
 const { installIntercept } = require('../lib/intercept.js')
 const { installFetchRouteIntercept, FILE_UPLOAD_PATH, SESSION_EXPORT_PATH } = require('../lib/fetch-route-intercept.js')
 const { toVirtual } = require('../lib/virtual-id.js')
@@ -2590,6 +2590,62 @@ function postRoute(port, route, body) {
     body: JSON.stringify(body),
   })
 }
+
+test('a paired draft can choose a Host preset before any session is shared', async (t) => {
+  const calls = []
+  const invoke = ({ namespace, method, args }) => {
+    calls.push({ namespace, method, args })
+    assert.equal(`${namespace}/${method}`, 'agentPresets/list')
+    return { presets: [
+      { id: 'standard', isDefault: true },
+      { id: 'custom', name: 'Custom', description: 'Custom mode', isDefault: false, content: 'private YAML' },
+      { id: 'broken', broken: 'Private configuration error' },
+    ] }
+  }
+  const submissions = []
+  const target = await bootStack({ invoke, createWithFirstMessage: async (device, request) => {
+    submissions.push({ device, request })
+    return { sessionId: 'new-session' }
+  } })
+  t.after(target.stop)
+  const { pool } = makePool(path.join(target.home, 'draft-presets-paired.json'))
+  t.after(() => pool.stop())
+  const serverUrl = `http://127.0.0.1:${target.proxyPort}`
+  assert.equal((await pool.pair({ serverUrl, token: target.token, deviceId: target.deviceId })).ok, true)
+  await waitFor(() => pool.getByServerId(target.serverId)?.client.state === 'online')
+  const relay = pool.getByServerId(target.serverId).client
+  const { port, stop } = await startClientRouteServer(pool)
+  t.after(stop)
+
+  assert.deepEqual(target.store.list(), [])
+  assert.deepEqual(await relay.invoke('agentPresets', 'list', {}), { presets: [] })
+  await assert.rejects(relay.invoke('agentPresets', 'read', { agentPreset: 'custom' }), { code: 'not-shared' })
+  await assert.rejects(relay.invoke('session', 'draftAgentPresets', { agentPreset: 'custom' }), { code: 'bad-request' })
+  assert.deepEqual(calls, [])
+
+  const result = await postRoute(port, CLIENT_SESSION_HOST_ROUTE, { operation: 'agentPresets', hostId: target.serverId })
+  assert.equal(result.status, 200)
+  const { value } = await result.json()
+  assert.deepEqual(value, { presets: [
+    { id: 'standard', isDefault: true },
+    { id: 'custom', name: 'Custom', description: 'Custom mode', isDefault: false },
+  ] })
+  assert.deepEqual(calls, [{ namespace: 'agentPresets', method: 'list', args: {} }])
+  const request = { workspaceId: 'workspace', agentPreset: value.presets[1].id, text: 'first message' }
+  assert.deepEqual(await relay.invoke('session', 'createWithFirstMessage', { request }), { sessionId: 'new-session' })
+  assert.deepEqual(submissions, [{ device: target.deviceId, request }])
+
+  const unpaired = createRelayClient({ getServerUrl: () => serverUrl, getToken: () => '' })
+  t.after(() => unpaired.stop())
+  await assert.rejects(unpaired.invoke('session', 'draftAgentPresets', {}), { code: 'unpaired' })
+
+  const unsupported = await bootStack({ invoke })
+  t.after(unsupported.stop)
+  const unsupportedRelay = createRelayClient({ getServerUrl: () => `http://127.0.0.1:${unsupported.proxyPort}`, getToken: () => unsupported.token })
+  t.after(() => unsupportedRelay.stop())
+  await assert.rejects(unsupportedRelay.invoke('session', 'draftAgentPresets', {}), { code: 'unsupported' })
+  assert.equal(calls.length, 1)
+})
 
 /** Drain a merged stream into an array forever — the tolerant way to consume
  * a stream that carries background noise (the summary/status sync frames)

@@ -307,6 +307,7 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'agentPresets/list': [],
   'agentPresets/read': [],
   // These methods use the explicit session-host route for remote drafts.
+  'session/draftAgentPresets': [],
   'directoryPicker/list': [],
   'directoryPicker/createDirectory': [],
   'workspace/create': [],
@@ -503,6 +504,7 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   'sessionStatus/follow',
   // Global search & agent preset reads
   'session/search',
+  'session/draftAgentPresets',
   'agentPresets/list',
   'agentPresets/read',
 ])

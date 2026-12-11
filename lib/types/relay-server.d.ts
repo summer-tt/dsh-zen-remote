@@ -10,6 +10,8 @@ import { type PluginTunnelRoutes } from './plugin-tunnel.js';
 import type { PluginLoopback } from './plugin-loopback.js';
 import { MAX_UPLOAD_BYTES } from './upload-limits.js';
 import type { NormalizedAdapter } from './plugin-adapter-core.js';
+/** Relay-only preset catalog for composing a new remote session. */
+export declare const DRAFT_AGENT_PRESETS_METHOD = "draftAgentPresets";
 /**
  * Registration prefix on the host webServer. Deliberately WITHOUT the
  * trailing slash: the webserver matches a prefix route as `pathname === p ||
