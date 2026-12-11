@@ -45,6 +45,7 @@ export interface SessionHostSummary {
     displayName: string;
     state: RelayClient['state'];
     peerNodeId?: string;
+    peerFingerprint?: string;
     supportsCreateDraft?: true;
     supportsCreateDraftImages?: true;
     supportsDraftSessionReferences?: true;

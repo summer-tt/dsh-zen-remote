@@ -31,7 +31,7 @@ import type { PeerVersionSyncEvaluation } from './version-sync.js';
 import type { PeerRevokedNotice } from '../state-store.js';
 import type { RelayPool } from '../relay-pool.js';
 import type { AgentSessionPeer, AgentSessionPeerRequest } from '../agent-sessions-rpc.js';
-export type PeerGatewayState = 'unconfigured' | 'connecting' | 'pending-approval' | 'authorized' | 'mismatch' | 'paused' | 'revoked' | 'incompatible' | 'offline';
+export type PeerGatewayState = 'unconfigured' | 'connecting' | 'pending-approval' | 'authorized' | 'mismatch' | 'paused' | 'revoked' | 'replaced' | 'incompatible' | 'offline';
 export type PeerMemberState = 'eligible' | 'identity-mismatch' | 'disabled';
 export type PeerMemberPath = 'lan' | 'p2p' | 'relay' | 'blocked' | 'none';
 /** Why a direct path sits demoted on relay: smoothed RTT over the gateway cap,
@@ -178,6 +178,7 @@ export interface PeerEngine {
     agentSessionIdentity(): {
         nodeId: string;
     };
+    agentSessionLocalFingerprint(): string;
     agentSessionPeers(): AgentSessionPeer[];
     agentSessionFetch(nodeId: string): typeof fetch | undefined;
     stop(): void;

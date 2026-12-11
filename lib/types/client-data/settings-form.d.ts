@@ -310,11 +310,11 @@ export interface PeerStatusView {
     nodeId: string;
     /** The engine's gateway state word verbatim (`authorized`,
      * `pending-approval`, `connecting`, `offline`, `unconfigured`,
-     * `mismatch`, `paused`, `revoked`, `identity-error`). */
+     * `mismatch`, `paused`, `revoked`, `replaced`, `incompatible`, `identity-error`). */
     gatewayState: string;
     /** Sanitized identity load failure code when `gatewayState === 'identity-error'`. */
     identityError?: string | undefined;
-    /** Optional gateway denial reason when `gatewayState` is `revoked`/`paused`. */
+    /** Optional reason from the gateway's denial. */
     deniedReason?: string | undefined;
     networkId: string | undefined;
     gatewayOrigin: string | undefined;

@@ -702,6 +702,7 @@ export declare const zh: {
     readonly 'wizard.peer.connecting': "正在连接网络…";
     readonly 'wizard.peer.offline': "与网络网关断开，正在自动重连…";
     readonly 'wizard.peer.revoked': "已被网络管理员移除或暂停";
+    readonly 'wizard.peer.replaced': "同一节点已在另一个实例连接。本实例已停止重连，入网配置已保留。";
     readonly 'wizard.peer.deniedBadKey': "邀请链接已失效或密钥不匹配，请向管理员获取最新链接";
     readonly 'wizard.peer.deniedFull': "该虚拟网络设备数已达上限";
     readonly 'wizard.peer.deniedNoNetwork': "未找到该虚拟网络（可能已被删除）";
