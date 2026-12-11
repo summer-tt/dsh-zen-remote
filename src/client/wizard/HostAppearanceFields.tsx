@@ -5,6 +5,8 @@ import {
   type HostAppearanceStore, type HostHexColor, type HostStyle, type SelectableHostIcon,
 } from '../../client-data/session-host-appearance.ts'
 import { HOST_GLYPHS } from '../../client-data/host-glyphs.ts'
+import { DEFAULT_SERVER_ICON, parseHostIcon } from '../../host-icons.ts'
+import { getRemoteStatusStore } from '../../client-data/remote-status.ts'
 import type { SettingsFormOp, ZenRemoteSettingsForm } from '../../client-data/settings-form.ts'
 import { hostStyleOps } from '../../client-data/paired-host-appearance.ts'
 import { NS } from '../locales.ts'
@@ -14,7 +16,50 @@ import { HostColorPalette } from './HostColorPalette.tsx'
 type Copy = PropsLocale<typeof NS>
 type SettingsProps = Copy & { appearance: HostAppearanceStore; form: ZenRemoteSettingsForm; disabled?: boolean }
 
-export function HostAppearanceFields({ style, preview, hostName, customColors = [], onAddColor, onChange, disabled, actions, pendingDefaultColor = false, t }: Copy & {
+function HostIconPicker({ label, selectedIcon, onPick, disabled, allowSameChoice = false, t }: Copy & {
+  label: string
+  selectedIcon: SelectableHostIcon
+  onPick(icon: SelectableHostIcon): void
+  disabled: boolean
+  allowSameChoice?: boolean
+}) {
+  const id = useId()
+  const [expanded, setExpanded] = useState(false)
+  const common: readonly SelectableHostIcon[] = COMMON_HOST_ICONS
+  // A legacy `monitor` or any other non-common selection takes the last slot so it stays visible and changeable.
+  const icons = expanded ? HOST_ICONS : common.some(icon => icon === selectedIcon)
+    ? common
+    : [...common.slice(0, -1), selectedIcon]
+  return (
+    <fieldset className="zr-host-picker" disabled={disabled}>
+      <legend className="zr-wizard-label">{label}</legend>
+      <div id={`${id}-icons`} className="zr-host-iconGrid">
+        {icons.map(icon => {
+          const label = t(`hostAppearance.icon.${icon}`)
+          const checked = selectedIcon === icon
+          return (
+            <label className="zr-host-pickerOption" key={icon}>
+              <input type="radio" name={`${id}-icon`} aria-label={label} checked={checked}
+                onChange={() => onPick(icon)}
+                onClick={() => { if (checked && allowSameChoice) onPick(icon) }} />
+              <span className="zr-host-iconTile" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d={HOST_GLYPHS[icon]} fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </span>
+              <span className="zr-host-tooltip" aria-hidden="true">{label}</span>
+            </label>
+          )
+        })}
+      </div>
+      <button type="button" className="zr-host-pickerToggle" aria-expanded={expanded} aria-controls={`${id}-icons`}
+        aria-label={t(expanded ? 'hostAppearance.lessIcons' : 'hostAppearance.moreIcons')}
+        onClick={() => setExpanded(value => !value)}>{t(expanded ? 'hostAppearance.less' : 'hostAppearance.more')}</button>
+    </fieldset>
+  )
+}
+
+export function HostAppearanceFields({ style, preview, hostName, customColors = [], onAddColor, onChange, disabled, actions, readOnlyIcon = false, pendingDefaultColor = false, t }: Copy & {
   style: HostStyle
   preview: Required<Pick<HostStyle, 'icon' | 'color'>>
   hostName: string
@@ -31,17 +76,12 @@ export function HostAppearanceFields({ style, preview, hostName, customColors = 
    * An explicit `style.color` always wins over this flag.
    */
   pendingDefaultColor?: boolean
+  readOnlyIcon?: boolean
 }) {
   const id = useId()
-  const [expanded, setExpanded] = useState(false)
-  const selectedIcon = style.icon ?? preview.icon
+  const selectedIcon = readOnlyIcon ? preview.icon : style.icon ?? preview.icon
   const pendingColor = pendingDefaultColor && style.color === undefined
   const selectedColor = hostColorHex(style.color ?? preview.color)
-  const common: readonly SelectableHostIcon[] = COMMON_HOST_ICONS
-  // A legacy `monitor` or any other non-common selection takes the last slot so it stays visible and changeable.
-  const icons = expanded ? HOST_ICONS : common.some(icon => icon === selectedIcon)
-    ? common
-    : [...common.slice(0, -1), selectedIcon]
   const custom = new Set(customColors)
   // A host can reference a valid custom color even if its profile palette was edited separately.
   if (!pendingColor) custom.add(selectedColor)
@@ -93,31 +133,8 @@ export function HostAppearanceFields({ style, preview, hostName, customColors = 
           return true
         }} />
       )}
-      <fieldset className="zr-host-picker" disabled={disabled}>
-        <legend className="zr-wizard-label">{t('hostAppearance.icon')}</legend>
-        <div id={`${id}-icons`} className="zr-host-iconGrid">
-          {icons.map(icon => {
-            const label = t(`hostAppearance.icon.${icon}`)
-            const checked = selectedIcon === icon
-            return (
-              <label className="zr-host-pickerOption" key={icon}>
-                <input type="radio" name={`${id}-icon`} aria-label={label} checked={checked}
-                  onChange={() => onChange({ ...style, icon }, 'icon')}
-                  onClick={() => { if (checked && style.icon === undefined) onChange({ ...style, icon }, 'icon') }} />
-                <span className="zr-host-iconTile" aria-hidden="true">
-                  <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
-                    <path d={HOST_GLYPHS[icon]} fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
-                  </svg>
-                </span>
-                <span className="zr-host-tooltip" aria-hidden="true">{label}</span>
-              </label>
-            )
-          })}
-        </div>
-        <button type="button" className="zr-host-pickerToggle" aria-expanded={expanded} aria-controls={`${id}-icons`}
-          aria-label={t(expanded ? 'hostAppearance.lessIcons' : 'hostAppearance.moreIcons')}
-          onClick={() => setExpanded(value => !value)}>{t(expanded ? 'hostAppearance.less' : 'hostAppearance.more')}</button>
-      </fieldset>
+      {!readOnlyIcon && <HostIconPicker label={t('hostAppearance.icon')} selectedIcon={selectedIcon}
+        allowSameChoice={style.icon === undefined} disabled={disabled} onPick={icon => onChange({ ...style, icon }, 'icon')} t={t} />}
       <div className="zr-host-editorBar">
         <div className="zr-wizard-labelRow zr-host-preview" data-pending-color={pendingColor || undefined}>
           <span className="zr-wizard-label">{t('hostAppearance.preview')}</span>
@@ -157,7 +174,12 @@ export function HostAppearanceEditor({ appearance, form, hostId, hostName, title
   const [draft, setDraft] = useState<HostStyle>()
   const { blocked, save, status, failedOps, writable } = useAppearanceSave(form, disabled)
   const style = { ...current, ...draft }
-  const preview = resolveHostStyle(config, hostId)
+  const remoteStatus = getRemoteStatusStore()
+  const publishedIcon = useSyncExternalStore(remoteStatus.subscribe, () => {
+    const view = remoteStatus.getSnapshot().view
+    return hostId === 'local' ? view?.localServerIcon : view?.servers[hostId]?.serverIcon
+  })
+  const preview = { ...resolveHostStyle(config, hostId), ...(publishedIcon === undefined ? {} : { icon: publishedIcon }) }
   const rowStyle = parseHostAppearance(form.rowUser()[HOST_APPEARANCE_FIELD]).hosts[hostId]
   const resetOps = hostStyleOps(hostId, { alias: rowStyle?.alias ?? '' }, rowStyle)
   const changes = hostStyleOps(hostId, style, current)
@@ -181,6 +203,7 @@ export function HostAppearanceEditor({ appearance, form, hostId, hostName, title
       <HostAppearanceFields
         style={style}
         preview={preview}
+        readOnlyIcon={hostId === 'local' || publishedIcon !== undefined}
         hostName={hostName ?? hostId}
         customColors={config.customColors}
         onAddColor={color => form.addHostAppearanceColor(color)}
@@ -205,11 +228,30 @@ export function HostAppearanceEditor({ appearance, form, hostId, hostName, title
   )
 }
 
+function PublishedHostIcon({ form, disabled, t }: Copy & { form: ZenRemoteSettingsForm; disabled: boolean }) {
+  const remoteStatus = getRemoteStatusStore()
+  const publishedIcon = useSyncExternalStore(remoteStatus.subscribe, () => remoteStatus.getSnapshot().view?.localServerIcon)
+  const icon = parseHostIcon(form.rowValue('serverIcon')) ?? publishedIcon ?? DEFAULT_SERVER_ICON
+  const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'failed'>('idle')
+  return (
+    <div className="zr-wizard-field">
+      <HostIconPicker label={t('hostAppearance.publishedIcon')} selectedIcon={icon}
+        disabled={disabled || status === 'saving'} onPick={next => {
+          setStatus('saving')
+          void form.writeServerIcon(next).then(saved => setStatus(saved ? 'saved' : 'failed'), () => setStatus('failed'))
+        }} t={t} />
+      <p className="zr-wizard-hint">{t('hostAppearance.publishedIconHint')}</p>
+      {status !== 'idle' && <p className="zr-wizard-hint" role="status">{t(`hostAppearance.${status}`)}</p>}
+    </div>
+  )
+}
+
 export function LocalHostAppearance({ appearance, form, t }: SettingsProps) {
   const config = useSyncExternalStore(appearance.subscribe, appearance.getSnapshot)
   const { blocked, save, status, failedOps, writable } = useAppearanceSave(form)
   return (
     <div className="zr-wizard-formStack">
+      <PublishedHostIcon form={form} disabled={blocked} t={t} />
       <p className="zr-wizard-hint">{t('hostAppearance.hint')}</p>
       {(['enabled', 'sidebar', 'header'] as const).map(field => (
         <label key={field} className="zr-wizard-checkRow">

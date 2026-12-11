@@ -49,6 +49,7 @@ import {
 import type { PeerEngine, PeerEngineStatus } from './peer/engine.js'
 import type { PeerMemberPath, PeerMemberState } from './peer/engine.js'
 import { responseJson, sameOriginPost } from './http.js'
+import type { SelectableHostIcon } from './host-icons.js'
 import { ASYNC_COMPACT_NAMESPACE, CANCEL_COMPACT, COMPACT_STATUS, parseCompactRequest, SUBMIT_COMPACT } from './async-compact.js'
 import { CONVERSATION_SEARCH_NAMESPACE, parseConversationSearchRequest, resolveSearchSession, virtualizeConversationSearchResult } from './conversation-search.js'
 import { createHash } from 'node:crypto'
@@ -221,6 +222,8 @@ export interface ClientHandlerOptions {
    * volatile, so they must be read through this at request time, never
    * snapshotted at registration. */
   getRowConfig: () => unknown
+  /** This Host's configured icon, read live when publishing remote status. */
+  getLocalServerIcon?: () => SelectableHostIcon | undefined
   /** Outbound fetch, defaulting to the global one. */
   fetchImpl?: FetchLike
   /** Longest wait (ms) for one connection probe or live handshake; defaults to
@@ -1772,6 +1775,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         // virtual ids and is not addressable — skipped). The top level
         // mirrors the FIRST entry so the old page keeps rendering.
         const pool = options.pool
+        const localServerIcon = options.getLocalServerIcon?.()
         const intercept = options.getIntercept?.()
         const bridgedOf = (serverId: string | undefined, client: RelayClient): string[] =>
           (options.getPluginBridgeStatusForServer?.(serverId, client) ?? [])
@@ -1788,6 +1792,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
               state: remoteStatusStateOf(entry.client),
               versionMismatch: (entry.client.compat?.different?.length ?? 0) > 0,
               serverName: entry.serverName ?? '',
+              serverIcon: entry.client.handshakeInfo?.serverIcon,
               displayName: entry.serverName?.trim() ? entry.displayName : entry.serverId,
               bridgedPlugins: bridgedOf(entry.serverId, entry.client),
             }
@@ -1799,6 +1804,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             closed: Object.fromEntries((intercept?.closedSessions ?? []).map((record) => [record.sessionId, record.reason])),
             bridgedPlugins: first !== undefined ? bridgedOf(first.serverId, first.client) : [],
             servers,
+            localServerIcon,
           })
           return
         }
@@ -1807,6 +1813,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           state: remoteStatusStateOf(relay),
           versionMismatch: (relay?.compat?.different?.length ?? 0) > 0,
           serverName: relay?.handshakeInfo?.serverName ?? '',
+          localServerIcon,
           closed: Object.fromEntries((intercept?.closedSessions ?? []).map((record) => [record.sessionId, record.reason])),
           bridgedPlugins: (options.getPluginBridgeStatus?.() ?? [])
             .filter((status) => status.bridged)

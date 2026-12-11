@@ -100,6 +100,8 @@ export declare const zh: {
     readonly 'hostAppearance.host': "主机";
     readonly 'hostAppearance.color': "颜色";
     readonly 'hostAppearance.icon': "图标";
+    readonly 'hostAppearance.publishedIcon': "本机发布的图标";
+    readonly 'hostAppearance.publishedIconHint': "连接到本机的客户端会显示此图标。普通配对和 Zen peer 使用同一设置。";
     readonly 'hostAppearance.alias': "主机别名";
     readonly 'hostAppearance.aliasPlaceholder': "留空显示原主机名";
     readonly 'hostAppearance.aliasHint': "别名用于显示，配对仍使用原主机身份。";

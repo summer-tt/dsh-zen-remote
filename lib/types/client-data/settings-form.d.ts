@@ -989,6 +989,8 @@ export declare class ZenRemoteSettingsForm {
      * the next pairing only needs a fresh code.
      */
     clearDeviceToken(): Promise<boolean>;
+    /** Set the icon that this Host publishes to connected clients. */
+    writeServerIcon(icon: import('../host-icons.ts').SelectableHostIcon): Promise<boolean>;
     /** Persist a host appearance change alongside the row's other instant edits. */
     writeHostAppearance(op: SettingsFormOp): Promise<boolean>;
     writeHostAppearanceFields(ops: readonly SettingsFormOp[]): Promise<boolean>;

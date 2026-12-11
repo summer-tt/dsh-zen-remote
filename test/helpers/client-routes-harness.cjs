@@ -122,6 +122,7 @@ function createClientRoutesHarness() {
     const handler = routes.createClientHandler({
       admit: overrides.admit || (() => ({ peer: {} })),
       getRowConfig: overrides.getRowConfig || (() => row),
+      ...(overrides.getLocalServerIcon !== undefined ? { getLocalServerIcon: overrides.getLocalServerIcon } : {}),
       ...(overrides.fetchImpl !== undefined ? { fetchImpl: overrides.fetchImpl } : {}),
       ...(overrides.getRelayClient !== undefined ? { getRelayClient: overrides.getRelayClient } : {}),
       ...(overrides.pool !== undefined ? { pool: overrides.pool } : {}),

@@ -673,6 +673,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   // T3 routes per-request noise through this channel.
   const logDebug = pluginLog.debug
   const effective = resolveConfig(config, readFileConfig(), process.env)
+  const getLocalServerIcon = () => resolveConfig(config, readFileConfig(), process.env).values.serverIcon
   // Lifecycle: the row came up. Role and both versions are the first things
   // an issue report needs.
   ring.push('info', 'row apply: role=%s plugin=%s dsh=%s', effective.values.role, pluginVersion, resolveDshVersion())
@@ -1539,6 +1540,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             // SAME row object apply() received at every handshake — never
             // snapshotted from the resolveConfig call above.
             serverName: () => resolveConfig(config, readFileConfig(), process.env).values.serverName,
+            serverIcon: getLocalServerIcon,
             dshVersion: resolveDshVersion(),
             // The server's interface fingerprints (T42): recomputed at EVERY
             // handshake, deliberately uncached — the typert loader registers
@@ -1672,6 +1674,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             admit,
             getRowConfig: () => config,
             remoteStatusOnly: true,
+            getLocalServerIcon,
             getServiceProbe: uploadServiceProbe(clientCtx),
             getLogSnapshot: () => ring.snapshot(),
             getGatewaySummary: gatewaySummary,
@@ -1690,6 +1693,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         admit: noopAdmit,
         getRowConfig: () => config,
         remoteStatusOnly: true,
+        getLocalServerIcon,
         getServiceProbe: uploadServiceProbe(ctx),
         getLogSnapshot: () => ring.snapshot(),
         getGatewaySummary: gatewaySummary,
@@ -2353,6 +2357,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       getPeerIdentityError: () => peerIdentityError,
       getPeerNetworkOrigin: () => readPeerNetwork(clientStateFile)?.gatewayHttpOrigin,
       getPluginBridgeStatusForServer: pluginBridgeStatusFor,
+      getLocalServerIcon,
       bridgeRegistry: registry,
       getIntercept: interceptDiagnostics,
       getFetchRouteIntercept: fetchRouteDiagnostics,

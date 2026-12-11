@@ -30,6 +30,7 @@ import type { FetchRouteInterceptDiagnostics } from './fetch-route-intercept.js'
 import type { CurrentSessionRead, InterceptDiagnostics } from './intercept.js';
 import type { PluginRouteInterceptDiagnostics } from './plugin-route-intercept.js';
 import type { PeerEngine } from './peer/engine.js';
+import type { SelectableHostIcon } from './host-icons.js';
 import type { BridgeRegistry, BridgeStatus, FavoriteUpdate } from './plugin-bridge.js';
 import type { RelayClient } from './relay-client.js';
 import type { RelayPool } from './relay-pool.js';
@@ -150,6 +151,8 @@ export interface ClientHandlerOptions {
      * volatile, so they must be read through this at request time, never
      * snapshotted at registration. */
     getRowConfig: () => unknown;
+    /** This Host's configured icon, read live when publishing remote status. */
+    getLocalServerIcon?: () => SelectableHostIcon | undefined;
     /** Outbound fetch, defaulting to the global one. */
     fetchImpl?: FetchLike;
     /** Longest wait (ms) for one connection probe or live handshake; defaults to

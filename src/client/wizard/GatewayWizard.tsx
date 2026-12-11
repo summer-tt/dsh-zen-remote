@@ -101,6 +101,7 @@ import {
 } from '../../client-data/wizard.ts'
 import { NS } from '../locales.ts'
 import { HostAppearanceEditor, HostAppearanceFields, LocalHostAppearance } from './HostAppearanceFields.tsx'
+import { getRemoteStatusStore } from '../../client-data/remote-status.ts'
 import { DEFAULT_PAIRED_HOST_ICON, isSessionHostId, resolveHostStyle, type HostAppearanceStore, type HostStyle } from '../../client-data/session-host-appearance.ts'
 import { confirmedAppearanceHost, readPendingHostAppearances, storePendingHostAppearances, storeHostAppearanceNotice, takeHostAppearanceNotice } from '../../client-data/paired-host-appearance.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
@@ -1744,6 +1745,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }
 
   const pairAppearanceServer = serverRows.find(server => server.identityPending !== true && server.serverId !== 'local' && isSessionHostId(server.serverId) && server.serverUrl.replace(/\/$/u, '') === clientServerUrl.trim().replace(/\/$/u, ''))
+  const remoteStatus = getRemoteStatusStore()
+  const pairServerIcon = useSyncExternalStore(remoteStatus.subscribe, () => pairAppearanceServer === undefined
+    ? undefined : remoteStatus.getSnapshot().view?.servers[pairAppearanceServer.serverId]?.serverIcon)
   const pairAppearancePreview: ReturnType<typeof resolveHostStyle> = pairAppearanceServer === undefined
     ? { color: 'gray', icon: DEFAULT_PAIRED_HOST_ICON }
     : resolveHostStyle(hostConfig, pairAppearanceServer.serverId)
@@ -3028,8 +3032,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         <summary className="zr-wizard-label">{t('hostAppearance.edit')}</summary>
                         <HostAppearanceFields style={pairAppearance} preview={{
                           ...pairAppearancePreview, ...pairAppearance,
+                          icon: pairServerIcon ?? pairAppearancePreview.icon,
                         }} hostName={pairAppearanceServer?.displayName || clientServerUrl.trim() || t('hostAppearance.host')}
-                          pendingDefaultColor={pairAppearanceServer === undefined && pairAppearance.color === undefined}
+                          readOnlyIcon pendingDefaultColor={pairAppearanceServer === undefined && pairAppearance.color === undefined}
                           customColors={hostConfig.customColors} onAddColor={color => config.addHostAppearanceColor(color)}
                           disabled={clientClaimBusy || !canSaveAppearance} onChange={setPairAppearance} t={t} />
                         <p className="zr-wizard-hint">{t('hostAppearance.pairHint')}</p>

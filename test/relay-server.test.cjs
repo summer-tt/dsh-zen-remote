@@ -65,6 +65,7 @@ function makeParts(name, overrides = {}) {
     serverInfo: {
       serverId: loadServerId(home),
       serverName: () => (overrides.serverName !== undefined ? overrides.serverName : 'test-server'),
+      ...(overrides.serverIcon !== undefined ? { serverIcon: overrides.serverIcon } : {}),
       dshVersion: '0.0.0-test',
       ...(overrides.fingerprints !== undefined ? { fingerprints: overrides.fingerprints } : {}),
     },
@@ -171,6 +172,7 @@ test('handshake: complete fields, stable serverId across requests and handler in
     assert.equal(typeof body1.serverId, 'string')
     assert.match(body1.serverId, /^[0-9a-f]{8}$/, 'the server id is an 8-hex short id')
     assert.equal(body1.serverName, 'test-server')
+    assert.equal(body1.serverIcon, 'server')
     assert.equal(body1.dshVersion, '0.0.0-test')
     assert.deepEqual(body1.fingerprints, {})
 
@@ -190,6 +192,27 @@ test('handshake: complete fields, stable serverId across requests and handler in
     const onDisk = JSON.parse(fs.readFileSync(path.join(parts.home, 'zen-remote-state.json'), 'utf8'))
     assert.equal(onDisk.serverId, body1.serverId, 'and the persisted state file carries it')
   } finally { await server.stop() }
+})
+
+test('handshake: paired devices and peers receive the same live Host icon', async (t) => {
+  let serverIcon = 'gpu'
+  const { handler } = makeParts('handshake-host-icon', { serverIcon: () => serverIcon })
+  const server = await startServer(handler)
+  t.after(() => server.stop())
+  const handshake = '/_dsh/zen-remote/relay/v1/handshake'
+  const peerAuth = { ...AUTH, 'x-zen-remote-device': 'peer:77778888' }
+  const denied = await server.fetch(handshake, post('/h', {}, {}))
+  assert.equal(denied.status, 401)
+  assert.equal('serverIcon' in await denied.json(), false)
+  for (const icon of ['gpu', 'laptop', 'invalid']) {
+    serverIcon = icon
+    const expected = icon === 'invalid' ? 'server' : icon
+    for (const headers of [AUTH, peerAuth]) {
+      const reply = await server.fetch(handshake, post('/h', {}, headers))
+      assert.equal(reply.status, 200)
+      assert.equal((await reply.json()).serverIcon, expected)
+    }
+  }
 })
 
 test('loadServerId migrates a legacy zen-remote-server.json identity into the state file (MS-1)', () => {

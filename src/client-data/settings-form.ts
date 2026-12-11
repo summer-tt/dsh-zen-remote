@@ -1738,6 +1738,11 @@ export class ZenRemoteSettingsForm {
     return this.directWrite([{ op: 'unset', path: [DEVICE_TOKEN_FIELD] }])
   }
 
+  /** Set the icon that this Host publishes to connected clients. */
+  async writeServerIcon(icon: import('../host-icons.ts').SelectableHostIcon): Promise<boolean> {
+    return this.directWrite([{ op: 'set', path: ['serverIcon'], value: icon }])
+  }
+
   /** Persist a host appearance change alongside the row's other instant edits. */
   async writeHostAppearance(op: SettingsFormOp): Promise<boolean> {
     return this.writeHostAppearanceFields([op])

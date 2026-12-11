@@ -8,6 +8,7 @@ const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { request } = require('./util.cjs')
 const { RelayError, relayCredentialsDigest } = require('../lib/relay-client.js')
+const { createRelayPool } = require('../lib/relay-pool.js')
 const { toVirtual } = require('../lib/virtual-id.js')
 const { createRemoteModelControlsRoute, REMOTE_MODEL_CONTROLS_ROUTE } = require('../lib/magpie-controls.js')
 const { createBridgeRegistry, T3_FAVORITES_PATH, T3_FAVORITES_PLUGIN, T3_FAVORITES_SET_PATH } = require('../lib/plugin-bridge.js')
@@ -2286,6 +2287,36 @@ test('MS-5 remote-status pool mode: reports display names for the owning serverI
   } finally {
     await closeServer(server)
   }
+})
+
+test('remote-status uses the inner relay icon under the peer nodeId and reports the live local icon', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-remote-status-host-icon-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const pool = createRelayPool({ stateFile: path.join(home, 'zen-remote-state.json'), computeOwnFingerprints: () => ({}) })
+  t.after(() => pool.stop())
+  const peerNodeId = 'aaaa1111'
+  const innerRelayId = 'bbbb2222'
+  const mount = pool.mountVirtual({
+    entryId: peerNodeId,
+    serverId: peerNodeId,
+    serverName: 'Peer directory name',
+    fetchImpl: async (url) => {
+      assert.equal(new URL(url).pathname, '/_dsh/zen-remote/relay/v1/handshake')
+      return Response.json({ ok: true, relayProtocol: 1, serverId: innerRelayId, serverName: 'Relay name', serverIcon: 'flask' })
+    },
+  })
+  await mount.client.connect()
+  let localIcon = 'laptop'
+  const { server, port } = await startClientServer(makeRow(), { pool, getLocalServerIcon: () => localIcon })
+  t.after(() => closeServer(server))
+  const readStatus = async () => JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })).body)
+  const status = await readStatus()
+  assert.equal(status.localServerIcon, 'laptop')
+  assert.equal(status.servers[peerNodeId].serverIcon, 'flask')
+  assert.equal(status.servers[peerNodeId].serverName, 'Peer directory name')
+  assert.equal(status.servers[innerRelayId], undefined)
+  localIcon = 'server'
+  assert.equal((await readStatus()).localServerIcon, 'server')
 })
 
 test('MS-5 unshare pool mode: the session id\'s serverId picks the client, a foreign server refuses locally', async () => {

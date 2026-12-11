@@ -166,7 +166,7 @@ function makeFakeGateway(overrides = {}) {
   return { gateway, invokeCalls, streams, wireOpens, eventResults, eventsGate: () => eventsGate, eventsGates }
 }
 
-function makeParts(name, { shared = [], overrides = {}, heartbeatMs, endDrainTimeoutMs, parentOf, serverName, getPeer, maxStreamsPerDevice } = {}) {
+function makeParts(name, { shared = [], overrides = {}, heartbeatMs, endDrainTimeoutMs, parentOf, serverName, serverIcon, getPeer, maxStreamsPerDevice } = {}) {
   const home = path.join(ROOT, name)
   fs.mkdirSync(home, { recursive: true })
   const fake = makeFakeGateway(overrides)
@@ -182,6 +182,7 @@ function makeParts(name, { shared = [], overrides = {}, heartbeatMs, endDrainTim
     serverInfo: {
       serverId: loadServerId(home),
       serverName: () => currentServerName,
+      serverIcon,
       dshVersion: '0.0.0-test',
     },
     ...(heartbeatMs !== undefined ? { heartbeatMs } : {}),
@@ -263,9 +264,9 @@ function openStream(server, body, headers = AUTH) {
 
 /** Poll until the predicate holds; times out loud, never silently. */
 async function waitFor(predicate, ms = 2000) {
-  const start = Date.now()
+  const start = performance.now()
   while (!predicate()) {
-    if (Date.now() - start > ms) throw new Error('waitFor timeout')
+    if (performance.now() - start > ms) throw new Error('waitFor timeout')
     await new Promise((resolve) => setTimeout(resolve, 10))
   }
 }
@@ -1647,8 +1648,10 @@ test('T32-fix: a composition without the event surfaces degrades honestly', asyn
 
 // ---- 8. T59: the heartbeat carries the two names -------------------------------------
 
-test('T59 stream: pings carry the server name and the device name, both as of NOW', async () => {
-  const parts = makeParts('t59-ping-names', { shared: ['session-a'], heartbeatMs: 25 })
+test('T59 stream: pings carry the live Host identity and device name', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  let serverIcon = 'gpu'
+  const parts = makeParts('t59-ping-names', { shared: ['session-a'], heartbeatMs: 25, serverIcon: () => serverIcon })
   const server = await startServer(parts.handler)
   try {
     // The gateway stamps the CURRENT table name on every forward; here the
@@ -1656,8 +1659,9 @@ test('T59 stream: pings carry the server name and the device name, both as of NO
     const open = await openStream(server, { namespace: 'session', method: 'follow', args: { request: { address: { kind: 'session', sessionId: 'session-a' } } } }, { ...AUTH, 'x-zen-remote-device-name': encodeURIComponent('书房的台式机') })
     assert.equal(open.status, 200)
     await waitFor(() => open.lines.some((line) => line.type === 'ping'))
-    let ping = open.lines.find((line) => line.type === 'ping')
+    const ping = open.lines.find((line) => line.type === 'ping')
     assert.equal(ping.serverName, 'stream-test')
+    assert.equal(ping.serverIcon, 'gpu')
     assert.equal(ping.deviceName, '书房的台式机', 'the decoded header name rides the heartbeat')
 
     // A later request from the SAME device with a NEW name (the gateway
@@ -1677,9 +1681,11 @@ test('T59 stream: pings carry the server name and the device name, both as of NO
 
     // And a server-side rename of the SERVER itself rides the very next tick.
     parts.setServerName('新服务端名')
+    serverIcon = undefined
+    t.mock.timers.tick(1_000)
     await waitFor(() => {
       const latest = open.lines.filter((line) => line.type === 'ping').at(-1)
-      return latest !== undefined && latest.serverName === '新服务端名'
+      return latest?.serverName === '新服务端名' && latest.serverIcon === 'server'
     })
     open.req.destroy()
     await open.done

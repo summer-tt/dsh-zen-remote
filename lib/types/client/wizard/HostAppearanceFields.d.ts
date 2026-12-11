@@ -9,7 +9,7 @@ type SettingsProps = Copy & {
     form: ZenRemoteSettingsForm;
     disabled?: boolean;
 };
-export declare function HostAppearanceFields({ style, preview, hostName, customColors, onAddColor, onChange, disabled, actions, pendingDefaultColor, t }: Copy & {
+export declare function HostAppearanceFields({ style, preview, hostName, customColors, onAddColor, onChange, disabled, actions, readOnlyIcon, pendingDefaultColor, t }: Copy & {
     style: HostStyle;
     preview: Required<Pick<HostStyle, 'icon' | 'color'>>;
     hostName: string;
@@ -26,6 +26,7 @@ export declare function HostAppearanceFields({ style, preview, hostName, customC
      * An explicit `style.color` always wins over this flag.
      */
     pendingDefaultColor?: boolean;
+    readOnlyIcon?: boolean;
 }): import("react").JSX.Element;
 export declare function HostAppearanceEditor({ appearance, form, hostId, hostName, title, disabled, t }: SettingsProps & {
     hostId: string;

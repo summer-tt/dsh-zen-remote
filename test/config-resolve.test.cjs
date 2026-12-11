@@ -339,6 +339,21 @@ test('serverName: default strips .local, over-long values are truncated, blank i
   assert.equal(resolveConfig({ serverName: 'box.local' }, {}, {}).values.serverName, 'box.local', 'provided names are kept verbatim')
 })
 
+test('serverIcon accepts the Host icon palette and reads volatile edits without restart', async () => {
+  const { Config, resolveConfig } = await load()
+  const { RESTART_FIELDS } = await import(RESTART_FIELDS_URL)
+  let icon = 'flask'
+  const row = { ...Config({}), serverIcon: { get: () => icon } }
+  assert.equal(resolveConfig(row, {}, {}).values.serverIcon, 'flask')
+  assert.equal(resolveConfig(row, {}, {}).sources.serverIcon, 'row')
+  icon = ' cloud '
+  assert.equal(resolveConfig(row, {}, {}).values.serverIcon, 'server')
+  assert.equal(resolveConfig(row, {}, {}).sources.serverIcon, 'default')
+  assert.equal(resolveConfig(row, { serverIcon: 'cloud' }, {}).values.serverIcon, 'cloud')
+  assert.equal(resolveConfig(Config({ serverIcon: { svg: '<svg/>' } }), {}, {}).values.serverIcon, 'server')
+  assert.ok(!RESTART_FIELDS.includes('serverIcon'))
+})
+
 test('targetPort is undefined unless env or the row supplies a legal port — never the file', async () => {
   const { resolveConfig } = await load()
   assert.equal(resolveConfig({}, {}, {}).values.targetPort, undefined)
@@ -514,6 +529,7 @@ test('a fully populated Config row resolves with EVERY source = row (T17)', asyn
     ingressMode: 'caddy', ingressDomain: 'dsh.example.com', ingressHttpsPort: 8443,
     ingressAcmeEmail: 'acme@example.com', ingressPublicUrl: 'https://dsh.example.com:8443',
     logLevel: 'debug',
+    serverIcon: 'gpu',
     hideInactiveRemoteWorkspaces: false,
     serverUrl: 'https://gw.example', deviceToken: 'tok',
     turnFoldDesktop: true, keyboardLiftRatio: 0.5, keyboardLiftMaxPx: 300, keyboardSafetyPadPx: 10, maxUploadBytes: 1024,

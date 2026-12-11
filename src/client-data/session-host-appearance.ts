@@ -4,17 +4,12 @@ import type { SettingsFormScope } from './settings-form.ts'
 
 export const HOST_APPEARANCE_FIELD = 'sessionHostAppearance'
 export const HOST_COLORS = ['gray', 'blue', 'teal', 'violet', 'amber', 'rose', 'indigo', 'green'] as const
-export const DEFAULT_PAIRED_HOST_ICON = 'monitor'
-export const COMMON_HOST_ICONS = [DEFAULT_PAIRED_HOST_ICON, 'cloud', 'server', 'laptop', 'cluster', 'terminal', 'database', 'chip'] as const
-export const HOST_ICONS = [
-  ...COMMON_HOST_ICONS, 'box', 'rack', 'hub', 'cabinet', 'gpu', 'flask', 'robot', 'board', 'tower', 'drive', 'usb',
-  'memory', 'mobile', 'disk', 'fan', 'cube', 'tablet', 'keyboard', 'switcher', 'hexagon', 'triangle', 'diamond',
-  'rings', 'minipc', 'orb',
-] as const
+export { DEFAULT_PAIRED_HOST_ICON, COMMON_HOST_ICONS, HOST_ICONS } from '../host-icons.ts'
+import { parseHostIcon, type SelectableHostIcon } from '../host-icons.ts'
+export type { SelectableHostIcon } from '../host-icons.ts'
 export type HostPresetColor = (typeof HOST_COLORS)[number]
 export type HostHexColor = `#${string}`
 export type HostColor = HostPresetColor | HostHexColor
-export type SelectableHostIcon = (typeof HOST_ICONS)[number]
 export type HostIcon = SelectableHostIcon
 
 const PRESET_HEX: Record<HostPresetColor, HostHexColor> = {
@@ -112,7 +107,8 @@ export function parseHostAppearance(value: unknown): HostAppearance {
     const validColor = isHostPresetColor(color) ? color : normalizeHostHexColor(color)
     const validAlias = typeof alias === 'string' ? alias.trim() : ''
     if (validColor !== undefined) style.color = validColor
-    if (HOST_ICONS.includes(icon as HostIcon)) style.icon = icon as HostIcon
+    const validIcon = parseHostIcon(icon)
+    if (validIcon !== undefined) style.icon = validIcon
     if (validAlias) style.alias = validAlias
     if (Object.keys(style).length > 0) hosts[key] = style
   }
@@ -138,14 +134,15 @@ export function visibleSessionHostId(
   return fromVirtual(sessionId)?.serverId ?? (surface === 'sidebar' ? 'local' : undefined)
 }
 
-export function resolveHostStyle(config: HostAppearance, hostId: string): Required<Pick<HostStyle, 'color' | 'icon'>> {
+export function resolveHostStyle(config: HostAppearance, hostId: string, status?: RemoteStatusView): Required<Pick<HostStyle, 'color' | 'icon'>> {
   const style = config.hosts[hostId]
+  const serverIcon = hostId === 'local' ? status?.localServerIcon : status?.servers[hostId]?.serverIcon
   // The complete 32-bit id, including its upper bits, contributes to the palette.
   const id = Number.parseInt(hostId, 16)
   const hash = Math.imul(id ^ (id >>> 16), 0x45d9f3b) >>> 0
   return {
     color: style?.color ?? (hostId === 'local' ? 'gray' : HOST_COLORS[1 + hash % (HOST_COLORS.length - 1)]!),
-    icon: style?.icon ?? (hostId === 'local' ? 'monitor' : 'server'),
+    icon: serverIcon ?? style?.icon ?? (hostId === 'local' ? 'monitor' : 'server'),
   }
 }
 

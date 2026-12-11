@@ -1,4 +1,5 @@
 import { type DraftPermissionPolicy } from './new-conversation/draft-permissions.js';
+import { type SelectableHostIcon } from './host-icons.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { type ListDraftSkillCandidates } from './new-conversation/draft-skill-candidates.js';
 import { type ListDraftFileCandidates } from './new-conversation/draft-file-candidates.js';
@@ -103,6 +104,7 @@ export interface RelayGateway {
 export interface RelayServerInfo {
     serverId: string;
     serverName: () => string;
+    serverIcon?: () => SelectableHostIcon | undefined;
     dshVersion: string;
     fingerprints?: () => Record<string, string> | Promise<Record<string, string>>;
     plugins?: (device?: string) => Record<string, ServerPluginEntry>;

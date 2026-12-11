@@ -34,6 +34,7 @@
 
 import { createLatestGate } from './settings-form.ts'
 import { fromVirtual, isVirtual } from '../virtual-id.ts'
+import { parseHostIcon, type SelectableHostIcon } from '../host-icons.ts'
 import { zh } from '../client/locales.ts'
 
 /** Same-origin client route feeding this store (host half: T34,
@@ -63,6 +64,7 @@ export interface RemoteServerStatusView {
   versionMismatch: boolean
   serverName: string
   displayName?: string
+  serverIcon?: SelectableHostIcon
   /** The plugins whose bridge verdict is bridged RIGHT NOW on THIS server. */
   bridgedPlugins: readonly string[]
 }
@@ -72,6 +74,7 @@ export interface RemoteStatusView {
   state: RemoteStatusState
   versionMismatch: boolean
   serverName: string
+  localServerIcon?: SelectableHostIcon
   closed: Readonly<Record<string, RemoteClosedReason>>
   /** The plugins whose bridge verdict is bridged RIGHT NOW (PB-2; sorted
    * server-side). A garbage or missing field degrades to the empty list —
@@ -98,7 +101,9 @@ export interface RemoteStatusSnapshot {
  * default — never a throw into the polling loop. */
 function parseServerStatusEntry(value: unknown): RemoteServerStatusView {
   const record = value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+  const serverIcon = parseHostIcon(record.serverIcon)
   return {
+    ...(serverIcon === undefined ? {} : { serverIcon }),
     state: record.state === 'online' || record.state === 'revoked' || record.state === 'unpaired' ? record.state : 'offline',
     versionMismatch: record.versionMismatch === true,
     serverName: typeof record.serverName === 'string' ? record.serverName : '',
@@ -131,8 +136,10 @@ export function parseRemoteStatusBody(body: unknown, now: number): RemoteStatusV
       servers[serverId] = parseServerStatusEntry(entry)
     }
   }
+  const localServerIcon = parseHostIcon(record.localServerIcon)
   return {
     ...parseServerStatusEntry(record),
+    ...(localServerIcon === undefined ? {} : { localServerIcon }),
     closed,
     servers,
     asOf: now,

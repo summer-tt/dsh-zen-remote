@@ -59,6 +59,12 @@ function useHostName(hostId: string, config: HostAppearance, t: SessionHostIconP
   return useSyncExternalStore(store.subscribe, store.getSnapshot)
 }
 
+function useResolvedHostStyle(config: HostAppearance, hostId: string) {
+  const store = getRemoteStatusStore()
+  const icon = useSyncExternalStore(store.subscribe, () => resolveHostStyle(config, hostId, store.getSnapshot().view).icon)
+  return { ...resolveHostStyle(config, hostId), icon }
+}
+
 function NamedHostGlyph({ hostId, config, surface, t }: {
   hostId: string
   config: HostAppearance
@@ -66,7 +72,7 @@ function NamedHostGlyph({ hostId, config, surface, t }: {
   t: SessionHostIconProps['t']
 }) {
   const host = useHostName(hostId, config, t)
-  const style = resolveHostStyle(config, hostId)
+  const style = useResolvedHostStyle(config, hostId)
   return <HostGlyph {...style} size={surface === 'sidebar' ? 14 : 16} surface={surface} label={t('hostAppearance.hostLabel', { host })} />
 }
 
@@ -100,6 +106,7 @@ function WorkspaceHostLabel({ config, hostId, title, statusLabel, t }: {
   config: HostAppearance; hostId: string; title: string; statusLabel?: string | undefined; t: SessionHostIconProps['t']
 }) {
   const name = useHostName(hostId, config, t)
+  const style = useResolvedHostStyle(config, hostId)
   const host = t('hostAppearance.hostLabel', { host: name })
   const anchor = useRef<HTMLSpanElement>(null)
   const tooltip = useRef<HTMLSpanElement>(null)
@@ -170,7 +177,7 @@ function WorkspaceHostLabel({ config, hostId, title, statusLabel, t }: {
   }, [host, statusLabel])
   return (
     <span ref={anchor} className="zr-workspace-host-identity" data-workspace-row-custom-identity="" title={typeof HTMLElement === 'undefined' || !HTMLElement.prototype.showPopover ? host : undefined}>
-      <span className="zr-workspace-host-corner" aria-hidden="true"><HostGlyph {...resolveHostStyle(config, hostId)} size={8} /></span>
+      <span className="zr-workspace-host-corner" aria-hidden="true"><HostGlyph {...style} size={8} /></span>
       <span className="zr-workspace-host-title">{title}</span>
       {statusLabel && <span className="zr-workspace-host-status">{statusLabel}</span>}
       <span className="zr-workspace-host-accessible">{host}</span>

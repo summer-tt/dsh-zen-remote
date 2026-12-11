@@ -51,6 +51,7 @@ import { gunzip } from 'node:zlib'
 
 import { compareFingerprints } from './fingerprint.js'
 import type { RelayCompatVerdict } from './fingerprint.js'
+import { parseHostIcon, type SelectableHostIcon } from './host-icons.js'
 import {
   BINARY_ENVELOPE_ENCODING,
   BINARY_ENVELOPE_REQUEST_HEADER,
@@ -227,6 +228,7 @@ export interface RelayHandshake {
   relayProtocol: number
   serverId: string
   serverName: string
+  serverIcon?: SelectableHostIcon
   dshVersion: string
   fingerprints: Record<string, string>
   /** The target can create a Session and accept the initial message in one operation. */
@@ -769,7 +771,7 @@ type LineVerdict =
   | { kind: 'frame'; frame: unknown }
   | { kind: 'end' }
   | { kind: 'error'; error: RelayError }
-  | { kind: 'info'; serverName?: string; deviceName?: string }
+  | { kind: 'info'; serverName?: string; deviceName?: string; serverIcon?: SelectableHostIcon }
   | { kind: 'uplink'; streamId: string }
 
 /** A string field of an info line, or undefined — absent, blank or not a string. */
@@ -798,13 +800,15 @@ function classifyParsed(parsed: unknown): LineVerdict {
     const reason = typeof detail.reason === 'string' ? detail.reason : undefined
     return { kind: 'error', error: new RelayError(code, message, undefined, reason) }
   }
-  // T59: a ping may carry the names as of NOW (`serverName` — the server's
-  // display name; `deviceName` — this device's name in its table). An old
-  // server's bare `{"type":"ping"}` carries neither and stays `none`.
+  // A heartbeat can carry updated Host identity and the device name.
+  // An old server's bare `{"type":"ping"}` has no metadata.
   if (parsed.type === 'ping') {
     const serverName = infoString(parsed.serverName)
     const deviceName = infoString(parsed.deviceName)
-    if (serverName !== undefined || deviceName !== undefined) return { kind: 'info', serverName, deviceName }
+    const serverIcon = parseHostIcon(parsed.serverIcon)
+    if (serverName !== undefined || deviceName !== undefined || serverIcon !== undefined) {
+      return { kind: 'info', serverName, deviceName, serverIcon }
+    }
   }
   // Any shape the protocol does not define — ignored.
   return { kind: 'none' }
@@ -1070,13 +1074,17 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   /** The periodic info-refresh's armed timer (see {@link INFO_REFRESH_MS}). */
   let infoTimer: unknown | undefined
 
-  /** Fold one heartbeat's names into the stored handshake (T59). */
-  function applyInfoDelta(serverName: string | undefined, deviceName: string | undefined): void {
+  /** Fold one heartbeat's identity fields into the stored handshake. */
+  function applyInfoDelta({ serverName, deviceName, serverIcon }: Extract<LineVerdict, { kind: 'info' }>): void {
     if (handshakeInfo === undefined) return
     const next = { ...handshakeInfo }
     let changed = false
     if (serverName !== undefined && serverName !== next.serverName) {
       next.serverName = serverName
+      changed = true
+    }
+    if (serverIcon !== undefined && serverIcon !== next.serverIcon) {
+      next.serverIcon = serverIcon
       changed = true
     }
     // A locally-pushed rename outranks the stream heartbeat until the server
@@ -1255,17 +1263,14 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     }
     if (stopped || state !== 'online' || credentialsDigest !== digestAtStart) return
     if (!isRecord(payload) || payload.ok !== true || payload.relayProtocol !== RELAY_PROTOCOL) return
-    // T59-fix: NAMES ONLY. serverId / dshVersion / fingerprints belong to the
-    // real handshake (the compat verdict is computed there, on both maps
-    // fresh); a quiet refresh never disturbs them. PB-2 is the one addition:
-    // the plugin bridge table rides along, because a consent change on the
-    // server must reach an otherwise-idle client without a reconnect — and
-    // unlike the compat verdict it is never cached as a conclusion, the
-    // comparison runs live off this map. A refresh answer WITHOUT the field
-    // keeps whatever the real handshake stored.
+    // The refresh updates presentation and live capabilities. The initial
+    // handshake owns serverId, dshVersion and fingerprints. An absent
+    // plugins field keeps the previous table so bridge consent can be
+    // compared live whenever the server publishes it.
     const previous = handshakeInfo
     if (previous === undefined) return
     const serverName = typeof payload.serverName === 'string' ? payload.serverName : previous.serverName
+    const serverIcon = parseHostIcon(payload.serverIcon)
     const serverDeviceName = infoString(payload.deviceName)
     // A push that overlapped this round-trip — STARTED before it (the seq
     // moved by the settle), still IN FLIGHT, or still QUEUED — makes the
@@ -1285,7 +1290,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       const incoming = payload.plugins as Record<string, ServerPluginEntry>
       if (canonicalJson(incoming) !== canonicalJson(previous.plugins ?? {})) plugins = incoming
     }
-    let changed = previous.serverName !== serverName
+    let changed = previous.serverName !== serverName || previous.serverIcon !== serverIcon
     if (deviceName !== undefined && deviceName !== previous.deviceName) changed = true
     if (plugins !== previous.plugins) changed = true
     const supportsVerifiedHistoryWindow = payload.supportsVerifiedHistoryWindow === true ? true : undefined
@@ -1298,6 +1303,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     if (supportsAsyncCompact !== previous.supportsAsyncCompact) changed = true
     if (!changed) return
     const {
+      serverIcon: _previousServerIcon,
       supportsExpectedPromptTurn: _previousPromptSupport,
       queueActionsVersion: _previousQueueVersion,
       supportsAsyncCompact: _previousCompactSupport,
@@ -1310,6 +1316,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       ...(queueActionsVersion === 2 ? { queueActionsVersion } : {}),
       ...(supportsAsyncCompact === true ? { supportsAsyncCompact: true } : {}),
       serverName,
+      ...(serverIcon !== undefined ? { serverIcon } : {}),
       ...(deviceName !== undefined ? { deviceName } : {}),
       ...(plugins !== previous.plugins ? { plugins } : {}),
     }
@@ -1675,10 +1682,12 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
           `the server speaks relay protocol ${String(payload.relayProtocol)}, this client speaks ${RELAY_PROTOCOL}`,
         )
       }
+      const serverIcon = parseHostIcon(payload.serverIcon)
       handshakeInfo = {
         relayProtocol: RELAY_PROTOCOL,
         serverId: typeof payload.serverId === 'string' ? payload.serverId : '',
         serverName: typeof payload.serverName === 'string' ? payload.serverName : '',
+        ...(serverIcon !== undefined ? { serverIcon } : {}),
         dshVersion: typeof payload.dshVersion === 'string' ? payload.dshVersion : '',
         fingerprints: isRecord(payload.fingerprints) ? (payload.fingerprints as Record<string, string>) : {},
         ...(payload.supportsCreateDraft === true ? { supportsCreateDraft: true } : {}),
@@ -2568,10 +2577,9 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         throw verdict.error
       }
       if (verdict.kind === 'info') {
-        // T59: the heartbeat's names, folded in quietly — a state-sparing
-        // notify wakes the interceptor's rename path without any reconnect.
+        // Fold in heartbeat metadata and notify subscribers while staying online.
         // Pings (with or without info) never extend or cancel firstFrameTimer.
-        applyInfoDelta(verdict.serverName, verdict.deviceName)
+        applyInfoDelta(verdict)
       } else if (verdict.kind === 'uplink' && assignedStreamId === undefined) {
         markFirstSemanticFrame()
         // TA-1: the duplex handshake. The FIRST line names the stream;

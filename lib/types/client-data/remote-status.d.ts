@@ -31,6 +31,7 @@
  *   so a local session mounts without ever opening a subscription;
  * - `getRemoteStatusStore()` is the page-wide singleton.
  */
+import { type SelectableHostIcon } from '../host-icons.ts';
 /** Same-origin client route feeding this store (host half: T34,
  * src/client-routes.ts). */
 export declare const REMOTE_STATUS_ROUTE = "/_dsh/zen-remote/client/remote-status";
@@ -54,6 +55,7 @@ export interface RemoteServerStatusView {
     versionMismatch: boolean;
     serverName: string;
     displayName?: string;
+    serverIcon?: SelectableHostIcon;
     /** The plugins whose bridge verdict is bridged RIGHT NOW on THIS server. */
     bridgedPlugins: readonly string[];
 }
@@ -62,6 +64,7 @@ export interface RemoteStatusView {
     state: RemoteStatusState;
     versionMismatch: boolean;
     serverName: string;
+    localServerIcon?: SelectableHostIcon;
     closed: Readonly<Record<string, RemoteClosedReason>>;
     /** The plugins whose bridge verdict is bridged RIGHT NOW (PB-2; sorted
      * server-side). A garbage or missing field degrades to the empty list —

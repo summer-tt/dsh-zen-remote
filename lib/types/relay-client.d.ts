@@ -45,6 +45,7 @@
  * notification channel the state changes use.
  */
 import type { RelayCompatVerdict } from './fingerprint.js';
+import { type SelectableHostIcon } from './host-icons.js';
 import type { ServerPluginEntry } from './plugin-bridge.js';
 /**
  * The budget one upload round-trip gets (PC-05): the size-backed budget
@@ -96,6 +97,7 @@ export interface RelayHandshake {
     relayProtocol: number;
     serverId: string;
     serverName: string;
+    serverIcon?: SelectableHostIcon;
     dshVersion: string;
     fingerprints: Record<string, string>;
     /** The target can create a Session and accept the initial message in one operation. */

@@ -328,7 +328,8 @@ test('T16: client routes register on the client role (the host mounts the prefix
   assert.equal(clientRoutes.filter((r) => String(r.path).startsWith(ADMIN_PREFIX)).length, 0, 'still no admin routes on the client role')
 
   const hostRoutes = []
-  index.apply(ctxRecording(hostRoutes), {})
+  let serverIcon
+  index.apply(ctxRecording(hostRoutes), { serverIcon: { get: () => serverIcon } })
   // T34-fix: the CLIENT prefix mounts on the host as well — but since
   // T41a-fix2 it serves ONLY the remote-status route there (least
   // exposure): the T34 parts find their poll route whatever the role, while
@@ -338,8 +339,7 @@ test('T16: client routes register on the client role (the host mounts the prefix
   assert.equal(hostClientPrefix[0].kind, 'prefix')
   assert.equal(hostRoutes.filter((r) => String(r.path).startsWith(ADMIN_PREFIX)).length, 2, 'the host keeps its admin prefix route (plus the GW-4 wizard sub-prefix)')
 
-  // Drive the HOST-mounted handler over a real socket: remote-status answers
-  // its empty conclusion, the pairing routes do not exist.
+  // The Host publishes its live icon through the mounted remote-status route.
   const mounted = hostClientPrefix[0]
   const server = http.createServer((req, res) => { void mounted.handler(req, res) })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -347,7 +347,10 @@ test('T16: client routes register on the client role (the host mounts the prefix
   try {
     const status = await request(port, { method: 'GET', path: `${CLIENT_PREFIX}/remote-status` })
     assert.equal(status.status, 200)
-    assert.deepEqual(JSON.parse(status.body), { state: 'unpaired', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [] })
+    assert.deepEqual(JSON.parse(status.body), { state: 'unpaired', versionMismatch: false, serverName: '', localServerIcon: 'server', closed: {}, bridgedPlugins: [] })
+    serverIcon = 'gpu'
+    const changed = await request(port, { method: 'GET', path: `${CLIENT_PREFIX}/remote-status` })
+    assert.equal(JSON.parse(changed.body).localServerIcon, 'gpu')
     const claim = await request(port, { method: 'POST', path: `${CLIENT_PREFIX}/claim`, headers: { origin: `http://127.0.0.1:${port}`, 'content-type': 'application/json' }, body: { serverUrl: 'http://127.0.0.1:9', code: '123456', name: 'x' } })
     assert.equal(claim.status, 404, 'the pairing claim must not answer on a host')
     const unshare = await request(port, { method: 'POST', path: `${CLIENT_PREFIX}/unshare`, headers: { origin: `http://127.0.0.1:${port}`, 'content-type': 'application/json' }, body: { sessionId: 'zr~abcd1234~s' } })

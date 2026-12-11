@@ -363,6 +363,8 @@ sudo cloudflared service install      # 通了再装成常驻服务
 | `/v1/upload` | POST | 远程会话的**非图片附件**上传：请求体是原始字节流（不是 JSON）；查询串按允许清单规范化重建——只保留 `sessionId`（恰好一次、过共享表，未共享 403）与 `name`（至多一次）；上限 500 MiB，`Content-Length` 预检加流式计数双保险，超限 413（先回拒绝再排空尾部字节）；每设备并发 8（超出 429）；随后与 `/v1/http` 一样**进程内**交给宿主 `/api` 共享 handler——上传回执落进的会话与之后 `session/prompt` 解析附件引用的会话是同一个 |
 | `/v1/unshare` | POST | 子客户端主动关闭某会话的远程（只认共享表内的会话） |
 
+每台 Host 从本机 `serverIcon` 配置读取图标，缺省时使用 `server`。已配对客户端和 virtual peer 都通过认证后的 `/v1/handshake` 读取 `serverIcon`，在线连接通过 `/v1/stream` 心跳和定期握手刷新图标。客户端从 `/_dsh/zen-remote/client/remote-status` 获得本机的 `localServerIcon` 和各远端的 `servers[hostId].serverIcon`。对于旧版 Host，远端状态可以省略 `serverIcon`。
+
 **协商式传输压缩、纯内存会话缓存与自动预热**：
 
 - **协商式 gzip 压缩**：客户端在 `/v1/invoke`、`/v1/session-snapshot` 与 `/v1/stream` 附带 `x-zr-accept-encoding: gzip`（不使用标准 `Content-Encoding: gzip`，以兼容自建节点虚端口流式直读并避免反代重压缩缓冲）。服务端对状态 `200` 且原始 UTF-8 ≥ 1024 字节的 JSON 响应在压缩体积严格更小时改写头 `x-zr-content-encoding: gzip`（配 `application/octet-stream` 与 `nosniff`）；在 `/v1/stream` 的串行 `writeChain` 队列内部对非尾单帧大 JSON（≥ 1024 字节且压缩更小）封装为 `{"type":"gz","b64":"…"}` 单行写出以严格保证 FIFO 顺序。客户端解压强制施加 `64 MiB` 单帧/单响应输出上限（`gunzip` `maxOutputLength` 与 `streamLines` 单行上限一致），超限或损坏立即拒绝。
