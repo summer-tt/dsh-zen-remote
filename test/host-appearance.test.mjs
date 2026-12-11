@@ -21,9 +21,8 @@ test('the picker offers 33 glyphs with monitors in the common set', () => {
   assert.equal(resolveHostStyle(config, 'cccc3333').icon, 'server')
 })
 
-test('a published Host icon is shared by local, paired and peer views', () => {
+test('paired and peer views use the published icon while local sessions use the local style', () => {
   const config = parseHostAppearance({ hosts: {
-    local: { icon: 'monitor' },
     '8d4c2cc2': { icon: 'cloud', color: 'blue' },
     c2ca04af: { icon: 'server', color: 'violet' },
     aaaa1111: { icon: 'laptop' },
@@ -37,7 +36,7 @@ test('a published Host icon is shared by local, paired and peer views', () => {
       aaaa1111: { serverIcon: 'invalid' },
     },
   }, 0)
-  assert.equal(resolveHostStyle(config, 'local', status).icon, 'cabinet')
+  assert.deepEqual(resolveHostStyle(config, 'local', status), { icon: 'monitor', color: 'gray' })
   assert.deepEqual(resolveHostStyle(config, '8d4c2cc2', status), { icon: 'cabinet', color: 'blue' })
   assert.deepEqual(resolveHostStyle(config, 'c2ca04af', status), { icon: 'cabinet', color: 'violet' })
   assert.equal(resolveHostStyle(config, 'aaaa1111', status).icon, 'laptop')

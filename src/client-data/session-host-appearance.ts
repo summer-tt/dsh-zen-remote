@@ -136,7 +136,7 @@ export function visibleSessionHostId(
 
 export function resolveHostStyle(config: HostAppearance, hostId: string, status?: RemoteStatusView): Required<Pick<HostStyle, 'color' | 'icon'>> {
   const style = config.hosts[hostId]
-  const serverIcon = hostId === 'local' ? status?.localServerIcon : status?.servers[hostId]?.serverIcon
+  const serverIcon = hostId === 'local' ? undefined : status?.servers[hostId]?.serverIcon
   // The complete 32-bit id, including its upper bits, contributes to the palette.
   const id = Number.parseInt(hostId, 16)
   const hash = Math.imul(id ^ (id >>> 16), 0x45d9f3b) >>> 0

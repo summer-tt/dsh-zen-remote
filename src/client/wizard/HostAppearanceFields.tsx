@@ -176,8 +176,7 @@ export function HostAppearanceEditor({ appearance, form, hostId, hostName, title
   const style = { ...current, ...draft }
   const remoteStatus = getRemoteStatusStore()
   const publishedIcon = useSyncExternalStore(remoteStatus.subscribe, () => {
-    const view = remoteStatus.getSnapshot().view
-    return hostId === 'local' ? view?.localServerIcon : view?.servers[hostId]?.serverIcon
+    return remoteStatus.getSnapshot().view?.servers[hostId]?.serverIcon
   })
   const preview = { ...resolveHostStyle(config, hostId), ...(publishedIcon === undefined ? {} : { icon: publishedIcon }) }
   const rowStyle = parseHostAppearance(form.rowUser()[HOST_APPEARANCE_FIELD]).hosts[hostId]
