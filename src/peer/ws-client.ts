@@ -111,6 +111,8 @@ export class WsClient extends EventEmitter {
       host: parsed.hostname,
       port,
       path: `${parsed.pathname}${parsed.search}`,
+      // Node can attach proxyEnv to the global agent under NODE_USE_ENV_PROXY.
+      agent: false,
       headers: {
         host: `${parsed.hostname}:${port}`,
         upgrade: 'websocket',

@@ -49,6 +49,28 @@ function dial(t, server, scheme = 'ws', host = 'localhost', options) {
   return client;
 }
 
+test('peer WebSocket bypasses the Node environment proxy', async (t) => {
+  if (!process.allowedNodeEnvironmentFlags.has('--use-env-proxy')) return t.skip('Node has no environment proxy support');
+  const target = await serverFor(t);
+  const proxy = await serverFor(t);
+  let proxyRequests = 0;
+  target.on('upgrade', upgrade);
+  proxy.on('request', (_req, res) => { proxyRequests++; res.writeHead(502).end(); });
+  proxy.on('upgrade', (_req, socket) => { proxyRequests++; socket.destroy(); });
+  const { spawn } = require('node:child_process');
+  const child = spawn(process.execPath, ['-e', `
+    const { WsClient } = require(process.argv[1]);
+    const ws = new WsClient(process.argv[2], {}, { handshakeTimeoutMs: 2000 });
+    ws.once('open', () => process.exit(0));
+    ws.once('error', () => process.exit(1));
+  `, require.resolve('../lib/peer/ws-client.js'), `ws://127.0.0.1:${target.address().port}/peer/v1/ws`], {
+    env: { ...process.env, NODE_USE_ENV_PROXY: '1', HTTP_PROXY: `http://127.0.0.1:${proxy.address().port}`, http_proxy: '', NO_PROXY: '', no_proxy: '' },
+    stdio: 'ignore',
+  });
+  assert.equal((await once(child, 'exit'))[0], 0);
+  assert.equal(proxyRequests, 0);
+});
+
 test('stalled WS output is bounded while reserving space for control frames', () => {
   const { Writable } = require('node:stream');
   const socket = new Writable({ write(_chunk, _enc, _callback) {} });
@@ -106,20 +128,25 @@ test('WSS rejects an untrusted self-signed certificate', async t => {
 });
 
 test('WSS accepts trusted hostname but rejects trusted certificate for another hostname', async t => {
-  const previous = https.globalAgent.options.ca;
-  https.globalAgent.options.ca = credentials.cert;
-  t.after(() => { https.globalAgent.options.ca = previous; });
   const server = await serverFor(t, true);
   server.on('upgrade', upgrade);
-  const trusted = dial(t, server, 'wss');
-  await once(trusted, 'open');
-  assert.equal(trusted.state, 'open');
-  const mismatch = dial(t, server, 'wss', '127.0.0.1');
-  const outcome = await new Promise(resolve => {
-    mismatch.once('open', () => resolve('open'));
-    mismatch.once('error', error => resolve(error.code));
+  const { spawn } = require('node:child_process');
+  const child = spawn(process.execPath, ['-e', `
+    const { WsClient } = require(process.argv[1]);
+    const check = host => new Promise(resolve => {
+      const client = new WsClient('wss://' + host + ':' + process.argv[2], {}, { handshakeTimeoutMs: 2000 });
+      client.once('open', () => { client.close(); resolve('open'); });
+      client.once('error', failure => resolve(failure.code));
+    });
+    Promise.all([check('localhost'), check('127.0.0.1')]).then(results => {
+      require('node:assert/strict').deepEqual(results, ['open', 'ERR_TLS_CERT_ALTNAME_INVALID']);
+      process.exit(0);
+    });
+  `, require.resolve('../lib/peer/ws-client.js'), String(server.address().port)], {
+    env: { ...process.env, NODE_EXTRA_CA_CERTS: path.join(certDir, 'cert.pem') },
+    stdio: ['ignore', 'ignore', 'inherit'],
   });
-  assert.equal(outcome, 'ERR_TLS_CERT_ALTNAME_INVALID');
+  assert.equal((await once(child, 'exit'))[0], 0);
 });
 
 test('close cancels pending request, emits close once, and never accepts a late upgrade', async t => {
