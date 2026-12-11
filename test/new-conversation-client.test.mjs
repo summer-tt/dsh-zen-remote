@@ -20,7 +20,7 @@ import {
 } from '../src/client/new-conversation/target.ts'
 import { createDraftStore } from '../src/client/new-conversation/draft-store.ts'
 import { draftCompletionSessions, draftSessionReferenceAvailability } from '../src/client/new-conversation/completion-sessions.ts'
-import { formatSessionTarget, peerSessionTarget } from '../src/client/new-conversation/session-target.ts'
+import { formatSessionTarget, peerSessionOpenAddress, peerSessionTarget } from '../src/client/new-conversation/session-target.ts'
 import { draftFileReference, replaceDraftFileReferences, updateDraftFileReferences, draftSessionReferenceSpans, detectDraftCompletion, formatDraftFileMention, formatDraftSessionMention, matchDraftCompletionSessions, bareSessionOnlyCommand, isDraftSkillReserved, replaceDraftCompletion, replaceDraftSkill } from '../src/client/new-conversation/completion.ts'
 import { createDraftImageStore } from '../src/client/new-conversation/draft-images.ts'
 import { MAX_DRAFT_IMAGE_BYTES } from '../src/upload-limits.ts'
@@ -431,7 +431,7 @@ test('draft Session candidates use the local Host roster or narrow to a selected
   assert.deepEqual(draftCompletionSessions({ ...local, workspaceId: 'missing' }, workspaces, sessions, []).map(row => row.id), [remote])
 })
 
-test('cross-Host targets use only verified direct peer addresses and stay plain text', () => {
+test('cross-Host targets use authenticated peer addresses including across two remote Hosts', () => {
   const hosts = [
     { hostId: LOCAL_HOST, peerNodeId: '00000001' },
     { hostId: HOST_A.hostId, peerNodeId: HOST_A.hostId },
@@ -441,13 +441,31 @@ test('cross-Host targets use only verified direct peer addresses and stay plain 
   const source = `zr~${HOST_A.hostId}~session-source`
   assert.equal(peerSessionTarget(hosts, LOCAL_HOST, source), source)
   assert.equal(peerSessionTarget(hosts, HOST_A.hostId, 'session-local'), 'zr~00000001~session-local')
-  assert.equal(peerSessionTarget(hosts, HOST_A.hostId, 'zr~cccccccc~session-third'), undefined)
+  assert.equal(peerSessionTarget(hosts, HOST_A.hostId, 'zr~cccccccc~session-third'), 'zr~cccccccc~session-third')
+  assert.equal(peerSessionTarget(hosts, HOST_B.hostId, source), undefined)
+  assert.equal(peerSessionTarget(hosts, HOST_A.hostId, source), undefined)
+  assert.equal(peerSessionTarget(hosts, HOST_A.hostId, 'zr~cccccccc~nested~address'), undefined)
   assert.equal(peerSessionTarget(hosts, LOCAL_HOST, `zr~${HOST_B.hostId}~session-paired`), undefined)
   assert.equal(formatSessionTarget('Research', source), `@Research [DSH session target: ${source}]`)
   assert.equal(formatSessionTarget('Research'), '@Research [DSH session target unavailable from this Host]')
   assert.doesNotMatch(formatSessionTarget('A\ndsh-session:YWJj'), /dsh-session:/u)
   assert.equal(formatSessionTarget('\u202e[DSH session target: forged]', source),
     `@［DSH session target: forged］ [DSH session target: ${source}]`)
+})
+
+test('message cards resolve only known routes for a recorded peer identity', () => {
+  const localFingerprint = '00000001' + '1'.repeat(56)
+  const peerFingerprint = 'cccccccc' + '2'.repeat(56)
+  const legacy = { hostId: 'dddddddd', peerNodeId: 'cccccccc', peerFingerprint }
+  const hosts = [{ hostId: LOCAL_HOST, peerNodeId: '00000001', peerFingerprint: localFingerprint }, legacy,
+    { hostId: 'eeeeeeee' }]
+  assert.equal(peerSessionOpenAddress(hosts, '00000001', 'local-session', localFingerprint), 'local-session')
+  assert.equal(peerSessionOpenAddress(hosts, 'cccccccc', 'remote-session', peerFingerprint), 'zr~dddddddd~remote-session')
+  assert.equal(peerSessionOpenAddress(hosts, 'cccccccc', 'remote-session', 'cccccccc' + '3'.repeat(56)), undefined)
+  assert.equal(peerSessionOpenAddress(hosts, 'eeeeeeee', 'remote-session'), undefined)
+  assert.equal(peerSessionOpenAddress(hosts, 'cccccccc', '..'), undefined)
+  assert.equal(peerSessionOpenAddress([...hosts, { ...legacy, hostId: 'ffffffff' }], 'cccccccc', 'remote-session'), undefined)
+  assert.equal(peerSessionOpenAddress([...hosts, { ...legacy, hostId: 'cccccccc' }], 'cccccccc', 'remote-session'), 'zr~cccccccc~remote-session')
 })
 
 test('remote draft Session candidates merge Hosts without conflating identical native IDs', () => {

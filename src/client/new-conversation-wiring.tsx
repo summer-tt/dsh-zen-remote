@@ -7,7 +7,7 @@ import { browserDraftStorage, createDraftStore } from './new-conversation/draft-
 import { readRecentTargets, rememberTarget } from './new-conversation/recent-targets.ts'
 import { isDesktopShell } from './compat/desktop.ts'
 import { draftCompletionSessions } from './new-conversation/completion-sessions.ts'
-import { peerSessionTarget } from './new-conversation/session-target.ts'
+import { peerSessionOpenAddress, peerSessionTarget, type SessionTargetHost } from './new-conversation/session-target.ts'
 import { bareSessionOnlyCommand, type DraftFileCandidate } from './new-conversation/completion.ts'
 import { createDraftImageStore, createPendingImageStorage, encodeDraftImage, type DraftImageFailure, type DraftImageFile } from './new-conversation/draft-images.ts'
 import { NativeDraftComposer, NativeDraftTarget, NewConversationPanel, type ModelSelection, type NewConversationView, type SubmitInput, type SubmitResult } from './new-conversation/NewConversationPanel.tsx'
@@ -25,11 +25,9 @@ const HOSTS = '/_dsh/zen-remote/client/session-hosts'
 const HOST = '/_dsh/zen-remote/client/session-host'
 const SESSION_OPEN_TIMEOUT_MS = 15_000
 
-interface HostRow {
-  hostId: string
+interface HostRow extends SessionTargetHost {
   displayName: string
   state: string
-  peerNodeId?: string
   supportsCreateDraft?: true
   supportsCreateDraftImages?: true
   supportsDraftSessionReferences?: true
@@ -516,6 +514,9 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
   }
   ctx.effect(() => ctx.provide('zenSessionTargets', {
     locate: (composerId: string, sessionId: string) => locateSessionTarget(fromVirtual(composerId)?.serverId ?? 'local', sessionId),
+    openAddress: (peerNodeId: string, nativeSessionId: string, peerFingerprint?: string) => directory.getSnapshot().phase === 'ready'
+      ? peerSessionOpenAddress(hosts, peerNodeId, nativeSessionId, peerFingerprint) : undefined,
+    subscribe: (listener: () => void) => directory.subscribe(listener),
     hostLabel: (sessionId: string) => {
       const hostId = fromVirtual(sessionId)?.serverId ?? 'local'
       return hosts.find(row => row.hostId === hostId)?.displayName ?? (hostId === 'local' ? strings().localHost : hostId)

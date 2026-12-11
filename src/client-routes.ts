@@ -76,6 +76,7 @@ export interface SessionHostSummary {
   displayName: string
   state: RelayClient['state']
   peerNodeId?: string
+  peerFingerprint?: string
   supportsCreateDraft?: true
   supportsCreateDraftImages?: true
   supportsDraftSessionReferences?: true
@@ -1363,10 +1364,14 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         }
         if (list) {
           const engine = options.getPeerEngine?.()
-          const peerNodes = new Set(engine?.agentSessionPeers().filter(peer => peer.online).map(peer => peer.nodeId))
+          const peerNodes = new Map(engine?.agentSessionPeers().filter(peer => peer.online).map(peer => [peer.nodeId, peer.peerFingerprint]))
           const localNodeId = engine?.agentSessionIdentity().nodeId
+          const principal = (admission.peer as { principal?: { kind?: unknown } } | null | undefined)?.principal
+          const includeFingerprint = principal?.kind === 'owner' || options.includePeerFingerprints === true
+          const localFingerprint = includeFingerprint ? engine?.agentSessionLocalFingerprint?.() : undefined
           const hosts: SessionHostSummary[] = [{ hostId: 'local', displayName: resolveLang() === 'en' ? 'Local' : '本机', state: 'online',
             ...(localNodeId === undefined ? {} : { peerNodeId: localNodeId }),
+            ...(localFingerprint === undefined ? {} : { peerFingerprint: localFingerprint }),
           }]
           for (const { entryId, serverId, serverName, displayName, client, identityPending } of options.pool?.entries() ?? []) {
             if (serverId === undefined || !/^[0-9a-f]{8}$/u.test(serverId)) continue
@@ -1376,11 +1381,13 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             const pool = options.pool
             const peerNodeId = entryId === serverId && pool?.isVirtual(entryId) === true && identityPending !== true
               && peerNodes.has(entryId) ? entryId : pool === undefined ? undefined : legacySessionPeerId(options, pool, serverId)
+            const peerFingerprint = includeFingerprint && peerNodeId !== undefined ? peerNodes.get(peerNodeId) : undefined
             hosts.push({
               hostId: serverId,
               displayName: serverName ? displayName : serverId,
               state: awaitingHandshake ? 'connecting' : client.state,
               ...(peerNodeId === undefined ? {} : { peerNodeId }),
+              ...(peerFingerprint === undefined ? {} : { peerFingerprint }),
               ...(client.handshakeInfo?.supportsCreateDraft === true ? { supportsCreateDraft: true } : {}),
               ...(client.handshakeInfo?.supportsCreateDraftImages === true ? { supportsCreateDraftImages: true } : {}),
               ...(client.handshakeInfo?.supportsDraftSessionReferences === true ? { supportsDraftSessionReferences: true } : {}),

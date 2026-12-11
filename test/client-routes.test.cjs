@@ -2496,6 +2496,35 @@ test('session-hosts lists local and known paired identities without relay coordi
   assert.equal((await request(blocked.port, { path: registered })).status, 401)
 })
 
+test('session-hosts publishes fingerprints only for the owner and authenticated routes', async (t) => {
+  const localId = '1234abcd'
+  const peerId = 'abcd1234'
+  const legacyId = '1111abcd'
+  const localFingerprint = localId + '1'.repeat(56)
+  const peerFingerprint = peerId + '2'.repeat(56)
+  const peer = makeEntry(peerId, peerId, gwUrl, 'Peer')
+  const legacy = makeEntry('paired', legacyId, gwUrl, 'Ordinary pair')
+  const pool = fakePool([peer, legacy], { isVirtual: id => id === peerId })
+  const getPeerEngine = () => ({
+    agentSessionIdentity: () => ({ nodeId: localId }),
+    agentSessionLocalFingerprint: () => localFingerprint,
+    agentSessionPeers: () => [{ nodeId: peerId, online: true, peerFingerprint }],
+  })
+  let principal
+  const { server, port } = await startClientServer(makeRow(), {
+    pool, getPeerEngine, admit: () => ({ peer: { principal } }),
+  })
+  t.after(() => closeServer(server))
+  const get = async () => JSON.parse((await request(port, { path: routes.CLIENT_SESSION_HOSTS_ROUTE })).body).value
+  assert.deepEqual((await get()).map(row => row.peerFingerprint), [undefined, undefined, undefined])
+  principal = { kind: 'owner' }
+  assert.deepEqual((await get()).map(row => [row.peerNodeId, row.peerFingerprint]), [
+    [localId, localFingerprint], [peerId, peerFingerprint], [undefined, undefined],
+  ])
+  peer.identityPending = true
+  assert.equal((await get())[1].peerNodeId, undefined)
+})
+
 test('session-hosts renews a missing handshake before advertising draft support', async (t) => {
   const entry = makeEntry('e1', 'abcd1234', gwUrl, 'A')
   const handshake = { ...entry.client.handshakeInfo, supportsCreateDraft: true }
