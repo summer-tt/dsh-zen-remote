@@ -120,14 +120,19 @@ async function readResponse(response: Response): Promise<Record<string, unknown>
   return body
 }
 
-export function createAgentSessionsRpc(transport: () => PeerTransport | undefined): {
+export function createAgentSessionsRpc(
+  transport: () => PeerTransport | undefined,
+  capacity = new Set<AbortSignal>(),
+): {
   service: AgentSessionsService
   handlePeerRequest: AgentSessionPeerRequest
-  dispose(): void
+  dispose(): Promise<void>
 } {
   let registration: { handler: AgentSessionHandler } | undefined
   const lifetime = new AbortController()
   const activeRequests = new Set<() => void>()
+  let finishDrain: () => void
+  const drained = new Promise<void>(resolve => { finishDrain = resolve })
 
   const service: AgentSessionsService = {
     supportsCreateWithModel: true,
@@ -180,7 +185,7 @@ export function createAgentSessionsRpc(transport: () => PeerTransport | undefine
     if (req.method !== 'POST') return send(res, 405)
     const current = registration
     if (current === undefined) return send(res, 503)
-    if (activeRequests.size >= MAX_INBOUND_REQUESTS) return send(res, 429)
+    if (capacity.size >= MAX_INBOUND_REQUESTS) return send(res, 429)
     if (res.destroyed) return
     const controller = new AbortController()
     const { signal } = controller
@@ -197,6 +202,7 @@ export function createAgentSessionsRpc(transport: () => PeerTransport | undefine
     const onDispose = () => cancel(503)
     const timer = setTimeout(() => cancel(504), RPC_TIMEOUT_MS)
     timer.unref()
+    capacity.add(signal)
     activeRequests.add(onDispose)
     res.once('close', onClose)
     try {
@@ -226,16 +232,22 @@ export function createAgentSessionsRpc(transport: () => PeerTransport | undefine
       clearTimeout(timer)
       res.off('close', onClose)
       // Keep charging legacy handlers until they settle, even after abort.
+      capacity.delete(signal)
       activeRequests.delete(onDispose)
+      if (lifetime.signal.aborted && !activeRequests.size) finishDrain()
     }
   }
 
   return {
     service, handlePeerRequest,
     dispose() {
+      if (lifetime.signal.aborted) return drained
       registration = undefined
       lifetime.abort()
       for (const cancel of activeRequests) cancel()
+      // A committed message may still be flushing and verifying its receipt.
+      if (!activeRequests.size) finishDrain()
+      return drained
     },
   }
 }

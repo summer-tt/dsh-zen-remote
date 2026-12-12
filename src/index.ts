@@ -246,6 +246,9 @@ export function getPeerEngine(): PeerEngine | undefined {
  */
 let bridgeRegistry: BridgeRegistry | undefined
 
+// A replacement row can start before its predecessor finishes writing receipts.
+const agentSessionCapacity = new Set<AbortSignal>()
+
 /** The live bridge registry, if a plugin row is currently applied. */
 export function getBridgeRegistry(): BridgeRegistry | undefined {
   return bridgeRegistry
@@ -785,7 +788,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   })
   bridgeRegistry = registry
   let peerEngineForAgentSessions: PeerEngine | undefined
-  const agentSessionsRpc = createAgentSessionsRpc(() => peerEngineForAgentSessions)
+  const agentSessionsRpc = createAgentSessionsRpc(() => peerEngineForAgentSessions, agentSessionCapacity)
   try {
     const service: ZenRemoteService = {
       supportsHostLocator: true,
@@ -797,8 +800,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     logWarn('dsh-zen-remote: cannot provide the "zenRemote" service: %s', message(error))
   }
   ctx.effect(() => () => {
-    agentSessionsRpc.dispose()
     if (bridgeRegistry === registry) bridgeRegistry = undefined
+    return agentSessionsRpc.dispose()
   }, 'dsh-zen-remote: plugin bridge registry disposal')
   // Register adapters for installed packages. A plugin's own declaration takes precedence.
   const adapters: NormalizedAdapter[] = []

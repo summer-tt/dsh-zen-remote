@@ -20,15 +20,15 @@ const { createShareStore } = require('../lib/share-store.js')
 const fingerprintOf = identity => createHash('sha256').update(Buffer.from(identity.publicKeyHex, 'hex')).digest('hex')
 const rpcUrl = `http://peer${AGENT_SESSIONS_RPC_PATH}`
 
-function makePair(t, direct) {
-  function makeHost(displayName) {
+function makePair(t, direct, receiverCapacity) {
+  function makeHost(displayName, capacity) {
     const identity = generatePeerIdentity()
     let mux
     const rpc = createAgentSessionsRpc(() => ({
       agentSessionIdentity: () => ({ nodeId: identity.nodeId }),
       agentSessionPeers: () => mux.authenticatedPeers(),
       agentSessionFetch: id => mux.sessionPath(id) !== 'none' ? mux.createFetchForPeer(id) : undefined,
-    }))
+    }), capacity)
     const connect = target => {
       mux = new PeerMux({
         identity,
@@ -44,7 +44,7 @@ function makePair(t, direct) {
     return { identity, displayName, service: rpc.service, dispose: rpc.dispose, connect, get mux() { return mux } }
   }
   const a = makeHost('Alpha')
-  const b = makeHost('Beta')
+  const b = makeHost('Beta', receiverCapacity)
   a.connect(b)
   b.connect(a)
   const start = () => {
@@ -194,6 +194,41 @@ for (const cause of ['disconnect', 'timeout', 'dispose', 'legacy']) {
     assert.deepEqual(await invoke(), { ok: true })
   })
 }
+
+test('reload waits for committed receipts and shares capacity until readback finishes', { timeout: 5000 }, async t => {
+  const capacity = new Set()
+  const old = makePair(t, true, capacity)
+  const next = makePair(t, true, capacity)
+  old.start()
+  next.start()
+  const receipts = []
+  let unblock
+  const readback = new Promise(resolve => { unblock = resolve })
+  t.after(unblock)
+  old.b.service.register(async ({ signal, payload }) => {
+    receipts.push(payload)
+    await once(signal, 'abort')
+    await readback
+    payload.verified = true
+    return { ok: true }
+  })
+  const calls = Promise.all(Array.from({ length: 16 }, (_, id) =>
+    assert.rejects(old.a.service.invoke(old.b.identity.nodeId, 'send', { id }), { code: 'peer-unavailable' })))
+  while (receipts.length < 16) await immediate(undefined, { signal: t.signal })
+  const drained = old.b.dispose()
+  assert.equal(old.b.dispose(), drained)
+  let unloaded = false
+  drained.then(() => { unloaded = true })
+  await calls
+  next.b.service.register(() => ({ ok: true }))
+  const invoke = () => next.a.service.invoke(next.b.identity.nodeId, 'send', {})
+  await assert.rejects(invoke(), { code: 'peer-busy' })
+  assert.equal(unloaded, false)
+  unblock()
+  await drained
+  assert.ok(receipts.every(item => item.verified))
+  assert.deepEqual(await invoke(), { ok: true })
+})
 
 test('disposing the caller resets pending mux requests', { timeout: 3000 }, async t => {
   const { a, b, start } = makePair(t, true)

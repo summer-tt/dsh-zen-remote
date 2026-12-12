@@ -542,7 +542,7 @@ zr-net://<host>[:port]/<networkId>[?tls=0|1][#<joinKey>]
 
 接收端 handler 获得 `peerNodeId`、`peerFingerprint`、`operation` 和 `payload`。身份来自已通过密码学认证的 mux 会话。`peerFingerprint` 是 Ed25519 原始公钥的完整 SHA-256，采用 64 个小写十六进制字符表示。业务插件负责操作授权，应绑定完整指纹。`peers()` 提供已完成认证的节点及其可用状态。普通网关 HTTP 和桌面中继请求无法调用该 handler。会话 RPC 的请求和响应各限 1 MiB，单次调用限 30 秒。
 
-接收端从读取请求体开始计时。对端断开、请求超时或服务销毁时，Zen 会触发本地 `request.signal`（`AbortSignal`）。handler 应尽快停止未提交的工作并结束 Promise，已提交的操作不会自动回滚。接收端最多同时处理 16 个请求，取消后仍在执行的 handler 继续占用名额，直到返回或抛错。信号只在本机传递，兼容旧版 Zen 的插件应使用 `request.signal?.aborted` 检查取消状态。
+接收端从读取请求体开始计时。对端断开、请求超时或服务销毁时，Zen 会触发本地 `request.signal`（`AbortSignal`）。handler 应尽快停止未提交的工作并结束 Promise，已提交的操作不会自动回滚。接收端最多同时处理 16 个请求，取消后仍在执行的 handler 继续占用名额，直到返回或抛错。Zen 卸载时会等待已接纳的 handler 全部结束，业务插件应在返回前完成已提交操作的回执持久化和回读。配置重载时，同一模块的新旧实例共享这 16 个名额。信号只在本机传递，兼容旧版 Zen 的插件应使用 `request.signal?.aborted` 检查取消状态。
 
 在节点本机运行 `dsh-zen-remote peer status --json`，从 `peers[].peerFingerprint` 读取已认证对端的完整指纹。节点仅在公告中出现或身份校验失败时，状态行没有该字段。
 

@@ -34,10 +34,10 @@ interface PeerTransport {
     };
     agentSessionFetch(peerNodeId: string): typeof fetch | undefined;
 }
-export declare function createAgentSessionsRpc(transport: () => PeerTransport | undefined): {
+export declare function createAgentSessionsRpc(transport: () => PeerTransport | undefined, capacity?: Set<AbortSignal>): {
     service: AgentSessionsService;
     handlePeerRequest: AgentSessionPeerRequest;
-    dispose(): void;
+    dispose(): Promise<void>;
 };
 export {};
 //# sourceMappingURL=agent-sessions-rpc.d.ts.map
