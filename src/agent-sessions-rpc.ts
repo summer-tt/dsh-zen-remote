@@ -120,15 +120,30 @@ async function readResponse(response: Response): Promise<Record<string, unknown>
   return body
 }
 
+// The Host owns the budget even when two plugin rows overlap during reload.
+const capacityKey = Symbol('zen.agentSessions.capacity')
+function capacityFor(ctx: object): Set<AbortSignal> {
+  // Use the Host's Context.root symbol without loading a second Cordis copy.
+  const key = (ctx.constructor as { root?: symbol } | undefined)?.root
+  const root: unknown = Reflect.get(ctx, typeof key === 'symbol' ? key : 'root')
+  if (!root || typeof root !== 'object') return new Set()
+  const existing = Object.getOwnPropertyDescriptor(root, capacityKey)
+  if (existing) return existing.value
+  const capacity = new Set<AbortSignal>()
+  Object.defineProperty(root, capacityKey, { value: capacity })
+  return capacity
+}
+
 export function createAgentSessionsRpc(
   transport: () => PeerTransport | undefined,
-  capacity = new Set<AbortSignal>(),
+  ctx?: object,
 ): {
   service: AgentSessionsService
   handlePeerRequest: AgentSessionPeerRequest
   dispose(): Promise<void>
 } {
   let registration: { handler: AgentSessionHandler } | undefined
+  const capacity = ctx ? capacityFor(ctx) : new Set<AbortSignal>()
   const lifetime = new AbortController()
   const activeRequests = new Set<() => void>()
   let finishDrain: () => void

@@ -246,9 +246,6 @@ export function getPeerEngine(): PeerEngine | undefined {
  */
 let bridgeRegistry: BridgeRegistry | undefined
 
-// A replacement row can start before its predecessor finishes writing receipts.
-const agentSessionCapacity = new Set<AbortSignal>()
-
 /** The live bridge registry, if a plugin row is currently applied. */
 export function getBridgeRegistry(): BridgeRegistry | undefined {
   return bridgeRegistry
@@ -788,7 +785,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   })
   bridgeRegistry = registry
   let peerEngineForAgentSessions: PeerEngine | undefined
-  const agentSessionsRpc = createAgentSessionsRpc(() => peerEngineForAgentSessions, agentSessionCapacity)
+  const agentSessionsRpc = createAgentSessionsRpc(() => peerEngineForAgentSessions, ctx)
   try {
     const service: ZenRemoteService = {
       supportsHostLocator: true,

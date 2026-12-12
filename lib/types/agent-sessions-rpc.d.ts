@@ -34,7 +34,7 @@ interface PeerTransport {
     };
     agentSessionFetch(peerNodeId: string): typeof fetch | undefined;
 }
-export declare function createAgentSessionsRpc(transport: () => PeerTransport | undefined, capacity?: Set<AbortSignal>): {
+export declare function createAgentSessionsRpc(transport: () => PeerTransport | undefined, ctx?: object): {
     service: AgentSessionsService;
     handlePeerRequest: AgentSessionPeerRequest;
     dispose(): Promise<void>;
