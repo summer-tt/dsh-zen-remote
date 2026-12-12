@@ -1243,6 +1243,31 @@ test('history cache authorization retries a delayed ready from a superseded shar
   assert.equal((await browser.page(ready.routeEpoch)).ok, true)
 })
 
+test('a parked peer suspends verified history without removing the row and reopens only after handshake', async t => {
+  const service = {}
+  const env = await boot({ shared: ['session-a'], getHistoryWindowService: () => service,
+    invoke: call => call.method === 'page' ? { records: [] } : { items: [] } })
+  const browser = await openHistoryBrowser(t, env)
+  const first = (await routeFramesAtLeast(browser, 1))[0]
+  const { client } = browser
+  client.disconnect()
+  const suspended = (await routeFramesAtLeast(browser, 2))[1]
+  assert.equal(suspended.suspended, true)
+  assert.equal(suspended.continuityEpoch, first.continuityEpoch)
+  assert.equal(client.state, 'offline')
+  assert.equal(client.nextRetryAt, null)
+  assert.equal(client.reconnect(), false)
+  assert.equal(client.networkRestored(), false)
+  await assert.rejects(client.invoke('session', 'prompt', {}), { code: 'offline' })
+  assert.equal(browser.frames.some(frame => frame.event === 'api-session/removed'), false)
+  client.resume()
+  const resumed = (await routeFramesAtLeast(browser, 3))[2]
+  assert.equal(resumed.available, true)
+  assert.equal(resumed.continuityEpoch, first.continuityEpoch)
+  assert.notEqual(resumed.routeEpoch, first.routeEpoch)
+  assert.equal((await browser.page(resumed.routeEpoch)).ok, true)
+})
+
 test('continuity: a transport death of the Zen leg suspends with the same continuityEpoch and the resume keeps it', async (t) => {
   const service = {}
   const env = await boot({

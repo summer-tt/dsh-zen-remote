@@ -31,6 +31,32 @@ const DEVICE_NAME = '/_dsh/zen-remote/relay/v1/device/name'
 
 const HANDSHAKE_OK = () => [200, { ok: true, relayProtocol: 1, serverId: 'abcd1234', serverName: '假服务器', dshVersion: '9.9.9-test', fingerprints: { algo: 'sha256' } }]
 
+test('a late reply from a disconnected peer cannot restore access or invalidate a new handshake', async t => {
+  const old = Promise.withResolvers()
+  const next = Promise.withResolvers()
+  let calls = 0
+  const client = createRelayClient({
+    getServerUrl: () => 'http://peer.invalid', getToken: () => 'fixture',
+    fetchImpl: async () => [Response.json(HANDSHAKE_OK()[1]), old.promise, next.promise][calls++],
+  })
+  t.after(() => client.stop())
+  await client.connect()
+  const original = client.authenticatedCredentialsIdentity
+  const late = client.invoke('session', 'list', {})
+  client.disconnect()
+  assert.equal(client.authenticatedCredentialsIdentity, original)
+  assert.equal(client.historyAdmissionIdentity, undefined)
+  client.resume()
+  await assert.rejects(client.invoke('session', 'prompt', {}), { code: 'offline' })
+  next.resolve(Response.json(HANDSHAKE_OK()[1]))
+  await client.connect()
+  old.resolve(Response.json({ ok: false, code: 'revoked' }, { status: 401 }))
+  await assert.rejects(late, { code: 'offline' })
+  assert.equal(client.state, 'online')
+  assert.equal(client.historyAdmissionIdentity, original)
+  assert.equal(calls, 3)
+})
+
 function sendJson(res, status, body) {
   const bytes = Buffer.from(JSON.stringify(body))
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': String(bytes.length) })

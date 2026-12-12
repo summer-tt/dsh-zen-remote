@@ -244,6 +244,10 @@ export interface RelayClient {
      * ladder (the settings page's 立即重连). Answers whether an attempt was
      * started — the reconnect route turns a false into a 409. */
     reconnect(): boolean;
+    /** Park an authorized peer until the engine confirms a new path. */
+    disconnect(): void;
+    /** Handshake again after the engine authenticates the returning peer. */
+    resume(): void;
     /** ONE lightweight authenticated health probe
      * (`GET /ping`). Never changes `state`; de-duplicated while in flight;
      * resolves false on any refusal. NOT a poller — call it on a real signal. */

@@ -437,7 +437,11 @@ async function setupCapacity(t, { cap = 8, count = 3, gatewayCap = 16, configSou
     getMaxServersSource: () => configSource,
     getPeerNetworkCap: () => readPeerNetwork(stateFile)?.maxPeersFromGateway,
     computeOwnFingerprints: () => ({}),
-    createClient: () => ({ state: 'online', subscribe: () => () => {}, connect: async () => {}, stop() {} }),
+    createClient: () => ({
+      state: 'online', authenticatedCredentialsIdentity: {}, subscribe: () => () => {}, connect: async () => {}, stop() {},
+      disconnect() { this.state = 'offline' },
+      resume() { this.state = 'connecting' },
+    }),
   })
   const mounts = []
   const mountVirtual = pool.mountVirtual
@@ -463,6 +467,64 @@ async function setupCapacity(t, { cap = 8, count = 3, gatewayCap = 16, configSou
   await waitFor(() => engine.status().gatewayState === 'authorized', 'capacity authorized')
   return { engine, pool, peers, mounts, stateFile, send: (value) => upstream.write(wsFrame(value)), setCap: (value) => { localCap = value } }
 }
+
+test('offline before first successful handshake releases capacity and ignores late punch coordinates', async (t) => {
+  const { engine, pool, peers: [first, waiting], send } = await setupCapacity(t, { cap: 1, count: 2, configSource: 'row' })
+  const client = pool.getByEntryId(first.nodeId).client
+  client.state = 'connecting'
+  client.authenticatedCredentialsIdentity = undefined
+  send({ type: 'peer-left', nodeId: first.nodeId, reason: 'offline' })
+  send({ type: 'punch-coordinate', peerNodeId: first.nodeId, publicKeyHex: first.publicKeyHex })
+  send({ type: 'peer-renamed', nodeId: waiting.nodeId, name: 'next' })
+  await waitFor(() => engine.status().peers[0]?.name === 'next', 'waiting peer selected')
+  assert.deepEqual(engine.status().peers.map(p => p.nodeId), [waiting.nodeId])
+  assert.deepEqual(pool.entries().map(e => e.entryId), [waiting.nodeId])
+})
+
+test('offline retains only mounted peers and reserves capacity until revocation, pause, disable or mismatch', async (t) => {
+  for (const reason of ['legacy', 'unknown', 'paused', 'disabled', 'mismatch', 'welcome']) {
+    const { engine, pool, peers, send } = await setupCapacity(t, { cap: 1, count: 3, configSource: 'row' })
+    const [{ nodeId, publicKeyHex }, waiting, unmounted] = peers
+    const client = pool.getByEntryId(nodeId).client
+    send({ type: 'peer-left', nodeId: unmounted.nodeId, reason: 'offline' })
+    send({ type: 'peer-left', nodeId, reason: 'offline' })
+    send({ type: 'peer-left', nodeId, reason: 'offline' })
+    send({ type: 'punch-coordinate', peerNodeId: nodeId, publicKeyHex, connSeq: 2 })
+    send({ type: 'peer-renamed', nodeId, name: 'away' })
+    await waitFor(() => engine.status().peers[0]?.name === 'away', 'processed offline notices')
+    assert.equal(engine.status().peers.length, 2)
+    assert.equal(engine.status().peers[0].state, 'offline')
+    assert.equal(client.state, 'offline')
+    assert.equal(engine.trustPeer(nodeId), false)
+    engine.setNodeDisabled(nodeId, false)
+    engine.refreshMounts()
+    assert.equal(engine.status().peers[0].state, 'offline')
+    assert.deepEqual(pool.entries().map(e => e.entryId), [nodeId])
+    assert.equal(pool.getByEntryId(nodeId).client, client)
+    if (reason === 'legacy') {
+      // A valid announcement alone cannot resume the client before the peer proves its key.
+      send({ type: 'peer-joined', nodeId, publicKeyHex, connSeq: 3 })
+      await waitFor(() => engine.status().peers[0]?.state === 'eligible', 'valid peer announcement accepted')
+      assert.equal(client.state, 'offline')
+      assert.equal(engine.agentSessionFetch(nodeId), undefined)
+    }
+    if (reason === 'disabled') {
+      engine.setNodeDisabled(nodeId, true)
+      engine.setNodeDisabled(nodeId, false)
+    } else if (reason === 'mismatch') {
+      send({ type: 'peer-joined', nodeId, publicKeyHex: generatePeerIdentity().publicKeyHex, connSeq: 3 })
+    } else if (reason === 'welcome') {
+      send({ type: 'welcome', status: 'authorized', peers: [{ nodeId: waiting.nodeId, publicKeyHex: waiting.publicKeyHex }] })
+    } else if (reason === 'paused') {
+      send({ type: 'peer-paused', nodeId })
+    } else {
+      send({ type: 'peer-left', nodeId, ...(reason === 'legacy' ? {} : { reason }) })
+    }
+    await waitFor(() => pool.entries()[0]?.entryId === waiting.nodeId, `released slot on ${reason}`)
+    assert.equal(pool.entries().length, 1)
+    assert.equal(engine.status().peers.find(p => p.nodeId === nodeId)?.state, reason === 'mismatch' ? 'identity-mismatch' : undefined)
+  }
+})
 
 test('welcome capacity > 8 mounts, departure refills, disabling refills, growth/shrink & stop', async (t) => {
   {
@@ -2361,6 +2423,11 @@ async function buildDualEnginePair(t, { directCap = 300, bHandlerReadyInitially 
 
   let fetchAtoB = null
   let fetchBtoA = null
+  const clientA = {
+    state: 'online', authenticatedCredentialsIdentity: {},
+    disconnect() { this.state = 'offline' },
+    resume() { this.state = 'connecting' },
+  }
   const defaultHandlerA = async (req, res) => {
     for await (const _ of req) { /* drain */ }
     res.end('ok-from-a')
@@ -2378,6 +2445,7 @@ async function buildDualEnginePair(t, { directCap = 300, bHandlerReadyInitially 
     recommendedGatewayVersion: () => '0.2.0',
     relayPool: {
       maxServers: () => 8,
+      getByEntryId: (id) => id === identityB.nodeId ? { client: clientA } : undefined,
       mountVirtual: (input) => { fetchAtoB = input.fetchImpl; return { entryId: input.entryId, serverId: input.serverId, serverName: input.serverName, displayName: input.serverName } },
       unmountVirtual: () => true,
       updateVirtualName: () => true,
@@ -2471,11 +2539,46 @@ async function buildDualEnginePair(t, { directCap = 300, bHandlerReadyInitially 
     logsA,
     logsB,
     sendControlTo,
+    clientA,
     getFetchAtoB: () => fetchAtoB,
     getFetchBtoA: () => fetchBtoA,
     enableHandlerB: () => { activeHandlerB = defaultHandlerB },
   }
 }
+
+test('offline tears down the active mux, rejects stale announcements and resumes the same mount after a fresh handshake', async (t) => {
+  const env = await buildDualEnginePair(t, { directCap: 0 })
+  const { engineA, clientA, identityA: a, identityB: b, sendControlTo } = env
+  const mountedFetch = env.getFetchAtoB()
+  const oldAgentFetch = engineA.agentSessionFetch(b.nodeId)
+  const url = 'http://virtual/test'
+  assert.equal(await (await mountedFetch(url)).text(), 'ok-from-b')
+  const joinB = { type: 'peer-joined', nodeId: b.nodeId, publicKeyHex: b.publicKeyHex, lanEndpoints: [endpointOf(env.rawSocketB)] }
+  env.netFilter.dropUdpData = true
+  const interrupted = assert.rejects(mountedFetch(url), /peer session closed/)
+  sendControlTo(a.nodeId, { type: 'peer-left', nodeId: b.nodeId, reason: 'offline' })
+  sendControlTo(a.nodeId, { ...joinB, connSeq: 1 })
+  sendControlTo(a.nodeId, { type: 'peer-renamed', nodeId: b.nodeId, name: 'away' })
+  await waitFor(() => engineA.status().peers[0]?.name === 'away', 'old announcement processed')
+  assert.equal(clientA.state, 'offline')
+  await interrupted
+  env.netFilter.dropUdpData = false
+  const [offline] = engineA.status().peers
+  assert.equal(offline.mounted, true)
+  assert.equal(offline.path, 'none')
+  assert.equal(offline.directRttMs, null)
+  assert.equal(engineA.agentSessionFetch(b.nodeId), undefined)
+  assert.deepEqual(engineA.agentSessionPeers(), [])
+  await assert.rejects(mountedFetch(url), /no peer mux session/)
+  sendControlTo(b.nodeId, { type: 'peer-joined', nodeId: a.nodeId, publicKeyHex: a.publicKeyHex, lanEndpoints: [endpointOf(env.rawSocketA)], connSeq: 2 })
+  sendControlTo(a.nodeId, { ...joinB, connSeq: 2 })
+  await env.stepClock(500)
+  await waitFor(() => clientA.state === 'connecting', 'relay client resumed on authenticated path')
+  assert.equal(env.getFetchAtoB(), mountedFetch)
+  assert.ok(engineA.agentSessionFetch(b.nodeId))
+  await assert.rejects(oldAgentFetch(url), /peer session closed/)
+  assert.equal(await (await mountedFetch(url)).text(), 'ok-from-b')
+})
 
 test('T5: punch-coordinate preserves pluginVersion, re-anchor suppresses demote beacon, and local/peer 30s cooldown prevents ping-pong until expiry', async (t) => {
   const env = await buildDualEnginePair(t, { directCap: 300 })

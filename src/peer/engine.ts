@@ -80,7 +80,7 @@ export type PeerGatewayState =
   | 'incompatible'
   | 'offline'
 
-export type PeerMemberState = 'eligible' | 'identity-mismatch' | 'disabled'
+export type PeerMemberState = 'eligible' | 'identity-mismatch' | 'disabled' | 'offline'
 export type PeerMemberPath = 'lan' | 'p2p' | 'relay' | 'blocked' | 'none'
 /** Why a direct path sits demoted on relay: smoothed RTT over the gateway cap,
  *  the direct path itself failing (unanswered keepalives / stalled ARQ), or the
@@ -231,6 +231,10 @@ interface MemberRec {
   state: PeerMemberState
   path: PeerMemberPath
   mounted: boolean
+  /** 保留挂载的客户端在新 mux 路径认证前保持断开。 */
+  resumePending?: boolean
+  /** agent RPC 的 fetch 只对取得它时的 mux 会话有效。 */
+  sessionEpoch: number
   lastLanEndpoints: string[]
   lastReflexive: string | null
   // ---- T5：直连 RTT 上限策略状态（onDirectLost / 成员移除时清空） ----
@@ -563,6 +567,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   const unmountPeer = (member: MemberRec): void => {
     if (!member.mounted) return
     member.mounted = false
+    member.resumePending = false
     options.relayPool.unmountVirtual(member.nodeId)
   }
 
@@ -601,12 +606,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     return false
   }
 
-  const resetPeerForReanchor = (member: MemberRec, reason: string, resetMux: boolean): void => {
-    punch?.dropPeer(member.nodeId)
-    if (resetMux) {
-      mux?.resetSession(member.nodeId)
-    }
-    member.path = 'relay'
+  const clearPathState = (member: MemberRec): void => {
+    member.path = 'none'
     member.directMode = null
     member.directSmoothedRtt = null
     member.directGoodStreak = 0
@@ -621,6 +622,16 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     member.peerRelayHoldUntil = 0
     member.relayHoldStep = 0
     member.directPromotedAt = 0
+  }
+
+  const resetPeerForReanchor = (member: MemberRec, reason: string, resetMux: boolean): void => {
+    punch?.dropPeer(member.nodeId)
+    if (resetMux) {
+      member.sessionEpoch += 1
+      mux?.resetSession(member.nodeId)
+    }
+    clearPathState(member)
+    member.path = 'relay'
     if (resetMux) {
       mux?.enableRelayPath(member.nodeId)
     } else {
@@ -647,10 +658,16 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     const nodeId = info.nodeId.toLowerCase()
     if (nodeId === identity.nodeId) return
     if (mux === null) return
+    let member = members.get(nodeId)
+    const incomingConnSeq = parseConnSeq(info.connSeq)
+    // 同一条网关连接内代次单调递增。网关重启后以新 welcome 为准。
+    if (member && member.reanchoredAtSelfWsEpoch === selfWsReanchorEpoch && member.lastConnSeq !== null) {
+      if (member.state === 'offline' && (incomingConnSeq === null || incomingConnSeq <= member.lastConnSeq)) return
+      if (incomingConnSeq !== null && incomingConnSeq < member.lastConnSeq) return
+    }
     const selfLanChanged = syncSelfLanKey()
     const net = readPeerNetwork(stateFile)
     const disabled = net?.disabledNodes?.includes(nodeId) === true
-    let member = members.get(nodeId)
     const isNewMember = member === undefined
     const oldLan = member !== undefined ? member.lastLanEndpoints : []
     const oldReflexive = member !== undefined ? member.lastReflexive : null
@@ -665,6 +682,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         state: 'eligible',
         path: 'none',
         mounted: false,
+        sessionEpoch: 0,
         lastLanEndpoints: [],
         lastReflexive: null,
         directMode: null,
@@ -698,7 +716,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         ? info.reflexiveEndpoint
         : null
     }
-    const incomingConnSeq = parseConnSeq(info.connSeq)
     const connSeqChanged = !isNewMember && incomingConnSeq !== null && member.lastConnSeq !== null && incomingConnSeq !== member.lastConnSeq
     if (incomingConnSeq !== null) member.lastConnSeq = incomingConnSeq
     const selfWsEpochChanged = !isNewMember && member.reanchoredAtSelfWsEpoch !== selfWsReanchorEpoch
@@ -727,6 +744,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
     member.publicKeyHex = info.publicKeyHex
     member.state = 'eligible'
+    if (!mux.hasSession(nodeId)) member.sessionEpoch += 1
     mux.ensureSession(nodeId, info.publicKeyHex, member.name)
     mux.setPeerName(nodeId, member.name)
     if (member.mounted) options.relayPool.updateVirtualName(nodeId, member.name)
@@ -792,7 +810,26 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
   }
 
-  /** 对端离线/被暂停/被移除：卸载 + 拆会话 + 忘掉成员（锚点在盘上保留）。 */
+  /** 只有明确的临时离线允许保留已有挂载，仍占一个名额。旧密钥、流和打洞候选全部作废。 */
+  const memberOffline = (member: MemberRec): boolean => {
+    if (member.state === 'offline') return true
+    if (!member.mounted || member.state !== 'eligible') return false
+    const client = options.relayPool.getByEntryId(member.nodeId)?.client
+    // 初次握手尚未成功或凭据已失效的挂载没有已认证身份，不能长期占用名额。
+    if (!client?.authenticatedCredentialsIdentity) return false
+    member.state = 'offline'
+    member.resumePending = true
+    member.lastLanEndpoints = []
+    member.lastReflexive = null
+    clearPathState(member)
+    mux?.dropSession(member.nodeId)
+    punch?.dropPeer(member.nodeId)
+    client.disconnect()
+    schedulePathReport()
+    return true
+  }
+
+  /** 对端被暂停、被移除或离开原因未知：卸载 + 拆会话 + 忘掉成员（锚点在盘上保留）。 */
   const memberGone = (nodeId: string): void => {
     const member = members.get(nodeId.toLowerCase())
     if (member === undefined) return
@@ -1167,7 +1204,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       return
     }
     if (type === 'peer-left') {
-      if (typeof message['nodeId'] === 'string') memberGone(message['nodeId'])
+      if (typeof message['nodeId'] !== 'string') return
+      const member = members.get(message['nodeId'].toLowerCase())
+      if (message['reason'] === 'offline' && member && memberOffline(member)) return
+      memberGone(message['nodeId'])
       refreshMounts()
       return
     }
@@ -1179,6 +1219,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (type === 'punch-coordinate') {
       if (forceRelayFromGateway) return
       if (typeof message['peerNodeId'] !== 'string' || typeof message['publicKeyHex'] !== 'string') return
+      // 打洞坐标只更新在网成员，不能让离线或已撤权的节点重新入网。
+      const member = members.get(message['peerNodeId'].toLowerCase())
+      if (!member || member.state === 'offline') return
       const ver = parseSemver(message['pluginVersion'])?.normalized
       announcePeer({
         nodeId: message['peerNodeId'] as string,
@@ -1430,7 +1473,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   const onDirectReady = (nodeId: string, info: DirectReadyInfo): void => {
     log(`peer engine: direct ready ${nodeId} via ${info.mode} ${info.endpoint} rtt=${info.rttMs}`)
     const member = members.get(nodeId)
-    if (member === undefined) return
+    if (member?.state !== 'eligible') return
     if (forceRelayFromGateway) {
       punch?.dropPeer(nodeId)
       member.path = 'relay'
@@ -1479,7 +1522,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   const onPunchFallback = (nodeId: string): void => {
     log(`peer engine: punch fallback ${nodeId} (window expired)`)
     const member = members.get(nodeId)
-    if (member === undefined) return
+    if (member?.state !== 'eligible') return
     member.path = 'relay'
     applyArqProfile(member, 'relay', true)
     mux?.enableRelayPath(nodeId)
@@ -1635,7 +1678,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
   const onDirectLost = (nodeId: string): void => {
     const member = members.get(nodeId)
-    if (member === undefined) return
+    if (member?.state !== 'eligible') return
     log(`peer engine: direct lost ${nodeId} — relaying`)
     armRelayHold(member)
     member.path = 'relay'
@@ -1752,7 +1795,13 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         }
       },
       onPathChanged: (peerNodeId, path) => {
-        if (path === 'ws' || path === 'udp') {
+        if (path !== 'ws' && path !== 'udp') return
+        const member = members.get(peerNodeId)
+        if (member?.state !== 'eligible') return
+        if (member.resumePending) {
+          member.resumePending = false
+          options.relayPool.getByEntryId(peerNodeId)?.client.resume()
+        } else {
           void options.relayPool.reconnect?.(peerNodeId)
         }
       },
@@ -1945,6 +1994,13 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       const id = nodeId.toLowerCase()
       setPeerNodeDisabled(stateFile, id, disabled)
       const member = members.get(id)
+      if (member?.state === 'offline') {
+        if (disabled) {
+          memberGone(id)
+          refreshMounts()
+        }
+        return
+      }
       if (disabled) {
         if (member !== undefined) {
           member.state = 'disabled'
@@ -1981,7 +2037,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     trustPeer(nodeId) {
       const id = nodeId.toLowerCase()
       const member = members.get(id)
-      if (member === undefined) return false
+      if (member === undefined || member.state === 'offline') return false
       const moved = repinPeerKey(stateFile, id, member.publicKeyHex)
       if (!moved) return false
       // 换锚成功：按一条全新公告放行（挂载 + WS 中转握手 + 重新打洞）。
@@ -2026,7 +2082,16 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     },
 
     agentSessionFetch(nodeId) {
-      return agentSessionOnline(nodeId) ? mux?.createFetchForPeer(nodeId) : undefined
+      const member = members.get(nodeId)
+      if (!member || !mux || !agentSessionOnline(nodeId)) return undefined
+      const epoch = member.sessionEpoch
+      const fetchPeer = mux.createFetchForPeer(nodeId)
+      return (input, init) => {
+        if (members.get(nodeId) !== member || member.sessionEpoch !== epoch || !agentSessionOnline(nodeId)) {
+          return Promise.reject(new Error('peer session closed'))
+        }
+        return fetchPeer(input, init)
+      }
     },
 
     status() {
