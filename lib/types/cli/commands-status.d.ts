@@ -27,9 +27,7 @@ export declare function plainOf(value: unknown): ServerRow | null;
 export declare function stateLabelOf(t: CliTranslator, value: unknown): string;
 export declare function compatLabelOf(t: CliTranslator, value: unknown): string;
 export declare function bridgeLabelOf(t: CliTranslator, value: unknown): string;
-/** The peer gateway admission label (PG-10): the seven engine states
- * translated, an unknown value rendered as-is. Shared with the `peer`
- * command family's own renderings. */
+/** Peer gateway admission labels shared with the `peer` command family. */
 export declare function gatewayStateLabel(t: CliTranslator, value: unknown): string;
 /** The peer connection-path label: 局域网直连 / 直连 / 经网关中转 / 身份异常 /
  * 离线. Unknown values render as 离线, the engine's default verdict. */

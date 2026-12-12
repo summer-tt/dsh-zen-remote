@@ -1,3 +1,4 @@
+import { confirmedAppearanceHost, hostStyleOps, pairedHostStyleOps, readPendingHostAppearances, storePendingHostAppearances } from '../src/client-data/paired-host-appearance.ts'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
@@ -41,7 +42,10 @@ import {
   readAdminBridgeRow,
   togglePluginConsent,
 } from '../src/client-data/plugin-bridge.ts'
-import { BRIDGE_STAMP_PLUGIN } from '../src/client-data/remote-status.ts'
+import { BRIDGE_STAMP_PLUGIN, parseRemoteStatusBody } from '../src/client-data/remote-status.ts'
+import {
+  createHostAppearanceStore, hostDisplayName, visibleSessionHostId, parseHostAppearance, resolveHostStyle,
+} from '../src/client-data/session-host-appearance.ts'
 
 const NOW = 1_700_000_000_000
 
@@ -1417,4 +1421,175 @@ test('resolveRemoteEnvironmentsControl and Presentation keep existing authorizat
     hintParams: { current: '0.2.3-alpha.4', min: '0.2.3-alpha.4' },
     badgeKeys: ['settings.remoteEnvsMinVersionBadge'],
   })
+})
+
+
+test('host appearance keeps ownership and color through roster name and state changes', () => {
+  const sessionId = 'zr~aaaa1111~session-test'
+  const defaults = parseHostAppearance(undefined)
+  const hostId = visibleSessionHostId(defaults, sessionId, 'sidebar')
+  assert.equal(hostId, 'aaaa1111')
+  assert.equal(visibleSessionHostId(defaults, sessionId, 'header'), hostId)
+  assert.equal(visibleSessionHostId(defaults, 'local-session', 'header'), undefined)
+  assert.equal(visibleSessionHostId(defaults, 'local-session', 'sidebar'), 'local')
+  assert.deepEqual(resolveHostStyle(defaults, 'local'), { color: 'gray', icon: 'monitor' })
+  const before = resolveHostStyle(defaults, hostId)
+  assert.equal(before.icon, 'server')
+  assert.notEqual(before.color, 'gray')
+  const roster = parseRemoteStatusBody({ servers: {
+    aaaa1111: { state: 'offline', serverName: 'Studio', displayName: 'Studio-1' },
+    bbbb2222: { state: 'online', serverName: 'Studio', displayName: 'Studio-2' },
+  } }, NOW)
+  assert.equal(hostDisplayName(hostId, roster, 'Local'), 'Studio-1')
+  const renamed = parseRemoteStatusBody({ servers: { aaaa1111: { serverName: 'Lab' } } }, NOW + 1)
+  assert.equal(hostDisplayName(hostId, renamed, 'Local'), 'Lab')
+  assert.equal(hostDisplayName('cccc3333', roster, 'Local'), 'cccc3333')
+  assert.deepEqual(resolveHostStyle(defaults, hostId), before)
+})
+
+test('profile host appearance publishes committed changes and reset on the shared source', async () => {
+  const appearance = createHostAppearanceStore()
+  const { scope, state } = fakeScope()
+  const detach = appearance.attach(scope)
+  const form = new ZenRemoteSettingsForm(scope)
+  try {
+    const snapshots = []
+    const off = appearance.subscribe(() => snapshots.push(appearance.getSnapshot()))
+    const config = { enabled: false, sidebar: false, hosts: {
+      aaaa1111: { color: 'rose', icon: 'cloud' },
+      bbbb2222: { color: 'unknown', icon: 'terminal' },
+      constructor: { color: 'teal' },
+    } }
+    state.snapshot = { ...state.snapshot, value: { sessionHostAppearance: config } }
+    for (const listener of state.listeners) listener()
+    assert.deepEqual(snapshots[0], { enabled: false, sidebar: false, header: true, customColors: [], hosts: {
+      aaaa1111: { color: 'rose', icon: 'cloud' },
+      bbbb2222: { icon: 'terminal' },
+    } })
+    assert.equal(await form.writeHostAppearance({ op: 'unset', path: ['hosts', 'aaaa1111'] }), true)
+    assert.deepEqual(state.mutateCalls, [{
+      ops: [{ op: 'unset', path: ['sessionHostAppearance', 'hosts', 'aaaa1111'] }], expectedRevision: 7,
+    }])
+    state.snapshot = { ...state.snapshot, value: {} }
+    for (const listener of state.listeners) listener()
+    assert.deepEqual(snapshots[1], parseHostAppearance(undefined))
+    off()
+  } finally {
+    form.dispose()
+    detach()
+  }
+})
+
+
+test('sidebar hover shares the sidebar visibility setting and omits blank rows', () => {
+  const sessionId = 'zr~aaaa1111~session-test'
+  const defaults = parseHostAppearance(undefined)
+  assert.equal(visibleSessionHostId(defaults, sessionId, 'sidebar', true), undefined)
+  assert.equal(visibleSessionHostId(defaults, 'local-session', 'sidebar', true), undefined)
+  assert.equal(visibleSessionHostId(defaults, sessionId, 'sidebar', false), 'aaaa1111')
+  assert.equal(visibleSessionHostId(parseHostAppearance({ enabled: false }), sessionId, 'sidebar'), undefined)
+  assert.equal(visibleSessionHostId(parseHostAppearance({ sidebar: false }), sessionId, 'sidebar'), undefined)
+  assert.equal(visibleSessionHostId(parseHostAppearance({ header: false }), sessionId, 'sidebar'), 'aaaa1111')
+})
+
+test('sidebar hover names the owning host and disambiguates older rosters', () => {
+  const status = parseRemoteStatusBody({ serverName: 'First server', servers: {
+    aaaa1111: { state: 'offline', serverName: ' Studio ' },
+    bbbb2222: { state: 'online', serverName: 'Studio' },
+    cccc3333: { state: 'online', serverName: 'Local' },
+    dddd4444: { state: 'offline', displayName: '  ', serverName: '  ' },
+  } }, NOW)
+  assert.equal(hostDisplayName('local', status, 'Local'), 'Local')
+  assert.equal(hostDisplayName('aaaa1111', status, 'Local'), 'Studio (aaaa1111)')
+  assert.equal(hostDisplayName('bbbb2222', status, 'Local'), 'Studio (bbbb2222)')
+  assert.equal(hostDisplayName('cccc3333', status, 'Local'), 'Local (cccc3333)')
+  assert.equal(hostDisplayName('dddd4444', status, 'Local'), 'dddd4444')
+  assert.equal(hostDisplayName('eeee5555', status, 'Local'), 'eeee5555')
+})
+
+
+test('appearance drafts stay tied to the exact confirmed pairing and preserve untouched overrides', async () => {
+  const pending = { entryId: 'entry', pairingId: 'new-device', serverUrl: 'http://example.test', style: { color: 'teal' } }
+  assert.equal(confirmedAppearanceHost(pending, []), undefined)
+  assert.equal(confirmedAppearanceHost(pending, [{ entryId: 'entry', serverId: 'aaaaaaaa', confirmedPairingId: 'earlier-device' }]), undefined)
+  assert.equal(confirmedAppearanceHost(pending, [{ entryId: 'other-entry', serverId: 'bbbbbbbb', confirmedPairingId: 'new-device' }]), undefined)
+  assert.equal(confirmedAppearanceHost(pending, [{ entryId: 'entry', serverId: 'local', confirmedPairingId: 'new-device' }]), undefined)
+  assert.equal(confirmedAppearanceHost(pending, [{ entryId: 'entry', serverId: 'bbbbbbbb', confirmedPairingId: 'new-device' }]), 'bbbbbbbb')
+  const { scope, state } = fakeScope()
+  const form = new ZenRemoteSettingsForm(scope)
+  assert.equal(await form.writeHostAppearanceFields(hostStyleOps('bbbbbbbb', pending.style)), true)
+  assert.deepEqual(state.mutateCalls[0].ops, [{ op: 'set', path: ['sessionHostAppearance', 'hosts', 'bbbbbbbb', 'color'], value: 'teal' }])
+  assert.equal(await form.writeHostAppearanceFields(hostStyleOps('bbbbbbbb', { icon: 'cloud' }, { color: 'teal' })), true)
+  assert.deepEqual(state.mutateCalls[1].ops, [
+    { op: 'unset', path: ['sessionHostAppearance', 'hosts', 'bbbbbbbb', 'color'] },
+    { op: 'set', path: ['sessionHostAppearance', 'hosts', 'bbbbbbbb', 'icon'], value: 'cloud' },
+  ])
+  form.dispose()
+})
+
+test('a cancelled appearance draft is absent and a successful claim can survive reload', t => {
+  const storage = new Map()
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+    removeItem: key => storage.delete(key),
+  } })
+  t.after(() => descriptor === undefined ? Reflect.deleteProperty(globalThis, 'sessionStorage') : Object.defineProperty(globalThis, 'sessionStorage', descriptor))
+  const pending = { entryId: 'entry', pairingId: 'new-device', serverUrl: 'http://example.test', profile: 'web-profile', style: { icon: 'laptop' } }
+  assert.deepEqual(readPendingHostAppearances(), [])
+  storePendingHostAppearances([pending])
+  assert.deepEqual(readPendingHostAppearances(), [pending])
+  const automatic = { ...pending, style: {}, existingHostIds: ['aaaa1111'] }
+  storePendingHostAppearances([pending, automatic])
+  assert.deepEqual(readPendingHostAppearances(), [pending, automatic])
+  assert.equal([...storage.values()][0].includes('token'), false)
+  const rows = [{ entryId: 'entry', serverId: 'bbbbbbbb', confirmedPairingId: 'new-device' }]
+  assert.equal(confirmedAppearanceHost(pending, rows, 'another-profile'), undefined)
+  assert.equal(confirmedAppearanceHost(pending, rows, 'web-profile'), 'bbbbbbbb')
+  storePendingHostAppearances([])
+  assert.deepEqual(readPendingHostAppearances(), [])
+})
+
+
+test('custom host colors use a revision-fenced profile write and canonical deduplication', async () => {
+  const { scope, state } = fakeScope()
+  const form = new ZenRemoteSettingsForm(scope)
+  state.snapshot = { ...state.snapshot, value: { sessionHostAppearance: { customColors: ['#aa2200'] } } }
+  try {
+    assert.equal(await form.addHostAppearanceColor('#AA2200'), true)
+    assert.equal(await form.addHostAppearanceColor('#606875'), true)
+    assert.equal(await form.addHostAppearanceColor('#invalid'), false)
+    assert.equal(await form.addHostAppearanceColor('#BC55FF'), true)
+    assert.deepEqual(state.mutateCalls, [{
+      ops: [{ op: 'set', path: ['sessionHostAppearance', 'customColors'], value: ['#aa2200', '#bc55ff'] }],
+      expectedRevision: 7,
+    }])
+  } finally {
+    form.dispose()
+  }
+})
+
+test('new pairing reserves monitor colors including the local default and keeps cloud history separate', () => {
+  const saved = {
+    hosts: { aaaa1111: { icon: 'cloud', color: 'blue', alias: 'Existing' }, cccc3333: { icon: 'monitor', color: '#16776e' } },
+    allocatedCloudColors: ['#2465a8'],
+    allocatedMonitorColors: ['#744ab2'],
+  }
+  const ops = pairedHostStyleOps('bbbb2222', { alias: ' Office ' }, saved, ['aaaa1111', 'cccc3333'])
+  assert.ok(ops.some(op => op.path.at(-1) === 'icon' && op.value === 'monitor'))
+  assert.ok(!ops.some(op => op.path.at(-1) === 'allocatedCloudColors'))
+  const history = ops.find(op => op.path.at(-1) === 'allocatedMonitorColors').value
+  assert.equal(history.length, 2)
+  assert.equal(history[0], '#744ab2')
+  assert.ok(!['#606875', '#16776e', '#744ab2'].includes(history[1]))
+  assert.ok(ops.some(op => op.path.at(-1) === 'alias' && op.value === 'Office'))
+  assert.deepEqual(pairedHostStyleOps('aaaa1111', { alias: '  ' }, saved, ['aaaa1111']), [])
+  assert.deepEqual(pairedHostStyleOps('aaaa1111', { alias: 'New name' }, saved, ['aaaa1111']), [
+    { op: 'set', path: ['hosts', 'aaaa1111', 'alias'], value: 'New name' },
+  ])
+  assert.deepEqual(pairedHostStyleOps('dddd4444', {}, saved, ['dddd4444']), [])
+  const cloud = pairedHostStyleOps('bbbb2222', { icon: 'cloud' }, saved, [])
+  assert.ok(!cloud.some(op => op.path.at(-1) === 'allocatedMonitorColors'))
+  assert.notEqual(cloud.find(op => op.path.at(-1) === 'allocatedCloudColors').value.at(-1), '#2465a8')
 })

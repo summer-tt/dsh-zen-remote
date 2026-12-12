@@ -4,13 +4,9 @@
  * drawn entirely off the shared remote-status store: lit (brand colour) =
  * the relay is online, grey = the link is down (offline / connecting /
  * incompatible), dim grey = `revoked` / `unpaired` — states of their own
- * (T34-fix): the hover and the click say the precise word, never
- * "reconnecting", because neither recovers without a user action — and
- * yellow = online but the interface fingerprints differ. The native `title`
- * carries the hover prompt; clicking closes the session's remote access from
- * THIS machine behind a `window.confirm` (the backend forwards it to the
- * server as an unshare with reason `client`). While the link is not serving
- * the click only explains itself — there is nothing to reach.
+ * and yellow = online but the interface fingerprints differ. The native
+ * `title` describes the current state. The indicator is read-only because
+ * the Host that owns the session manages its sharing.
  *
  * Renders NOTHING on a local session (the id is not a virtual id), so the
  * two roles' icons never appear at once, and nothing before the store's
@@ -38,6 +34,9 @@ export interface RemoteStatusIconProps extends PropsRuntime<'conversation.sessio
 }
 
 export function RemoteStatusIcon({ sessionId, status, t }: RemoteStatusIconProps) {
+  // The subscription is virtual-id gated (subscribeIfVirtual) — hooks stay
+  // above the render gate; the indicator additionally waits for a remote
+  // session and the store's first answered GET.
   const snap = useSyncExternalStore(
     useCallback(
       (onStoreChange: () => void) => subscribeIfVirtual(status, sessionId, onStoreChange),
@@ -50,33 +49,16 @@ export function RemoteStatusIcon({ sessionId, status, t }: RemoteStatusIconProps
   // several servers paired, A online and B offline light and grey their own
   // sessions independently.
   const description = describeRemoteStatus(snap.view, t, sessionId)
-  const close = (): void => {
-    if (description.state === 'offline') {
-      window.alert(t(snap.view?.peerMode ? 'remoteStatusPeerOfflineClick' : 'remoteStatusOfflineClick'))
-      return
-    }
-    if (description.state === 'revoked' || description.state === 'unpaired') {
-      window.alert(description.hoverText)
-      return
-    }
-    if (!window.confirm(t('remoteStatusUnshareConfirm'))) return
-    void status.unshare(sessionId).then((outcome) => {
-      if (outcome.ok) return
-      if (outcome.code === undefined) window.alert(t('remoteStatusUnshareFail'))
-      else window.alert(t('remoteStatusUnshareFailCode', { code: outcome.code }))
-    })
-  }
   return (
-    <button
-      type="button"
+    <span
+      role="img"
       className="zr-remote-status"
       data-zen-remote="remote-status"
       data-state={description.state}
       title={description.hoverText}
       aria-label={description.hoverText}
-      onClick={close}
     >
       <IconGlobeOutlineRegular size={16} />
-    </button>
+    </span>
   )
 }

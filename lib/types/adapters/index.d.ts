@@ -7,10 +7,8 @@
  * an adapter subdirectory — both pinned by test/adapters-pluggable.test.cjs.
  * Deleting this whole directory leaves the plugin fully working: the wiring
  * parameter defaults to `[]`.
- *
- * PB-11 ships the FRAMEWORK only: the array stays EMPTY, the first real
- * adapter (better-sidebar) arrives with PB-12.
  */
 import type { BridgeAdapter } from './types.js';
+/** Every adapter zen-remote ships, in registration order. */
 export declare const ADAPTERS: readonly BridgeAdapter[];
 //# sourceMappingURL=index.d.ts.map

@@ -3,6 +3,7 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { DEVICE_TOKEN_FIELD, ZenRemoteSettingsForm } from '../../client-data/settings-form.ts'
 import { getSharesStore } from '../../client-data/shares.ts'
+import type { HostAppearanceStore } from '../../client-data/session-host-appearance.ts'
 import { NS, en, zh } from '../locales.ts'
 import { SETTINGS_CSS } from './settings-css.ts'
 import type { SettingsSection } from './SettingsSection.tsx'
@@ -36,7 +37,9 @@ export const SETTINGS_ROW_KEY = 'dsh-zen-remote#dsh-zen-remote'
  * @param section - the block component; a parameter so this module stays
  *   JSX-free and importable under Node's type stripping.
  */
-export function registerSettingsPage(ctx: ClientContext, section: typeof SettingsSection): void {
+export function registerSettingsPage(ctx: ClientContext, section: typeof SettingsSection, appearance: HostAppearanceStore): void {
+  // Dictionaries first: the registration below declares `locale: NS`, and the
+  // phone shell (behind the desktop gate) reads the same namespace.
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-mobile-nav: dictionaries')
 
   ctx.effect(() => {
@@ -49,6 +52,13 @@ export function registerSettingsPage(ctx: ClientContext, section: typeof Setting
 
   ctx.inject(['configForms'], (formsCtx) => {
     const scope = formsCtx.configForms.get(SETTINGS_ENTRY_ID)
+    formsCtx.effect(() => appearance.attach(scope), 'dsh-zen-remote: session host appearance')
+    // The device token's configured flag rides the describe view's secrets
+    // sidecar: the key literal never rides a response, so presence is all
+    // the client learns (same seam as dsh-llm-verifier). A token can be
+    // written or cleared from elsewhere (pairing runs through the same
+    // entry); the scope subscription misses a secrets-only move, so follow
+    // the describe mirror too.
     const describe = formsCtx.configForms.describe()
     const secretConfigured = (): boolean => {
       const namespaces = describe.getSnapshot().view?.namespaces ?? []

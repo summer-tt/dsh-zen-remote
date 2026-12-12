@@ -30,9 +30,10 @@ import type { PeerNatType } from './punch.js';
 import type { PeerVersionSyncEvaluation } from './version-sync.js';
 import type { PeerRevokedNotice } from '../state-store.js';
 import type { RelayPool } from '../relay-pool.js';
+import type { AgentSessionPeer, AgentSessionPeerRequest } from '../agent-sessions-rpc.js';
 import type { RelayEdgeProbe } from './edge-relay.js';
-export type PeerGatewayState = 'unconfigured' | 'connecting' | 'pending-approval' | 'authorized' | 'mismatch' | 'paused' | 'revoked' | 'incompatible' | 'offline';
-export type PeerMemberState = 'eligible' | 'identity-mismatch' | 'disabled';
+export type PeerGatewayState = 'unconfigured' | 'connecting' | 'pending-approval' | 'authorized' | 'mismatch' | 'paused' | 'revoked' | 'replaced' | 'incompatible' | 'offline';
+export type PeerMemberState = 'eligible' | 'identity-mismatch' | 'disabled' | 'offline';
 export type PeerMemberPath = 'lan' | 'p2p' | 'relay' | 'blocked' | 'none';
 export type PeerDirectDemoteReason = 'rtt-cap' | 'path-lost' | 'peer-relay';
 export interface PeerEnginePeerStatus {
@@ -84,6 +85,8 @@ export interface PeerEngineOptions {
     identity: Pick<PeerIdentityKeyPair, 'publicKeyHex' | 'privateKeyHex' | 'nodeId'>;
     relayPool: RelayPool;
     relayHandler: () => ((req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => Promise<void>) | undefined;
+    agentSessionRequest?: AgentSessionPeerRequest;
+    /** 每条入站虚拟请求盖的本机标记密文。 */
     relaySecret: () => string;
     serverName: () => string;
     udpSocket?: DgramSocket;
@@ -165,6 +168,12 @@ export interface PeerEngine {
     };
     offlinePeers?(): readonly PeerOfflineRecord[];
     status(): PeerEngineStatus;
+    agentSessionIdentity(): {
+        nodeId: string;
+    };
+    agentSessionLocalFingerprint(): string;
+    agentSessionPeers(): AgentSessionPeer[];
+    agentSessionFetch(nodeId: string): typeof fetch | undefined;
     stop(): void;
 }
 export interface PeerTuningConfig {

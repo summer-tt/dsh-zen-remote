@@ -1,0 +1,214 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
+
+import { MAX_AGENT_SESSIONS_RPC_BYTES } from './upload-limits.js'
+
+// This path is dispatched only by PeerMux, after the authenticated frame ingress.
+export const AGENT_SESSIONS_RPC_PATH = '/_dsh/zen-remote/relay/v1/agent-sessions'
+const RPC_TIMEOUT_MS = 30_000
+const MAX_INBOUND_REQUESTS = 16
+
+export type AgentSessionOperation = 'create' | 'createWithModel' | 'send' | 'delivery' | 'list'
+
+export interface AuthenticatedPeerIdentity {
+  readonly peerNodeId: string
+  readonly peerFingerprint: string
+}
+
+export interface AgentSessionPeer {
+  readonly nodeId: string
+  readonly displayName: string
+  readonly peerFingerprint: string
+  readonly online: boolean
+}
+
+export type AgentSessionHandler = (request: AuthenticatedPeerIdentity & {
+  operation: AgentSessionOperation
+  payload: unknown
+}) => Record<string, unknown> | Promise<Record<string, unknown>>
+
+export interface AgentSessionsService {
+  readonly supportsCreateWithModel: true
+  register(handler: AgentSessionHandler): () => void
+  invoke(peerNodeId: string, operation: AgentSessionOperation, payload: unknown, signal?: AbortSignal): Promise<Record<string, unknown>>
+  peers(): AgentSessionPeer[]
+  identity(): { nodeId: string } | null
+}
+
+export type AgentSessionPeerRequest = (peer: AuthenticatedPeerIdentity, req: IncomingMessage, res: ServerResponse) => Promise<void>
+
+interface PeerTransport {
+  agentSessionPeers(): AgentSessionPeer[]
+  agentSessionIdentity(): { nodeId: string }
+  agentSessionFetch(peerNodeId: string): typeof fetch | undefined
+}
+
+const transportErrors = {
+  'bad-request': 'Invalid agent session request',
+  'payload-too-large': 'Agent session RPC exceeds the size limit',
+  'peer-offline': 'Peer is offline',
+  'peer-unavailable': 'Peer has no agent session RPC service',
+  'peer-busy': 'Peer agent session RPC is at capacity',
+  'peer-response-invalid': 'Invalid agent session RPC response',
+  'peer-handler-error': 'Peer agent session handler failed',
+  'peer-transport-error': 'Agent session RPC transport failed',
+  'peer-timeout': 'Agent session RPC timed out',
+  'aborted': 'Agent session RPC was aborted',
+} as const
+
+type TransportErrorCode = keyof typeof transportErrors
+
+class TransportError extends Error {
+  constructor(readonly code: TransportErrorCode) {
+    super(transportErrors[code])
+  }
+}
+
+function isOperation(value: unknown): value is AgentSessionOperation {
+  return value === 'create' || value === 'createWithModel' || value === 'send' || value === 'delivery' || value === 'list'
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function send(res: ServerResponse, status: number, body?: string): void {
+  if (res.destroyed) return
+  res.writeHead(status, body === undefined ? {} : { 'content-type': 'application/json' })
+  res.end(body)
+}
+
+async function readRequest(req: IncomingMessage): Promise<Buffer | undefined> {
+  // A mux request has no Node HTTP server deadline of its own.
+  const timer = setTimeout(() => req.destroy(new Error('Agent session request timed out')), RPC_TIMEOUT_MS)
+  timer.unref()
+  const chunks: Buffer[] = []
+  let size = 0
+  try {
+    // An early 413 lets PeerMux reset the remaining upload after the response.
+    for await (const chunk of req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
+      size += chunk.byteLength
+      if (size > MAX_AGENT_SESSIONS_RPC_BYTES) return undefined
+      chunks.push(chunk)
+    }
+    return Buffer.concat(chunks, size)
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function readResponse(response: Response): Promise<Record<string, unknown>> {
+  const reader = response.body?.getReader()
+  if (reader === undefined) throw new TransportError('peer-response-invalid')
+  const chunks: Buffer[] = []
+  let size = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > MAX_AGENT_SESSIONS_RPC_BYTES) {
+        await reader.cancel()
+        throw new TransportError('payload-too-large')
+      }
+      chunks.push(Buffer.from(value))
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  let body: unknown
+  try {
+    body = JSON.parse(Buffer.concat(chunks, size).toString('utf8'))
+  } catch {
+    throw new TransportError('peer-response-invalid')
+  }
+  if (!isObject(body)) throw new TransportError('peer-response-invalid')
+  return body
+}
+
+export function createAgentSessionsRpc(transport: () => PeerTransport | undefined): {
+  service: AgentSessionsService
+  handlePeerRequest: AgentSessionPeerRequest
+  dispose(): void
+} {
+  let registration: { handler: AgentSessionHandler } | undefined
+  let disposed = false
+  let activeRequests = 0
+
+  const service: AgentSessionsService = {
+    supportsCreateWithModel: true,
+    register(handler) {
+      if (disposed) throw new Error('Agent session RPC service was disposed')
+      if (typeof handler !== 'function') throw new TypeError('Agent session RPC handler must be a function')
+      const current = { handler }
+      registration = current
+      return () => { if (registration === current) registration = undefined }
+    },
+    async invoke(peerNodeId, operation, payload, signal) {
+      if (signal?.aborted) throw new TransportError('aborted')
+      if (!isOperation(operation) || payload === undefined) throw new TransportError('bad-request')
+      const fetchPeer = disposed ? undefined : transport()?.agentSessionFetch(peerNodeId)
+      if (fetchPeer === undefined) throw new TransportError('peer-offline')
+      let body: string
+      try {
+        body = JSON.stringify({ operation, payload })
+      } catch {
+        throw new TransportError('bad-request')
+      }
+      if (Buffer.byteLength(body) > MAX_AGENT_SESSIONS_RPC_BYTES) throw new TransportError('payload-too-large')
+      const timeout = AbortSignal.timeout(RPC_TIMEOUT_MS)
+      const requestSignal = signal === undefined ? timeout : AbortSignal.any([timeout, signal])
+      try {
+        const response = await fetchPeer(`http://peer${AGENT_SESSIONS_RPC_PATH}`, {
+          method: 'POST', body, signal: requestSignal,
+        })
+        if (response.status === 200) return await readResponse(response)
+        await response.body?.cancel()
+        if (response.status === 400) throw new TransportError('bad-request')
+        if (response.status === 413) throw new TransportError('payload-too-large')
+        if (response.status === 429) throw new TransportError('peer-busy')
+        if (response.status === 500) throw new TransportError('peer-handler-error')
+        if ([404, 501, 503].includes(response.status)) throw new TransportError('peer-unavailable')
+        throw new TransportError('peer-transport-error')
+      } catch (error) {
+        if (signal?.aborted) throw new TransportError('aborted')
+        if (timeout.aborted) throw new TransportError('peer-timeout')
+        if (error instanceof TransportError) throw error
+        throw new TransportError('peer-transport-error')
+      }
+    },
+    peers: () => disposed ? [] : (transport()?.agentSessionPeers() ?? []),
+    identity: () => disposed ? null : (transport()?.agentSessionIdentity() ?? null),
+  }
+
+  const handlePeerRequest: AgentSessionPeerRequest = async (peer, req, res) => {
+    if (req.method !== 'POST') return send(res, 405)
+    const current = registration
+    if (current === undefined) return send(res, 503)
+    if (activeRequests >= MAX_INBOUND_REQUESTS) return send(res, 429)
+    activeRequests++
+    try {
+      const bytes = await readRequest(req)
+      if (bytes === undefined) return send(res, 413)
+      let body: unknown
+      try {
+        body = JSON.parse(bytes.toString('utf8'))
+      } catch {
+        return send(res, 400)
+      }
+      if (!isObject(body) || !isOperation(body.operation) || !Object.hasOwn(body, 'payload')) return send(res, 400)
+      if (res.destroyed) return
+      if (registration !== current) return send(res, 503)
+      const result = await current.handler({ ...peer, operation: body.operation, payload: body.payload })
+      if (!isObject(result)) return send(res, 500)
+      const encoded = JSON.stringify(result)
+      if (Buffer.byteLength(encoded) > MAX_AGENT_SESSIONS_RPC_BYTES) return send(res, 413)
+      send(res, 200, encoded)
+    } catch {
+      send(res, 500)
+    } finally {
+      activeRequests--
+    }
+  }
+
+  return { service, handlePeerRequest, dispose() { disposed = true; registration = undefined } }
+}

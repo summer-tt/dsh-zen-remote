@@ -64,17 +64,10 @@ test('PB-18: extractBetterSidebarSurface is deterministic and groups synthetic s
 
 // ---- PB-19: the surfaces whitelist — version unlisted, wire surface known ------
 
-test('PB-19: an unlisted version registers through its surface digest; a miss, an unknown digest and the plain two-argument call refuse', async () => {
+test('better-sidebar registers an unlisted version using its declared routes', async () => {
   const core = await importLib('plugin-adapter-core.js')
-  const adaptersMod = await importLib('adapters/index.js')
-  const raw = adaptersMod.ADAPTERS.find((entry) => entry.plugin === 'dsh-better-sidebar')
-  // The literal the adapter pins as the 0.28.1 generation.
-  assert.equal(typeof raw.surfaces['65a0acaeb56f87d9'], 'string', 'the 0.28.1 generation is whitelisted')
-
-  // A hypothetical wire-identical future release: outside `versions`, inside
-  // the surface whitelist → it registers with the INSTALLED version and the
-  // usual route-table digest (version included), so two machines on the same
-  // unlisted release still agree at compareBridges time.
+  const { ADAPTERS } = await importLib('adapters/index.js')
+  const raw = ADAPTERS.find((entry) => entry.plugin === 'dsh-better-sidebar')
   const normalized = core.normalizeAdapter(raw, '0.29.0', { surfaceDigest: '65a0acaeb56f87d9' })
   assert.equal(normalized.declaration.version, '0.29.0')
   assert.equal(normalized.digest, core.adapterDigestOf('dsh-better-sidebar', '0.29.0', normalized.routes))

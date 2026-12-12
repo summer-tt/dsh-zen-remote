@@ -24,11 +24,26 @@
  */
 
 import { controlProjectionChanges } from './merge-streams.js'
+import { fromVirtual } from './virtual-id.js'
 
 export type Accessibility = (sessionId: string) => boolean
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** Project the Host's selectable presets to the fields used by a new-session draft. */
+export function filterDraftAgentPresets(value: unknown) {
+  if (!isPlainObject(value) || !Array.isArray(value.presets)) return { presets: [] }
+  return { presets: value.presets.flatMap((row: unknown) => {
+    if (!isPlainObject(row) || typeof row.id !== 'string' || row.id === '' || row.broken || fromVirtual(row.id) !== undefined) return []
+    return [{
+      id: row.id,
+      isDefault: row.isDefault === true,
+      ...(typeof row.name === 'string' ? { name: row.name } : {}),
+      ...(typeof row.description === 'string' ? { description: row.description } : {}),
+    }]
+  }) }
 }
 
 /** Keep the string ids that pass the check. A non-array is a malformed frame
@@ -418,6 +433,8 @@ export function createForgeStatesState(): ForgeStatesState {
   }
 }
 
+/** Filter mutation results containing a `WorkspaceValue` (`{ workspace }`)
+ * so `workspace.sessionIds` never reveals unshared session ids on the wire. */
 export function filterWorkspaceValueResult(value: unknown, isAccessible: Accessibility): unknown {
   if (!isPlainObject(value) || !isPlainObject(value.workspace)) return value
   return { ...value, workspace: accessibleWorkspace(value.workspace, isAccessible) }

@@ -62,6 +62,7 @@ export interface InstallPluginRouteInterceptOptions {
      * Absent/empty — the pluggable default — means no adapter routes exist
      * and this interception behaves exactly as before. */
     adapters?: readonly NormalizedAdapter[];
+    /** The live installed version for a connection-fetch adapter. */
     /** The session id the browser is CURRENTLY looking at (T62's report,
      * read live per call). A VIRTUAL id means a remote session's panel is
      * the request's origin — the signal an adapter route's `deny` hook uses
@@ -119,6 +120,8 @@ export interface InstallPluginRouteInterceptOptions {
 }
 export interface PluginRouteInterceptHandle {
     uninstall(): void;
+    /** Install after DSH selects an exact Fetch route and admits its owner Peer. */
+    attachConnection(connection: unknown): (() => void) | undefined;
     diagnostics(): PluginRouteInterceptDiagnostics;
 }
 export declare function installPluginRouteIntercept(options: InstallPluginRouteInterceptOptions): PluginRouteInterceptHandle;

@@ -34,6 +34,7 @@
 
 import { createLatestGate } from './settings-form.ts'
 import { fromVirtual, isVirtual } from '../virtual-id.ts'
+import { parseHostIcon, type SelectableHostIcon } from '../host-icons.ts'
 import { zh } from '../client/locales.ts'
 
 export const REMOTE_STATUS_ROUTE = '/_dsh/zen-remote/client/remote-status'
@@ -56,6 +57,9 @@ export interface RemoteServerStatusView {
   state: RemoteStatusState
   versionMismatch: boolean
   serverName: string
+  displayName?: string
+  serverIcon?: SelectableHostIcon
+  /** The plugins whose bridge verdict is bridged RIGHT NOW on THIS server. */
   bridgedPlugins: readonly string[]
 }
 
@@ -63,6 +67,7 @@ export interface RemoteStatusView {
   state: RemoteStatusState
   versionMismatch: boolean
   serverName: string
+  localServerIcon?: SelectableHostIcon
   closed: Readonly<Record<string, RemoteClosedReason>>
   /** The plugins whose bridge verdict is bridged RIGHT NOW (PB-2; sorted
    * server-side). A garbage or missing field degrades to the empty list —
@@ -89,10 +94,13 @@ export interface RemoteStatusSnapshot {
  * default — never a throw into the polling loop. */
 function parseServerStatusEntry(value: unknown): RemoteServerStatusView {
   const record = value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+  const serverIcon = parseHostIcon(record.serverIcon)
   return {
+    ...(serverIcon === undefined ? {} : { serverIcon }),
     state: record.state === 'online' || record.state === 'revoked' || record.state === 'unpaired' ? record.state : 'offline',
     versionMismatch: record.versionMismatch === true,
     serverName: typeof record.serverName === 'string' ? record.serverName : '',
+    ...(typeof record.displayName === 'string' ? { displayName: record.displayName } : {}),
     bridgedPlugins: Array.isArray(record.bridgedPlugins)
       ? record.bridgedPlugins.filter((name): name is string => typeof name === 'string' && name !== '')
       : [],
@@ -121,8 +129,10 @@ export function parseRemoteStatusBody(body: unknown, now: number): RemoteStatusV
       servers[serverId] = parseServerStatusEntry(entry)
     }
   }
+  const localServerIcon = parseHostIcon(record.localServerIcon)
   return {
     ...parseServerStatusEntry(record),
+    ...(localServerIcon === undefined ? {} : { localServerIcon }),
     closed,
     servers,
     ...(record.peerMode === true ? { peerMode: true } : {}),
@@ -220,12 +230,10 @@ export interface RemoteStatusDescription {
   hoverText: string
 }
 
+/** The virtual id selects its server; an unknown id uses the top-level status. */
 export function describeRemoteStatus(
   view: RemoteStatusView | undefined | null,
   t: RemoteStatusFormatter = createZhRemoteStatusFormatter(),
-  /** MS-6: the session on screen — its virtual id picks its OWN server's
-   * entry; omitted (or unanswered by the dict) keeps the pre-MS-6 top-level
-   * read. */
   sessionId?: string,
 ): RemoteStatusDescription {
   const peer = view?.peerMode === true
@@ -244,6 +252,7 @@ export function describeRemoteStatus(
 /** The locale keys `bannerText` needs. */
 export type RemoteBannerTextKey =
   | 'remoteBannerOffline'
+  | 'remoteBannerOfflineDraft'
   | 'remoteBannerRevoked'
   | 'remoteBannerUnpaired'
   | 'remoteBannerPeerOffline'
@@ -258,18 +267,15 @@ export type RemoteBannerFormatter = (key: RemoteBannerTextKey) => string
 /**
  * The composer banner copy for one virtual session (T34): the session's
  * closed reason — if the server closed this session — outranks the
- * link-level lines (offline, T41a-fix2's revoked / unpaired); a merely
- * offline link reads the temporarily-readonly copy, and a revoked token or
- * an unpaired client reads the "not coming back on its own" copy — both
- * stand a banner AND disable the input (the component raises its composer
- * block from whatever this returns), since neither recovers without the
- * settings page. `undefined` when nothing applies (online and not closed):
- * no banner.
+ * link-level lines (offline, revoked or unpaired). The native offline banner
+ * describes draft retention because Core may permit editing and staging. The
+ * legacy dock keeps its existing copy. An open, online session has no banner.
  */
 export function bannerText(
   view: RemoteStatusView | undefined | null,
   sessionId: string,
   t: RemoteBannerFormatter = (key) => zh[key],
+  nativeBanner = false,
 ): string | undefined {
   // The closed map is SESSION-keyed (virtual ids embed their server, so one
   // global dict cannot collide) and outranks every link-level line.
@@ -284,7 +290,7 @@ export function bannerText(
   const peer = view?.peerMode === true
   const status = resolveServerStatusView(view, sessionId)
   if (status !== undefined) {
-    if (status.state === 'offline') return t(peer ? 'remoteBannerPeerOffline' : 'remoteBannerOffline')
+    if (status.state === 'offline') return t(nativeBanner ? 'remoteBannerOfflineDraft' : peer ? 'remoteBannerPeerOffline' : 'remoteBannerOffline')
     // T41a-fix2: a revoked token / an unpaired client is not "reconnecting"
     // — the composer must not sit disabled on a promise no reconnect keeps.
     if (status.state === 'revoked') return t(peer ? 'remoteBannerPeerRevoked' : 'remoteBannerRevoked')
@@ -387,19 +393,14 @@ const NETWORK_HINT_CLIENT_GAP_MS = 3_000
  * never overwrites a newer table), every GET failure fails its own round,
  * the timer is real while visible and gone while hidden, and becoming
  * visible pulls once immediately. `pollMs` exists for tests: the shipped
- * cadence is far too slow to observe. `hintGapMs` exists for the same
- * reason: the shipped hint gap (default 3000) is far too slow to observe.
+ * cadence is far too slow to observe. Without `networkHint` the store sends
+ * no network-restored hints. `hintGapMs` sets their minimum spacing (3s by default).
  */
 export function createRemoteStatusStore(
   fetchImpl: typeof fetch,
   visibility: VisibilitySource = documentVisibility,
   pollMs: number = REMOTE_STATUS_POLL_MS,
-  /** the network-restored hint source. Omitted → no
-   * hint wiring (a host mount, or a test). */
   networkHint?: NetworkHintSource,
-  /** the minimum gap between two client-side hints, ms; default 3000 (the
-   * same anti-storm gap the host enforces). Exists for tests, like
-   * `pollMs`: the shipped gap is far too slow to observe. */
   hintGapMs: number = NETWORK_HINT_CLIENT_GAP_MS,
 ): RemoteStatusStore {
   const gate = createLatestGate()

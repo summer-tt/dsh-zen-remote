@@ -31,6 +31,32 @@ const DEVICE_NAME = '/_dsh/zen-remote/relay/v1/device/name'
 
 const HANDSHAKE_OK = () => [200, { ok: true, relayProtocol: 1, serverId: 'abcd1234', serverName: '假服务器', dshVersion: '9.9.9-test', fingerprints: { algo: 'sha256' } }]
 
+test('a late reply from a disconnected peer cannot restore access or invalidate a new handshake', async t => {
+  const old = Promise.withResolvers()
+  const next = Promise.withResolvers()
+  let calls = 0
+  const client = createRelayClient({
+    getServerUrl: () => 'http://peer.invalid', getToken: () => 'fixture',
+    fetchImpl: async () => [Response.json(HANDSHAKE_OK()[1]), old.promise, next.promise][calls++],
+  })
+  t.after(() => client.stop())
+  await client.connect()
+  const original = client.authenticatedCredentialsIdentity
+  const late = client.invoke('session', 'list', {})
+  client.disconnect()
+  assert.equal(client.authenticatedCredentialsIdentity, original)
+  assert.equal(client.historyAdmissionIdentity, undefined)
+  client.resume()
+  await assert.rejects(client.invoke('session', 'prompt', {}), { code: 'offline' })
+  next.resolve(Response.json(HANDSHAKE_OK()[1]))
+  await client.connect()
+  old.resolve(Response.json({ ok: false, code: 'revoked' }, { status: 401 }))
+  await assert.rejects(late, { code: 'offline' })
+  assert.equal(client.state, 'online')
+  assert.equal(client.historyAdmissionIdentity, original)
+  assert.equal(calls, 3)
+})
+
 function sendJson(res, status, body) {
   const bytes = Buffer.from(JSON.stringify(body))
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': String(bytes.length) })
@@ -350,11 +376,22 @@ test('T23a-fix: the recorded digest tracks exactly the credentials the handshake
   try {
     const { client, setToken } = makeClient(relay.port)
     assert.equal(client.lastHandshakeDigest, undefined, 'no handshake, no digest')
+    assert.equal(client.historyAdmissionIdentity, undefined)
     await client.connect()
+    const original = client.historyAdmissionIdentity
+    assert.ok(original)
+    await client.connect()
+    assert.equal(client.historyAdmissionIdentity, original)
     assert.equal(client.lastHandshakeDigest, relayCredentialsDigest(`http://127.0.0.1:${relay.port}`, 'tok-1'))
     setToken('tok-2')
+    assert.equal(client.historyAdmissionIdentity, undefined, 'the row changed before another handshake')
     await client.connect()
     assert.equal(client.lastHandshakeDigest, relayCredentialsDigest(`http://127.0.0.1:${relay.port}`, 'tok-2'), 'a re-pair re-digests')
+    assert.ok(client.historyAdmissionIdentity)
+    assert.notEqual(client.historyAdmissionIdentity, original)
+    setToken('tok-1')
+    await client.connect()
+    assert.notEqual(client.historyAdmissionIdentity, original, 'restoring credentials does not restore their old identity')
   } finally { await relay.stop() }
 })
 
@@ -1663,7 +1700,7 @@ test('T59 handshake: the server\'s record of this device rides the reply when se
   } finally { await relay.stop() }
 })
 
-test('T59 stream: a ping carrying names updates the handshake and notifies — state unmoved', async () => {
+test('T59 stream: an identity ping updates the handshake and notifies without reconnecting', async () => {
   const relay = await startFakeRelay()
   try {
     const { client } = makeClient(relay.port)
@@ -1674,7 +1711,7 @@ test('T59 stream: a ping carrying names updates the handshake and notifies — s
     // The heartbeat names, as the real server composes them per tick.
     relay.scenario.stream = (req, res) => {
       res.writeHead(200, { 'content-type': 'application/x-ndjson' })
-      res.write('{"type":"ping","serverName":"新服务端名","deviceName":"新设备名"}\n')
+      res.write('{"type":"ping","serverName":"新服务端名","deviceName":"新设备名","serverIcon":"laptop"}\n')
       res.end()
     }
     const iterator = client.openStream('session', 'follow', {})
@@ -1682,6 +1719,7 @@ test('T59 stream: a ping carrying names updates the handshake and notifies — s
     assert.equal(first.done, true, 'the one-shot stream ends after its ping')
     await waitFor(() => client.handshakeInfo.serverName === '新服务端名')
     assert.equal(client.handshakeInfo.deviceName, '新设备名')
+    assert.equal(client.handshakeInfo.serverIcon, 'laptop')
     assert.ok(notifications >= 1, 'the identity change woke the subscribers')
     assert.ok(states.every((s) => s === 'online'), `no state movement — got ${states.join(',')}`)
     assert.equal(client.state, 'online')
@@ -1707,6 +1745,7 @@ test('T59 stream: an old-format bare ping neither errors nor notifies', async ()
     assert.equal(notifications, 0, 'a bare ping carries nothing worth announcing')
     assert.equal(client.state, 'online')
     assert.equal(client.handshakeInfo.serverName, '假服务器')
+    assert.equal('serverIcon' in client.handshakeInfo, false)
   } finally { await relay.stop() }
 })
 
@@ -1799,7 +1838,7 @@ test('T59: a pushed rename outranks the stale stream heartbeat until the server 
   } finally { await relay.stop() }
 })
 
-test('T59: the periodic info refresh re-handshakes while online and folds the fresh names', async () => {
+test('T59: the periodic info refresh folds the current Host identity and device name', async () => {
   const clock = fakeClock()
   const relay = await startFakeRelay()
   try {
@@ -1809,10 +1848,11 @@ test('T59: the periodic info refresh re-handshakes while online and folds the fr
     assert.equal(handshakeBodies(), 1)
     // Advance past INFO_REFRESH_MS: the armed tick fires, one quiet
     // handshake goes out, and the fresh names land.
-    relay.scenario.handshake = () => [200, { ok: true, relayProtocol: 1, serverId: 'abcd1234', serverName: '改名后的服务端', dshVersion: '9.9.9-test', fingerprints: {}, deviceName: '服务端改的名' }]
+    relay.scenario.handshake = () => [200, { ok: true, relayProtocol: 1, serverId: 'abcd1234', serverName: '改名后的服务端', dshVersion: '9.9.9-test', fingerprints: {}, deviceName: '服务端改的名', serverIcon: 'gpu' }]
     clock.advance(30_000)
     await waitFor(() => handshakeBodies() === 2)
     await waitFor(() => client.handshakeInfo.serverName === '改名后的服务端' && client.handshakeInfo.deviceName === '服务端改的名')
+    assert.equal(client.handshakeInfo.serverIcon, 'gpu')
     assert.equal(client.state, 'online', 'the refresh never leaves online')
 
     // And the ladder keeps re-arming while online.
@@ -1820,6 +1860,7 @@ test('T59: the periodic info refresh re-handshakes while online and folds the fr
     clock.advance(30_000)
     await waitFor(() => handshakeBodies() === 3)
     await waitFor(() => client.handshakeInfo.serverName === '再改')
+    assert.equal('serverIcon' in client.handshakeInfo, false, 'a legacy reply has no icon metadata')
   } finally { await relay.stop() }
 })
 

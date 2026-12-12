@@ -25,17 +25,20 @@ test('composer dock lines: every full-width entry claims order 1..4 and gates fl
     ['data-testid="todo-panel"', 1],
     ['data-goal-bar', 2],
     ['data-queue-dock', 3],
+    ['data-offline-outbox', 3],
     ['data-mobile-nav="attach-chips"', 4],
   ]
 
   for (const [marker, order] of FULL_WIDTH) {
     const legacySel = `[data-slot="conversation.input.dock"] > [${marker}]`
     const itemSel = `[data-slot="conversation.input.dock"] > [data-slot-item] > [${marker}]`
-    const head = `${legacySel},\n  ${itemSel} {`
-    const at = composer.indexOf(head)
-    assert.ok(at !== -1, `the dual-gen dock rule for [${marker}] must exist`)
-    const body = composer.slice(at + head.length)
-    const decls = strip(body.slice(0, body.indexOf('\n  }')))
+    const rule = strip(composer).split('}').find(block => {
+      const [selectors, body] = block.split('{')
+      const list = selectors.split(',').map(s => s.trim())
+      return list.includes(legacySel) && list.includes(itemSel) && body?.includes('flex: 1 0 100%')
+    })
+    assert.ok(rule, `the dual-gen dock rule for [${marker}] must exist`)
+    const decls = rule.split('{')[1]
     assert.match(decls, /flex: 1 0 100% !important;/)
     assert.match(decls, new RegExp(`order: ${order} !important;`))
   }
@@ -50,6 +53,39 @@ test('composer dock lines: every full-width entry claims order 1..4 and gates fl
   assert.ok(gate, 'the wrap gate must exist')
   for (const [marker] of FULL_WIDTH) {
     assert.ok(gate[1].includes(marker), `wrap gate missing [${marker}]`)
+  }
+})
+
+test('phone composer removes empty dock spacing and keeps outbox controls clear of chip clipping', async () => {
+  const composer = await getCss()
+  const phone = strip(composer.slice(composer.indexOf('@media (max-width: 767px)'), composer.indexOf('@media (min-width: 768px)')))
+  const dock = '[data-slot="conversation.input.dock"]'
+
+  assert.match(phone, new RegExp(`${ESC(dock)}:empty\\s*\\{[^}]*display: none !important`))
+  assert.match(phone, new RegExp(`${ESC(dock)}:has\\(\\[data-offline-outbox\\]\\)\\s*\\{[^}]*margin-inline: var\\(--dsh-composer-side-clearance`))
+  const outbox = new RegExp(`${ESC(dock)} > \\[data-slot-item\\] > \\[data-offline-outbox\\]\\s*\\{([^}]*)\\}`).exec(phone)
+  assert.ok(outbox)
+  assert.match(outbox[1], /max-width:\s*none\s*!important/)
+  assert.match(outbox[1], /max-height:\s*none\s*!important/)
+  assert.match(outbox[1], /overflow:\s*visible\s*!important/)
+  assert.match(phone, new RegExp(`${ESC(dock)} > \\[data-slot-item\\] > \\[data-offline-outbox\\]\\s*\\{[^}]*border-radius: var\\(--dsw-radius-panel\\) !important`))
+})
+
+test('phone composer groups separate Stop, ContextMeter and primary action without changing old Core', async () => {
+  const composer = strip(await getCss())
+  const trailing = TRAILING
+  const primary = '[data-composer-primary-action]'
+  const stop = `button[class$="_primary"]:not(${primary})`
+  const dualActions = `${stop} ~ ${primary}`
+  for (const [selector, order, margin] of [
+    [`${ROW}:has(> ${trailing} > ${dualActions})::before`, undefined, '0'],
+    [`${ROW} > ${trailing}:has(> ${dualActions}) > ${stop}`, 5, 'auto'],
+    [`${ROW} > ${trailing}:has(> ${dualActions}) > ${primary}`, undefined, '0'],
+  ]) {
+    const rule = new RegExp(`${ESC(selector)}\\s*\\{([^}]*)\\}`).exec(composer)
+    assert.ok(rule, `missing phone layout rule for ${selector}`)
+    if (order !== undefined) assert.match(rule[1], new RegExp(`order:\\s*${order}`))
+    assert.match(rule[1], new RegExp(`margin-left:\\s*${margin}\\b`))
   }
 })
 

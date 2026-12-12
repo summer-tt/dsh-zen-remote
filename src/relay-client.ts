@@ -51,6 +51,7 @@ import { gunzip } from 'node:zlib'
 
 import { compareFingerprints } from './fingerprint.js'
 import type { RelayCompatVerdict } from './fingerprint.js'
+import { parseHostIcon, type SelectableHostIcon } from './host-icons.js'
 import {
   BINARY_ENVELOPE_ENCODING,
   BINARY_ENVELOPE_REQUEST_HEADER,
@@ -215,8 +216,20 @@ export interface RelayHandshake {
   relayProtocol: number
   serverId: string
   serverName: string
+  serverIcon?: SelectableHostIcon
   dshVersion: string
   fingerprints: Record<string, string>
+  /** The target can create a Session and accept the initial message in one operation. */
+  supportsCreateDraft?: true
+  supportsCreateDraftImages?: true
+  supportsDraftSessionReferences?: true
+  supportsDraftModelControls?: true
+  supportsDraftPermissions?: true
+  supportsWorkspaceAdd?: true
+  supportsVerifiedHistoryWindow?: true
+  supportsExpectedPromptTurn?: true
+  queueActionsVersion?: 2
+  supportsAsyncCompact?: true
   /**
    * The SERVER's record of THIS device's name (T59) — what the pairing
    * registered and renames have since made of it. `undefined` from an older
@@ -328,6 +341,10 @@ export interface RelayClient {
    * cached "online" verdict from outliving the credentials it was earned
    * with. */
   readonly lastHandshakeDigest: string | undefined
+  /** Opaque identity of the current credentials after an authenticated handshake, including during reconnect. */
+  readonly authenticatedCredentialsIdentity: object | undefined
+  /** Identity usable for an online history admission attempt. */
+  readonly historyAdmissionIdentity: object | undefined
   /** Epoch ms of the next automatic reconnect, or null while none is
    * scheduled (connected, attempting, or in a state that never reconnects).
    * Rendered by the settings page as "离线，将于 N 秒后重试". */
@@ -364,6 +381,10 @@ export interface RelayClient {
    * ladder (the settings page's 立即重连). Answers whether an attempt was
    * started — the reconnect route turns a false into a 409. */
   reconnect(): boolean
+  /** Park an authorized peer until the engine confirms a new path. */
+  disconnect(): void
+  /** Handshake again after the engine authenticates the returning peer. */
+  resume(): void
 
   /** ONE lightweight authenticated health probe
    * (`GET /ping`). Never changes `state`; de-duplicated while in flight;
@@ -386,7 +407,7 @@ export interface RelayClient {
   stop(): void
   /** One invoke round-trip; resolves with the unwrapped `value`, throws
    * RelayError otherwise. A caller abort surfaces as `RelayError('aborted')`. */
-  invoke(namespace: string, method: string, args: unknown, signal?: AbortSignal): Promise<unknown>
+  invoke(namespace: string, method: string, args: unknown, signal?: AbortSignal, historyEventLeg?: string, historyShareEpoch?: string): Promise<unknown>
   /** Close one session's remote access on the SERVER (T34): the original
    * (non-virtual) session id rides `POST relay/v1/unshare`, the server
    * unshares it with reason `'client'`. Resolves on the success envelope;
@@ -526,6 +547,11 @@ export interface RelayStreamOptions {
   uplink?: AsyncIterable<unknown>
   uplinkWindow?: { maxBytes: number; frameOverheadBytes: number }
   knownCursor?: number
+  /** Server-issued identifier for the authenticated history event stream. */
+  historyEventLeg?: string
+  /** Opt in to relay-internal readiness and share revocations on `$zr/events`. */
+  historyEvents?: true
+  /** Optional per-stream override for the pre-first-frame timeout (used in tests). */
   firstFrameTimeoutMs?: number
 }
 
@@ -721,7 +747,7 @@ type LineVerdict =
   | { kind: 'frame'; frame: unknown }
   | { kind: 'end' }
   | { kind: 'error'; error: RelayError }
-  | { kind: 'info'; serverName?: string; deviceName?: string }
+  | { kind: 'info'; serverName?: string; deviceName?: string; serverIcon?: SelectableHostIcon }
   | { kind: 'uplink'; streamId: string }
 
 function infoString(value: unknown): string | undefined {
@@ -749,10 +775,15 @@ function classifyParsed(parsed: unknown): LineVerdict {
     const reason = typeof detail.reason === 'string' ? detail.reason : undefined
     return { kind: 'error', error: new RelayError(code, message, undefined, reason) }
   }
+  // A heartbeat can carry updated Host identity and the device name.
+  // An old server's bare `{"type":"ping"}` has no metadata.
   if (parsed.type === 'ping') {
     const serverName = infoString(parsed.serverName)
     const deviceName = infoString(parsed.deviceName)
-    if (serverName !== undefined || deviceName !== undefined) return { kind: 'info', serverName, deviceName }
+    const serverIcon = parseHostIcon(parsed.serverIcon)
+    if (serverName !== undefined || deviceName !== undefined || serverIcon !== undefined) {
+      return { kind: 'info', serverName, deviceName, serverIcon }
+    }
   }
   return { kind: 'none' }
 }
@@ -807,13 +838,26 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   )
   const defaultFirstFrameTimeoutMs =
     options.firstFrameTimeoutMs ?? Math.max(requestTimeoutMs, 30_000) + peerRecoveryMarginMs
-  const fetchImpl: typeof fetch = options.fetchImpl ?? ((url, init) => fetch(url, init))
+  const transport: typeof fetch = options.fetchImpl ?? ((url, init) => fetch(url, init))
+  // The peer's path may disappear while a handshake or body read is in flight.
+  // Keep the credentials identity for cached presentation, but never reuse a live request.
+  let path = new AbortController()
+  let needsHandshake = false
+  function checkPath(signal: AbortSignal): void {
+    if (signal.aborted) throw new RelayError('offline', 'peer path disconnected')
+  }
+  const fetchImpl: typeof fetch = (url, init) => {
+    const signal = path.signal
+    checkPath(signal)
+    return transport(url, { ...init, signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal })
+  }
   const clock: RelayClock = options.clock ?? defaultClock
 
   let state: RelayState = 'unpaired'
   let handshakeInfo: RelayHandshake | undefined
   let compat: RelayCompatVerdict | undefined
   let lastHandshakeDigest: string | undefined
+  let historyAdmissionIdentity = {}
   let connectInFlight: Promise<RelayHandshake> | undefined
   let snapshotUnsupported = false
   const previewCache = new PreviewCache()
@@ -867,6 +911,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     if (next === 'unpaired' || next === 'revoked') {
       compat = undefined
       previewCache.clear()
+      historyAdmissionIdentity = {}
     }
     notify()
   }
@@ -886,7 +931,9 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
    * both halves — and the unpaired state is (re)announced, so a row whose
    * address or token was cleared later shows up as unpaired too.
    */
-  function requireCredentials(): { url: string; token: string } {
+  function requireCredentials(handshake = false): { url: string; token: string } {
+    checkPath(path.signal)
+    if (needsHandshake && !handshake) throw new RelayError('offline', 'waiting for peer handshake')
     const creds = currentCredentials()
     if (creds === undefined) {
       setState('unpaired')
@@ -896,6 +943,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     if (credentialsDigest !== undefined && credentialsDigest !== nextDigest) {
       previewCache.clear()
     }
+    if (credentialsDigest !== nextDigest) historyAdmissionIdentity = {}
     credentialsDigest = nextDigest
     return creds
   }
@@ -915,7 +963,10 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   }
 
   function scheduleRetry(): void {
-    if (stopped || retryTimer !== undefined) return
+    // One wait at a time — a second offline entry while a timer is armed
+    // (e.g. a status-route connect failing between two ticks) leaves the
+    // armed timer in charge.
+    if (stopped || path.signal.aborted || retryTimer !== undefined) return
     const base = RETRY_STEPS_MS[Math.min(retryAttempt, RETRY_STEPS_MS.length - 1)]
     const delay = Math.round(base * (1 + clock.random() * RETRY_JITTER))
     retryAttempt += 1
@@ -989,13 +1040,17 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
 
   let infoTimer: unknown | undefined
 
-  /** Fold one heartbeat's names into the stored handshake (T59). */
-  function applyInfoDelta(serverName: string | undefined, deviceName: string | undefined): void {
+  /** Fold one heartbeat's identity fields into the stored handshake. */
+  function applyInfoDelta({ serverName, deviceName, serverIcon }: Extract<LineVerdict, { kind: 'info' }>): void {
     if (handshakeInfo === undefined) return
     const next = { ...handshakeInfo }
     let changed = false
     if (serverName !== undefined && serverName !== next.serverName) {
       next.serverName = serverName
+      changed = true
+    }
+    if (serverIcon !== undefined && serverIcon !== next.serverIcon) {
+      next.serverIcon = serverIcon
       changed = true
     }
     // A locally-pushed rename outranks the stream heartbeat until the server
@@ -1165,17 +1220,14 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     }
     if (stopped || state !== 'online' || credentialsDigest !== digestAtStart) return
     if (!isRecord(payload) || payload.ok !== true || payload.relayProtocol !== RELAY_PROTOCOL) return
-    // T59-fix: NAMES ONLY. serverId / dshVersion / fingerprints belong to the
-    // real handshake (the compat verdict is computed there, on both maps
-    // fresh); a quiet refresh never disturbs them. PB-2 is the one addition:
-    // the plugin bridge table rides along, because a consent change on the
-    // server must reach an otherwise-idle client without a reconnect — and
-    // unlike the compat verdict it is never cached as a conclusion, the
-    // comparison runs live off this map. A refresh answer WITHOUT the field
-    // keeps whatever the real handshake stored.
+    // The refresh updates presentation and live capabilities. The initial
+    // handshake owns serverId, dshVersion and fingerprints. An absent
+    // plugins field keeps the previous table so bridge consent can be
+    // compared live whenever the server publishes it.
     const previous = handshakeInfo
     if (previous === undefined) return
     const serverName = typeof payload.serverName === 'string' ? payload.serverName : previous.serverName
+    const serverIcon = parseHostIcon(payload.serverIcon)
     const serverDeviceName = infoString(payload.deviceName)
     // A push that overlapped this round-trip — STARTED before it (the seq
     // moved by the settle), still IN FLIGHT, or still QUEUED — makes the
@@ -1195,13 +1247,33 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       const incoming = payload.plugins as Record<string, ServerPluginEntry>
       if (canonicalJson(incoming) !== canonicalJson(previous.plugins ?? {})) plugins = incoming
     }
-    let changed = previous.serverName !== serverName
+    let changed = previous.serverName !== serverName || previous.serverIcon !== serverIcon
     if (deviceName !== undefined && deviceName !== previous.deviceName) changed = true
     if (plugins !== previous.plugins) changed = true
+    const supportsVerifiedHistoryWindow = payload.supportsVerifiedHistoryWindow === true ? true : undefined
+    if (supportsVerifiedHistoryWindow !== previous.supportsVerifiedHistoryWindow) changed = true
+    const supportsExpectedPromptTurn = payload.supportsExpectedPromptTurn === true ? true : undefined
+    if (supportsExpectedPromptTurn !== previous.supportsExpectedPromptTurn) changed = true
+    const queueActionsVersion = payload.queueActionsVersion === 2 ? 2 : undefined
+    if (queueActionsVersion !== previous.queueActionsVersion) changed = true
+    const supportsAsyncCompact = payload.supportsAsyncCompact === true ? true : undefined
+    if (supportsAsyncCompact !== previous.supportsAsyncCompact) changed = true
     if (!changed) return
+    const {
+      serverIcon: _previousServerIcon,
+      supportsExpectedPromptTurn: _previousPromptSupport,
+      queueActionsVersion: _previousQueueVersion,
+      supportsAsyncCompact: _previousCompactSupport,
+      ...previousInfo
+    } = previous
     handshakeInfo = {
-      ...previous,
+      ...previousInfo,
+      supportsVerifiedHistoryWindow,
+      ...(supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
+      ...(queueActionsVersion === 2 ? { queueActionsVersion } : {}),
+      ...(supportsAsyncCompact === true ? { supportsAsyncCompact: true } : {}),
       serverName,
+      ...(serverIcon !== undefined ? { serverIcon } : {}),
       ...(deviceName !== undefined ? { deviceName } : {}),
       ...(plugins !== previous.plugins ? { plugins } : {}),
     }
@@ -1358,6 +1430,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     opts: { timeoutMs?: number; timeoutSetsOffline?: boolean; transportSetsOffline?: boolean } = {},
   ): Promise<Record<string, unknown>> {
     const timeoutMs = opts.timeoutMs ?? requestTimeoutMs
+    const requestPath = path.signal
     const timeoutSetsOffline = opts.timeoutSetsOffline ?? true
     const transportSetsOffline = opts.transportSetsOffline ?? true
     const controller = new AbortController()
@@ -1396,8 +1469,10 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       let response: Response
       try {
         response = await fetchImpl(url, { ...init, signal: controller.signal })
+        checkPath(requestPath)
       } catch (error) {
         if (signal?.aborted) throw abortedError()
+        checkPath(requestPath)
         if (timedOut && !timeoutSetsOffline) {
           noteFailure('request-timeout')
           throw new RelayError('request-timeout', `no response within ${activeTimeoutMs} ms`)
@@ -1444,8 +1519,10 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       let payload: unknown
       try {
         payload = await readPayload(response, onProgress, controller.signal)
+        checkPath(requestPath)
       } catch (error) {
         if (signal?.aborted) throw abortedError()
+        checkPath(requestPath)
         if (timedOut && !timeoutSetsOffline) {
           noteFailure('request-timeout')
           throw new RelayError('request-timeout', `no response within ${activeTimeoutMs} ms`)
@@ -1500,7 +1577,8 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     const attempt = (async (): Promise<RelayHandshake> => {
       // Fail before 'connecting' is announced when nothing is configured —
       // an unpaired client must never look like it is trying.
-      const creds = requireCredentials()
+      const attemptPath = path.signal
+      const creds = requireCredentials(true)
       const previous = state
       setState('connecting')
       let payload: Record<string, unknown>
@@ -1517,6 +1595,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         // correction (T23a-fix2): `unpaired` is reserved for "no credentials
         // configured" — this attempt HAD them, so a restored first attempt
         // lands on `offline`, the honest "configured but not reached".
+        checkPath(attemptPath)
         if (state === 'connecting') setState(previous === 'unpaired' ? 'offline' : previous)
         // Whatever the failure was, its code is the diagnostics answer — even
         // when the restore left the state untouched (e.g. an online verdict
@@ -1527,6 +1606,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       }
       // The protocol gate runs BEFORE the online transition: an incompatible
       // server must end `incompatible`, never flicker through online.
+      checkPath(attemptPath)
       if (payload.relayProtocol !== RELAY_PROTOCOL) {
         setState('incompatible')
         lastError = 'incompatible'
@@ -1535,12 +1615,24 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
           `the server speaks relay protocol ${String(payload.relayProtocol)}, this client speaks ${RELAY_PROTOCOL}`,
         )
       }
+      const serverIcon = parseHostIcon(payload.serverIcon)
       handshakeInfo = {
         relayProtocol: RELAY_PROTOCOL,
         serverId: typeof payload.serverId === 'string' ? payload.serverId : '',
         serverName: typeof payload.serverName === 'string' ? payload.serverName : '',
+        ...(serverIcon !== undefined ? { serverIcon } : {}),
         dshVersion: typeof payload.dshVersion === 'string' ? payload.dshVersion : '',
         fingerprints: isRecord(payload.fingerprints) ? (payload.fingerprints as Record<string, string>) : {},
+        ...(payload.supportsCreateDraft === true ? { supportsCreateDraft: true } : {}),
+        ...(payload.supportsCreateDraftImages === true ? { supportsCreateDraftImages: true } : {}),
+        ...(payload.supportsDraftSessionReferences === true ? { supportsDraftSessionReferences: true } : {}),
+        ...(payload.supportsDraftPermissions === true ? { supportsDraftPermissions: true } : {}),
+        ...(payload.supportsDraftModelControls === true ? { supportsDraftModelControls: true } : {}),
+        ...(payload.supportsWorkspaceAdd === true ? { supportsWorkspaceAdd: true } : {}),
+        ...(payload.supportsVerifiedHistoryWindow === true ? { supportsVerifiedHistoryWindow: true } : {}),
+        ...(payload.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
+        ...(payload.queueActionsVersion === 2 ? { queueActionsVersion: 2 } : {}),
+        ...(payload.supportsAsyncCompact === true ? { supportsAsyncCompact: true } : {}),
         // T59: the gateway's record of THIS device's name, when the server
         // speaks the field at all (an older server omits it and the client
         // keeps whatever it had).
@@ -1567,13 +1659,18 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
           own = (await options.computeOwnFingerprints()) ?? {}
         } catch {
         }
+        checkPath(attemptPath)
         compat = compareFingerprints(handshakeInfo.fingerprints, own)
       }
       // Digest of exactly the credentials this handshake used — never the
       // plaintext values (T23a-fix).
+      needsHandshake = false
       lastHandshakeDigest = relayCredentialsDigest(creds.url, creds.token)
       snapshotUnsupported = false
-      setState('online')
+      // A concurrent successful request may have already set the link online.
+      // Listeners still need the confirmed identity from this handshake.
+      if (state === 'online') notify()
+      else setState('online')
       return handshakeInfo
     })()
     connectInFlight = attempt
@@ -1599,7 +1696,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   /** One immediate attempt, ladder reset to the first step (T43). Only an
    * `offline` client has anything to reconnect. */
   function reconnect(): boolean {
-    if (stopped || state !== 'offline') return false
+    if (stopped || path.signal.aborted || state !== 'offline') return false
     cancelRetry()
     void connect().catch(() => {})
     return true
@@ -1651,7 +1748,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   const NETWORK_HINT_MIN_GAP_MS = 3_000
   let lastNetworkHintAt = 0
   function networkRestored(): boolean {
-    if (stopped || state !== 'offline') return false
+    if (stopped || path.signal.aborted || state !== 'offline') return false
     const now = clock.now()
     if (now - lastNetworkHintAt < NETWORK_HINT_MIN_GAP_MS) return false
     lastNetworkHintAt = now
@@ -1676,6 +1773,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     const digest = creds === undefined ? undefined : relayCredentialsDigest(creds.url, creds.token)
     if (digest === credentialsDigest) return
     credentialsDigest = digest
+    historyAdmissionIdentity = {}
     snapshotUnsupported = false
     previewCache.clear()
     // Same invalidation rule as setState's unpaired/revoked branch: a
@@ -1702,6 +1800,22 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     })
   }
 
+  function disconnect(): void {
+    if (stopped || path.signal.aborted || state === 'revoked' || state === 'unpaired') return
+    needsHandshake = true
+    path.abort()
+    connectInFlight = undefined
+    healthProbeInFlight = undefined
+    cancelRetry()
+    setState('offline')
+  }
+
+  function resume(): void {
+    if (stopped || !path.signal.aborted || state !== 'offline') return
+    path = new AbortController()
+    void connect().catch(() => {})
+  }
+
   function stop(): void {
     stopped = true
     previewCache.clear()
@@ -1712,12 +1826,16 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     }
   }
 
-  async function invoke(namespace: string, method: string, args: unknown, signal?: AbortSignal): Promise<unknown> {
+  async function invoke(
+    namespace: string, method: string, args: unknown, signal?: AbortSignal, historyEventLeg?: string, historyShareEpoch?: string,
+  ): Promise<unknown> {
     const creds = requireCredentials()
+    // historyEventLeg authorizes verified reads, staged prompts, and queue edits.
     // One serialization, two uses: the body on the wire and the size the
     // round-trip budget scales with. The timeout deliberately does NOT move
     // the connection state — a slow prompt is a slow call, not a dead link.
-    const bodyJson = JSON.stringify({ namespace, method, args })
+    const bodyJson = JSON.stringify({ namespace, method, args, ...(historyEventLeg !== undefined ? { historyEventLeg } : {}),
+      ...(historyShareEpoch === undefined ? {} : { historyShareEpoch, historyPageVersion: 4 }) })
     const isBinaryMethod = INVOKE_BINARY_RESULT_METHODS.has(`${namespace}/${method}`)
     if (!isBinaryMethod) {
       const payload = await exchange(INVOKE_PATH, bodyJson, signal, true, creds, {
@@ -2274,6 +2392,9 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     options: RelayStreamOptions | undefined,
   ): AsyncGenerator<unknown> {
     if (signal?.aborted) return
+    // Re-checked: the generator body runs at the first next(), so the
+    // credentials may have vanished since openStream validated them.
+    const streamPath = path.signal
     const { url, token } = requireCredentials()
     const controller = new AbortController()
     const onExternalAbort = (): void => {
@@ -2403,10 +2524,9 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         throw verdict.error
       }
       if (verdict.kind === 'info') {
-        // T59: the heartbeat's names, folded in quietly — a state-sparing
-        // notify wakes the interceptor's rename path without any reconnect.
+        // Fold in heartbeat metadata and notify subscribers while staying online.
         // Pings (with or without info) never extend or cancel firstFrameTimer.
-        applyInfoDelta(verdict.serverName, verdict.deviceName)
+        applyInfoDelta(verdict)
       } else if (verdict.kind === 'uplink' && assignedStreamId === undefined) {
         markFirstSemanticFrame()
         // TA-1: the duplex handshake. The FIRST line names the stream;
@@ -2442,6 +2562,8 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
               ...(uplink !== undefined ? { uplink: true } : {}),
               ...(uplink !== undefined && options?.uplinkWindow !== undefined ? { uplinkWindow: options.uplinkWindow } : {}),
               ...(knownCursor !== undefined ? { knownCursor } : {}),
+              ...(options?.historyEventLeg !== undefined ? { historyEventLeg: options.historyEventLeg } : {}),
+              ...(options?.historyEvents === true ? { historyEvents: true } : {}),
             }),
             true,
           ),
@@ -2449,10 +2571,12 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         })
       } catch (error) {
         if (signal?.aborted) return
+        checkPath(streamPath)
         noteFailure('offline')
         setState('offline')
         throw new RelayError('offline', headersTimedOut ? `no response within ${headerTimeoutMs} ms` : messageOf(error))
       }
+      checkPath(streamPath)
       if (!response.ok) {
         // The NDJSON protocol only starts once the stream is allowed — a
         // refusal is the same JSON the invoke route answers, mapped the
@@ -2464,11 +2588,13 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
           payload = await readPayload(response)
         } catch (error) {
           if (signal?.aborted) return
+          checkPath(streamPath)
           if (error instanceof RelayError) throw error
           noteFailure('offline')
           setState('offline')
           throw new RelayError('offline', messageOf(error))
         }
+        checkPath(streamPath)
         throw failureOf(response.status, payload)
       }
       // The 200 itself is a successful response: the link works. Only NOW
@@ -2508,7 +2634,8 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       reader = response.body.getReader()
       while (true) {
         const { done, value } = await reader.read()
-        armIdle()
+        checkPath(streamPath)
+        armIdle() // bytes arrived — any line content refreshes the clock
         if (done) break
         if (value.byteLength === 0) continue
         let pos = 0
@@ -2577,6 +2704,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       }
     } catch (error) {
       if (signal?.aborted) return
+      checkPath(streamPath)
       // TA-1: an uplink refusal outranks the transport noise the abort it
       // caused surfaces as — the caller sees the relay's own error code
       // (`out-of-order`, `uplink-overflow`, …), the actionable one.
@@ -2622,6 +2750,15 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     get lastHandshakeDigest(): string | undefined {
       return lastHandshakeDigest
     },
+    get authenticatedCredentialsIdentity(): object | undefined {
+      const creds = currentCredentials()
+      if (state === 'unpaired' || state === 'revoked' || creds === undefined) return undefined
+      const current = relayCredentialsDigest(creds.url, creds.token)
+      return current === lastHandshakeDigest && current === credentialsDigest ? historyAdmissionIdentity : undefined
+    },
+    get historyAdmissionIdentity(): object | undefined {
+      return state === 'online' ? this.authenticatedCredentialsIdentity : undefined
+    },
     get nextRetryAt(): number | null {
       return nextRetryAt
     },
@@ -2638,6 +2775,11 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     queueDeviceName,
     connect,
     reconnect,
+    disconnect,
+    resume,
+    // the two new surfaces. `probeHealth` is the
+    // authenticated GET /ping health check (never moves `state`);
+    // `networkRestored` is the controlled fast-path (offline-only + 3s gap).
     probeHealth,
     networkRestored,
     credentialsChanged,

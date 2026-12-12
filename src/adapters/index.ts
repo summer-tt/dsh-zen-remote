@@ -7,12 +7,11 @@
  * an adapter subdirectory — both pinned by test/adapters-pluggable.test.cjs.
  * Deleting this whole directory leaves the plugin fully working: the wiring
  * parameter defaults to `[]`.
- *
- * PB-11 ships the FRAMEWORK only: the array stays EMPTY, the first real
- * adapter (better-sidebar) arrives with PB-12.
  */
 
 import type { BridgeAdapter } from './types.js'
 import { dshBetterSidebarAdapter } from './dsh-better-sidebar/index.js'
+import { dshRewindAdapter } from './dsh-rewind-plugin/index.js'
 
-export const ADAPTERS: readonly BridgeAdapter[] = [dshBetterSidebarAdapter]
+/** Every adapter zen-remote ships, in registration order. */
+export const ADAPTERS: readonly BridgeAdapter[] = [dshBetterSidebarAdapter, dshRewindAdapter]

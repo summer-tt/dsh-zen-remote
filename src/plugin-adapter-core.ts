@@ -71,6 +71,8 @@ export interface AdapterRoute {
   maxBody?: number
   stream?: boolean
   upgrade?: boolean
+  /** An exact, buffered POST registered with the authenticated DSH connection service. */
+  transport?: 'connection-fetch'
   locator: AdapterLocator
   local?: boolean
   requiresSurface?: string | readonly string[]
@@ -98,6 +100,7 @@ export interface NormalizedAdapterRoute {
    * the non-matching routes have already been dropped, and a matching one is
    * exactly the route its generation serves. */
   requiresSurface?: string | readonly string[]
+  transport?: AdapterRoute['transport']
   deny?: AdapterRoute['deny']
 }
 
@@ -167,8 +170,7 @@ export interface AdapterHooks {
 }
 
 /** One adapter after validation: the route table, the digest the registry
- * entry carries, the registry-shaped declaration (server-scope routes —
- * an adapter is whole-machine data by definition), and the hooks. */
+ * entry carries, the registry-shaped declaration, and the hooks. */
 export interface NormalizedAdapter {
   plugin: string
   /** The exact versions this adapter was written against; the INSTALLED
@@ -176,11 +178,12 @@ export interface NormalizedAdapter {
    * the adapter's `surfaces` table (PB-19) — or the adapter does not
    * register. */
   versions: readonly string[]
+  installedVersion: string
   routes: NormalizedAdapterRoute[]
   /** The digest of the ROUTE TABLE (locator and match included) — the
    * value the registry entry and the handshake both carry. */
   digest: string
-  /** What went into the registry: version = the INSTALLED version, digest
+  /** What went into the registry: version = the bridge version, digest
    * = {@link digest}, routes = the forwardable (non-local) ones. */
   declaration: NormalizedDeclaration
   hooks: AdapterHooks
@@ -239,32 +242,26 @@ function validateRequiresSurface(value: unknown, index: number): string | readon
 /** Validate one adapter's route table and fold it, together with the
  * INSTALLED plugin version, into the registry-ready form.
  *
- * Route paths follow the cooperative declaration's rules verbatim (plain
- * absolute paths, off the host-owned `/_dsh/` and `/api` prefixes) — an
- * adapter must not be able to reach anything a declaration cannot. The
- * installed version must be listed EXACTLY (`versions` are what the
- * adapter was written against) — with ONE out (PB-19): a version outside
- * the list is admitted anyway when `options.surfaceDigest` — the wiring's
- * extraction of the INSTALLED build's wire surface — is a key of the
- * adapter's `surfaces` table; the registration then carries the installed
- * version with the usual route-table digest, so two machines on the same
- * unlisted-but-surface-identical release still agree. A miss refuses with
- * the digest and the table's size in the message, for the logs.
+ * Raw HTTP routes exclude host-owned prefixes. Internal connection-fetch
+ * adapters may target exact routes under their own plugin API namespace.
  * @throws with a field-naming message on any illegal shape.
  */
 export function normalizeAdapter(input: unknown, installedVersion: string, options?: { surfaceDigest?: string }): NormalizedAdapter {
   if (!isRecord(input)) fail('adapter', 'expected an object')
   for (const key of Object.keys(input)) {
-    if (key !== 'plugin' && key !== 'versions' && key !== 'routes' && key !== 'client' && key !== 'server' && key !== 'surfaces') {
+    if (key !== 'plugin' && key !== 'versions' && key !== 'routes' && key !== 'client' && key !== 'server' && key !== 'surfaces' && key !== 'bridgeVersion') {
       fail(key, 'unknown field (typo guard)')
     }
   }
-  const { plugin, versions, routes } = input
+  const { plugin, versions, routes, bridgeVersion } = input
   if (typeof plugin !== 'string' || plugin === '' || plugin.length > 214 || !PLUGIN_PATTERN.test(plugin)) {
     fail('plugin', `"${String(plugin)}" is not an npm package name`)
   }
   if (!Array.isArray(versions) || versions.length === 0 || versions.some((v) => typeof v !== 'string' || v === '')) {
     fail('versions', 'must be a non-empty array of version strings')
+  }
+  if (bridgeVersion !== undefined && (typeof bridgeVersion !== 'string' || !versions.includes(bridgeVersion))) {
+    fail('bridgeVersion', 'must name one of the explicitly supported versions')
   }
   // The surfaces table is validated whenever present, listed version or not
   // (a malformed credential must not lurk until the one version that needs it).
@@ -275,7 +272,10 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
       if (typeof value !== 'string' || value === '') fail(`surfaces.${key}`, 'the remark must be a non-empty string')
     }
   }
-  if (!versions.includes(installedVersion)) {
+  // Connection-fetch adapters negotiate declared routes across versions.
+  // Only the explicitly listed versions share a legacy bridge identity.
+  const bufferedBridge = bridgeVersion !== undefined && Array.isArray(routes) && routes.every(route => isRecord(route) && route.transport === 'connection-fetch')
+  if (!versions.includes(installedVersion) && !bufferedBridge) {
     const surfaceDigest = options?.surfaceDigest
     const surfaces = input.surfaces as Record<string, string> | undefined
     if (!(surfaceDigest !== undefined && surfaces !== undefined && Object.hasOwn(surfaces, surfaceDigest))) {
@@ -314,7 +314,7 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
     const index = routeIndex
     if (!isRecord(route)) fail(`routes[${index}]`, 'expected an object')
     for (const key of Object.keys(route)) {
-      if (key !== 'path' && key !== 'match' && key !== 'methods' && key !== 'maxBody' && key !== 'stream' && key !== 'upgrade' && key !== 'locator' && key !== 'local' && key !== 'deny' && key !== 'requiresSurface') {
+      if (key !== 'path' && key !== 'match' && key !== 'methods' && key !== 'maxBody' && key !== 'stream' && key !== 'upgrade' && key !== 'locator' && key !== 'local' && key !== 'deny' && key !== 'requiresSurface' && key !== 'transport') {
         fail(`routes[${index}].${key}`, 'unknown field (typo guard)')
       }
     }
@@ -327,11 +327,21 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
         : requiresSurface.includes(installedSurfaceDigest)
       if (!matches) continue
     }
-    const { path, match, methods, maxBody, stream, upgrade, locator, local, deny } = route as unknown as AdapterRoute
+    const { path, match, methods, maxBody, stream, upgrade, transport, locator, local, deny } = route as unknown as AdapterRoute
     if (typeof path !== 'string' || path === '' || !path.startsWith('/') || path.includes('?') || path.includes('#') || path.includes('..') || /\s/u.test(path)) {
       fail(`routes[${index}].path`, `"${String(path)}" must be a plain absolute path`)
     }
-    if (path.startsWith('/_dsh/') || path.startsWith('/api')) {
+    if (transport !== undefined && transport !== 'connection-fetch') {
+      fail(`routes[${index}].transport`, 'must be "connection-fetch" or omitted')
+    }
+    if (transport === 'connection-fetch') {
+      // The npm package may own a shorter HTTP namespace (e.g. a `-plugin`
+      // suffix), but never a built-in API endpoint or another package's path.
+      const namespace = `/api/${plugin.replace(/-plugin$/u, '')}/`
+      if (!/^\/api\/dsh-[a-z0-9-]+\/(?:[a-z0-9-]+\/)*[a-z0-9-]+$/u.test(path) || !path.startsWith(namespace)) {
+        fail(`routes[${index}].path`, 'connection-fetch requires a path in the plugin API namespace')
+      }
+    } else if (path.startsWith('/_dsh/') || path.startsWith('/api')) {
       fail(`routes[${index}].path`, `"${path}" starts with a host-owned prefix (/_dsh/ or /api)`)
     }
     if (match !== 'exact' && match !== 'prefix') fail(`routes[${index}].match`, 'must be "exact" or "prefix"')
@@ -383,6 +393,13 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
     }
     if (local !== undefined && local !== true && local !== false) fail(`routes[${index}].local`, 'must be a boolean')
     const normalizedLocal: boolean = local === true
+    if (transport === 'connection-fetch' && (
+      match !== 'exact' || normalizedMethods.length !== 1 || normalizedMethods[0] !== 'POST' ||
+      normalizedUpgrade || normalizedStream || normalizedLocal || locator.in !== 'json-body' ||
+      !Array.isArray(locator.fields) || locator.fields.length !== 1 || locator.fields[0] !== 'sessionId'
+    )) {
+      fail(`routes[${index}].transport`, 'connection-fetch requires an exact buffered POST with a JSON sessionId')
+    }
     if (deny !== undefined && typeof deny !== 'function') fail(`routes[${index}].deny`, 'must be a function or omitted')
     normalized.push({
       path,
@@ -394,25 +411,25 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
       locator: locator as AdapterLocator,
       local: normalizedLocal,
       ...(requiresSurface !== undefined ? { requiresSurface } : {}),
+      ...(transport === 'connection-fetch' ? { transport } : {}),
       ...(deny !== undefined && typeof deny === 'function' ? { deny: deny as AdapterRoute['deny'] } : {}),
     })
   }
   if (normalized.length === 0) fail('routes', 'no routes apply to the installed build')
   normalized.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
 
-  const digest = adapterDigestOf(plugin, installedVersion, normalized)
-  // The registry entry: server-scope routes only (an adapter is whole-machine
-  // data by definition — the consent wall applies per plugin, default off),
-  // local routes left out (they never forward, so the server half must never
-  // see them).
+  const version = versions.includes(installedVersion) && typeof bridgeVersion === 'string' ? bridgeVersion : installedVersion
+  const digest = adapterDigestOf(plugin, version, normalized)
+  // Existing raw HTTP adapters retain server consent. An authenticated
+  // connection-fetch POST is scoped to the session it names in the body.
   const declaration: NormalizedDeclaration = {
     plugin,
-    version: installedVersion,
+    version,
     routes: normalized
       .filter((route) => !route.local)
       .map((route): NormalizedBridgeRoute => ({
         path: route.path,
-        scope: 'server',
+        scope: route.transport === 'connection-fetch' ? 'session' : 'server',
         sessionParam: 'sessionId',
         stream: route.stream,
         methods: route.methods.length === 1 && route.methods[0] === 'GET' ? undefined : [...route.methods],
@@ -427,6 +444,7 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
         // (the adapter digest always covered route.locator and never
         // covered the declaration routes' shape).
         ...(route.upgrade && route.locator.in !== 'query' ? { locator: route.locator as BridgeLocator } : {}),
+        ...(route.transport === 'connection-fetch' ? { transport: route.transport, locator: route.locator as BridgeLocator } : {}),
       })),
     digest,
   }
@@ -446,7 +464,7 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
       hooks.server = { request: (ctx) => server.request!(ctx) }
     }
   }
-  return { plugin, versions: [...versions] as string[], routes: normalized, digest, declaration, hooks }
+  return { plugin, versions: [...versions] as string[], installedVersion, routes: normalized, digest, declaration, hooks }
 }
 
 /** The digest of one adapter's route table: sha256 over a canonical JSON of
@@ -466,6 +484,7 @@ export function adapterDigestOf(plugin: string, version: string, routes: Normali
       upgrade: route.upgrade,
       locator: route.locator,
       local: route.local,
+      ...(route.transport !== undefined ? { transport: route.transport } : {}),
     })),
   })
   return createHash('sha256').update(canonical, 'utf8').digest('hex').slice(0, 16)
@@ -580,6 +599,11 @@ export function locateAdapterIds(route: NormalizedAdapterRoute, pathname: string
     }
   } else {
     if (isRecord(body)) {
+      if (route.transport === 'connection-fetch') {
+        const value = body.sessionId
+        if (typeof value === 'string' && value !== '') hits.push({ kind: 'json-body', key: 'sessionId', value })
+        return hits
+      }
       for (const field of locator.fields) {
         const value = body[field]
         if (typeof value === 'string' && value !== '') hits.push({ kind: 'json-body', key: field, value })

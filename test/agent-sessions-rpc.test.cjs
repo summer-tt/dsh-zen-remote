@@ -1,0 +1,172 @@
+'use strict'
+
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const { createHash } = require('node:crypto')
+const { once } = require('node:events')
+const { mkdtempSync, rmSync } = require('node:fs')
+const { createServer } = require('node:http')
+const { tmpdir } = require('node:os')
+const { join } = require('node:path')
+const { setImmediate: immediate } = require('node:timers/promises')
+
+const { AGENT_SESSIONS_RPC_PATH, createAgentSessionsRpc } = require('../lib/agent-sessions-rpc.js')
+const { generatePeerIdentity } = require('../lib/peer/crypto.js')
+const { PeerMux } = require('../lib/peer/mux.js')
+const { encodeFrameHeader, PeerFrameType, PEER_FRAME_MAGIC, PEER_FRAME_VERSION } = require('../lib/peer/wire.js')
+const { createRelayHandler } = require('../lib/relay-server.js')
+const { createShareStore } = require('../lib/share-store.js')
+
+const fingerprintOf = identity => createHash('sha256').update(Buffer.from(identity.publicKeyHex, 'hex')).digest('hex')
+const rpcUrl = `http://peer${AGENT_SESSIONS_RPC_PATH}`
+
+function makePair(t, direct) {
+  function makeHost(displayName) {
+    const identity = generatePeerIdentity()
+    let mux
+    const rpc = createAgentSessionsRpc(() => ({
+      agentSessionIdentity: () => ({ nodeId: identity.nodeId }),
+      agentSessionPeers: () => mux.authenticatedPeers(),
+      agentSessionFetch: id => mux.sessionPath(id) !== 'none' ? mux.createFetchForPeer(id) : undefined,
+    }))
+    const connect = target => {
+      mux = new PeerMux({
+        identity,
+        networkId: '0123456789abcdef',
+        relaySecret: () => '',
+        relayHandler: () => undefined,
+        agentSessionRequest: rpc.handlePeerRequest,
+        sendGatewayBinary: bytes => setImmediate(() => target.mux.handleGatewayFrame(bytes)),
+      })
+      mux.ensureSession(target.identity.nodeId, target.identity.publicKeyHex, target.displayName)
+      t.after(() => { mux.close(); rpc.dispose() })
+    }
+    return { identity, displayName, service: rpc.service, connect, get mux() { return mux } }
+  }
+  const a = makeHost('Alpha')
+  const b = makeHost('Beta')
+  a.connect(b)
+  b.connect(a)
+  const start = () => {
+    for (const [host, target] of [[a, b], [b, a]]) {
+      if (direct) {
+        host.mux.setDirectPath(target.identity.nodeId, (frameType, streamId, plaintext, ack) => {
+          // Test boundary: the production punch manager opens and validates these frames.
+          setImmediate(() => target.mux.handleOpenedFrame({ srcNodeId: host.identity.nodeId, frameType, streamId, ack }, plaintext))
+        })
+      } else {
+        host.mux.enableRelayPath(target.identity.nodeId)
+      }
+    }
+  }
+  return { a, b, start }
+}
+
+for (const direct of [false, true]) {
+  test(`agent session RPC is bidirectional via ${direct ? 'authenticated UDP ingress' : 'signed gateway relay handshake'}`, { timeout: 3000 }, async t => {
+    const { a, b, start } = makePair(t, direct)
+    assert.deepEqual(a.service.identity(), { nodeId: a.identity.nodeId })
+    assert.deepEqual(a.service.peers(), [], 'gateway announcement is insufficient to advertise a grant identity')
+    await assert.rejects(a.service.invoke(b.identity.nodeId, 'list', {}), { code: 'peer-offline' })
+    start()
+    while (!a.service.peers()[0]?.online || !b.service.peers()[0]?.online) await immediate(undefined, { signal: t.signal })
+    assert.deepEqual(a.service.peers(), [{ nodeId: b.identity.nodeId, displayName: 'Beta', online: true, peerFingerprint: fingerprintOf(b.identity) }])
+
+    a.service.register(request => ({ ok: true, ...request }))
+    const unregister = b.service.register(request => ({ ok: true, ...request }))
+    const [fromAlpha, fromBeta] = await Promise.all([
+      a.service.invoke(b.identity.nodeId, 'create', { title: '远程会话' }),
+      b.service.invoke(a.identity.nodeId, 'delivery', { messageId: 'receipt-1' }),
+    ])
+    assert.deepEqual(fromAlpha, { ok: true, peerNodeId: a.identity.nodeId, peerFingerprint: fingerprintOf(a.identity), operation: 'create', payload: { title: '远程会话' } })
+    assert.deepEqual(fromBeta, { ok: true, peerNodeId: b.identity.nodeId, peerFingerprint: fingerprintOf(b.identity), operation: 'delivery', payload: { messageId: 'receipt-1' } })
+
+    const model = { provider: 'fixture', model: 'flash', reasoningEffort: 'high' }
+    const requested = await a.service.invoke(b.identity.nodeId, 'createWithModel', { modelSelection: model })
+    assert.deepEqual(requested, { ok: true, peerNodeId: a.identity.nodeId, peerFingerprint: fingerprintOf(a.identity),
+      operation: 'createWithModel', payload: { modelSelection: model } })
+
+    const forged = { peerNodeId: 'badbad00', peerFingerprint: 'f'.repeat(64) }
+    const response = await a.mux.createFetchForPeer(b.identity.nodeId)(rpcUrl, {
+      method: 'POST',
+      headers: { 'x-zen-remote-device': `peer:${forged.peerNodeId}`, 'x-peer-fingerprint': forged.peerFingerprint },
+      body: JSON.stringify({ ...forged, operation: 'list', payload: {} }),
+    })
+    assert.deepEqual(await response.json(), { ok: true, peerNodeId: a.identity.nodeId, peerFingerprint: fingerprintOf(a.identity), operation: 'list', payload: {} })
+
+    const businessFailure = { ok: false, code: 'consent-required', message: 'Peer requires approval' }
+    const unregisterFresh = b.service.register(() => businessFailure)
+    unregister()
+    assert.deepEqual(await a.service.invoke(b.identity.nodeId, 'send', {}), businessFailure)
+    await assert.rejects(a.service.invoke(b.identity.nodeId, 'list', {}, AbortSignal.abort(new Error('sensitive abort reason'))), { code: 'aborted', message: 'Agent session RPC was aborted' })
+    unregisterFresh()
+    await assert.rejects(a.service.invoke(b.identity.nodeId, 'list', {}), { code: 'peer-unavailable' })
+    b.service.register(() => { throw new Error('sensitive handler details') })
+    await assert.rejects(a.service.invoke(b.identity.nodeId, 'list', {}), { code: 'peer-handler-error', message: 'Peer agent session handler failed' })
+  })
+}
+
+test('gateway frames claiming a known peer must pass decryption', { timeout: 3000 }, async t => {
+  const { a, b, start } = makePair(t, false)
+  let called = false
+  b.service.register(() => { called = true; return {} })
+  const forgedFrame = Buffer.concat([
+    encodeFrameHeader({ magic: PEER_FRAME_MAGIC, version: PEER_FRAME_VERSION, frameType: PeerFrameType.DATA,
+      srcNodeId: a.identity.nodeId, dstNodeId: b.identity.nodeId, streamId: 1, seq: 0n, ack: 0 }),
+    Buffer.from(JSON.stringify({ t: 'req', m: 'POST', p: AGENT_SESSIONS_RPC_PATH, h: {} })),
+  ])
+  b.mux.handleGatewayFrame(forgedFrame)
+  assert.deepEqual(b.service.peers(), [])
+  start()
+  while (!b.service.peers()[0]?.online) await immediate(undefined, { signal: t.signal })
+  b.mux.handleGatewayFrame(forgedFrame)
+  await immediate()
+  assert.equal(called, false)
+})
+
+test('agent session RPC bounds the JSON request and cancels a wait after admission', { timeout: 3000 }, async t => {
+  const { a, b, start } = makePair(t, true)
+  start()
+  let entered
+  const admitted = new Promise(resolve => { entered = resolve })
+  let complete
+  const pending = new Promise(resolve => { complete = resolve })
+  t.after(() => complete({ ok: true }))
+  b.service.register(() => { entered(); return pending })
+
+  await assert.rejects(a.service.invoke(b.identity.nodeId, 'send', { text: 'x'.repeat(1024 * 1024) }), { code: 'payload-too-large' })
+  const controller = new AbortController()
+  const result = a.service.invoke(b.identity.nodeId, 'send', { text: 'valid' }, controller.signal)
+  await admitted
+  controller.abort(new Error('sensitive abort reason'))
+  await assert.rejects(result, { code: 'aborted', message: 'Agent session RPC was aborted' })
+  complete({ ok: true })
+  b.service.register(() => ({ ok: true }))
+  assert.deepEqual(await a.service.invoke(b.identity.nodeId, 'list', {}), { ok: true })
+})
+
+test('real HTTP cannot dispatch agent session RPC with anonymous or gateway-stamped headers', { timeout: 3000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'zr-agent-rpc-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const store = createShareStore({ file: join(home, 'shares.json'), idleHours: 48 })
+  const relay = createRelayHandler({
+    secret: 'test-gateway-secret', store,
+    serverInfo: { serverId: '12345678', serverName: () => 'test', dshVersion: 'test', fingerprints: () => ({}) },
+    gateway: {},
+  })
+  const server = createServer(relay)
+  t.after(() => { relay.closeAll(); return new Promise(resolve => server.close(resolve)) })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const url = `http://127.0.0.1:${server.address().port}${AGENT_SESSIONS_RPC_PATH}`
+  const request = { method: 'POST', body: JSON.stringify({ operation: 'list', payload: {} }) }
+  const anonymous = await fetch(url, request)
+  assert.equal(anonymous.status, 401)
+  await anonymous.body.cancel()
+  const stamped = await fetch(url, { ...request, headers: {
+    'x-zen-remote-secret': 'test-gateway-secret', 'x-zen-remote-via': 'gateway', 'x-zen-remote-role': 'desktop-client',
+    'x-zen-remote-device': 'peer:12345678', 'x-peer-fingerprint': '1'.repeat(64),
+  } })
+  assert.equal(stamped.status, 404)
+  await stamped.body.cancel()
+})

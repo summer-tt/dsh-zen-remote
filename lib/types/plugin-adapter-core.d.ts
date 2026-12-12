@@ -70,6 +70,8 @@ export interface AdapterRoute {
     maxBody?: number;
     stream?: boolean;
     upgrade?: boolean;
+    /** An exact, buffered POST registered with the authenticated DSH connection service. */
+    transport?: 'connection-fetch';
     locator: AdapterLocator;
     local?: boolean;
     requiresSurface?: string | readonly string[];
@@ -101,6 +103,7 @@ export interface NormalizedAdapterRoute {
      * the non-matching routes have already been dropped, and a matching one is
      * exactly the route its generation serves. */
     requiresSurface?: string | readonly string[];
+    transport?: AdapterRoute['transport'];
     deny?: AdapterRoute['deny'];
 }
 /** The two hook faces an adapter may implement (both optional — an adapter
@@ -171,8 +174,7 @@ export interface AdapterHooks {
     };
 }
 /** One adapter after validation: the route table, the digest the registry
- * entry carries, the registry-shaped declaration (server-scope routes —
- * an adapter is whole-machine data by definition), and the hooks. */
+ * entry carries, the registry-shaped declaration, and the hooks. */
 export interface NormalizedAdapter {
     plugin: string;
     /** The exact versions this adapter was written against; the INSTALLED
@@ -180,11 +182,12 @@ export interface NormalizedAdapter {
      * the adapter's `surfaces` table (PB-19) — or the adapter does not
      * register. */
     versions: readonly string[];
+    installedVersion: string;
     routes: NormalizedAdapterRoute[];
     /** The digest of the ROUTE TABLE (locator and match included) — the
      * value the registry entry and the handshake both carry. */
     digest: string;
-    /** What went into the registry: version = the INSTALLED version, digest
+    /** What went into the registry: version = the bridge version, digest
      * = {@link digest}, routes = the forwardable (non-local) ones. */
     declaration: NormalizedDeclaration;
     hooks: AdapterHooks;
@@ -198,17 +201,8 @@ export declare const MAX_ADAPTER_BODY_BYTES: number;
 /** Validate one adapter's route table and fold it, together with the
  * INSTALLED plugin version, into the registry-ready form.
  *
- * Route paths follow the cooperative declaration's rules verbatim (plain
- * absolute paths, off the host-owned `/_dsh/` and `/api` prefixes) — an
- * adapter must not be able to reach anything a declaration cannot. The
- * installed version must be listed EXACTLY (`versions` are what the
- * adapter was written against) — with ONE out (PB-19): a version outside
- * the list is admitted anyway when `options.surfaceDigest` — the wiring's
- * extraction of the INSTALLED build's wire surface — is a key of the
- * adapter's `surfaces` table; the registration then carries the installed
- * version with the usual route-table digest, so two machines on the same
- * unlisted-but-surface-identical release still agree. A miss refuses with
- * the digest and the table's size in the message, for the logs.
+ * Raw HTTP routes exclude host-owned prefixes. Internal connection-fetch
+ * adapters may target exact routes under their own plugin API namespace.
  * @throws with a field-naming message on any illegal shape.
  */
 export declare function normalizeAdapter(input: unknown, installedVersion: string, options?: {

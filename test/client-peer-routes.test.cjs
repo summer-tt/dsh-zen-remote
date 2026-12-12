@@ -155,6 +155,26 @@ test('PG-9 status: the mapped peer list rides without any key material', async (
   }
 })
 
+test('peer status includes authenticated fingerprints only for the private CLI handler', async (t) => {
+  const { engine } = makePeerEngine()
+  const peerFingerprint = `aaaa1111${'a'.repeat(56)}`
+  engine.agentSessionPeers = () => [{ nodeId: 'aaaa1111', displayName: '书房电脑', online: true, peerFingerprint }]
+  const web = await startClientServer(makeRow(), { getPeerEngine: () => engine })
+  t.after(() => closeServer(web.server))
+  const cli = await startClientServer(makeRow(), { getPeerEngine: () => engine, includePeerFingerprints: true })
+  t.after(() => closeServer(cli.server))
+
+  const opts = { method: 'GET', path: `${PEER_STATUS_PATH}?includePeerFingerprints=true` }
+  const publicStatus = await request(web.port, opts)
+  assert.equal(publicStatus.status, 200)
+  assert.equal(JSON.parse(publicStatus.body).peers.some(peer => 'peerFingerprint' in peer), false)
+
+  const privateStatus = await request(cli.port, { method: 'GET', path: PEER_STATUS_PATH })
+  assert.equal(privateStatus.status, 200)
+  const authenticated = JSON.parse(privateStatus.body).peers.filter(peer => 'peerFingerprint' in peer)
+  assert.deepEqual(authenticated.map(peer => [peer.nodeId, peer.peerFingerprint]), [['aaaa1111', peerFingerprint]])
+})
+
 test('PG-9 status: an engine with no network answers configured:false and no network fields', async () => {
   const { engine } = makePeerEngine({
     status: { nodeId: 'abcd1234', gatewayState: 'unconfigured', networkId: null, maxPeers: null, natType: null, peers: [] },

@@ -59,11 +59,11 @@ test('local baseline passes clean; a later remote baseline becomes upserts + mer
   assert.equal(remoteOut.length, 5)
   assert.deepEqual(remoteOut[0], {
     type: 'upsert',
-    workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, sessionIds: [V('s1'), V('s2')] },
+    workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, originalTitle: '远端一', sessionIds: [V('s1'), V('s2')] },
   })
   assert.deepEqual(remoteOut[1], {
     type: 'upsert',
-    workspace: { ...W2, workspaceId: V('w-2'), title: `${NAME} · 远端二`, sessionIds: [V('s3')] },
+    workspace: { ...W2, workspaceId: V('w-2'), title: `${NAME} · 远端二`, originalTitle: '远端二', sessionIds: [V('s3')] },
   })
   assert.deepEqual(remoteOut[2], { type: 'order', workspaceIds: ['ws-local', V('w-1'), V('w-2')] })
   assert.deepEqual(remoteOut[3], { type: 'archived', archivedSessionIds: [V('s2')] })
@@ -82,11 +82,12 @@ test('a remote baseline that arrives first is cached; the local baseline carries
   const [baseline, upsert1, upsert2] = out
   assert.equal(baseline.type, 'baseline')
   assert.deepEqual(baseline.value.items.map((w) => w.workspaceId), ['ws-local', V('w-1'), V('w-2')])
-  assert.deepEqual(baseline.value.items[1], { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, sessionIds: [V('s1'), V('s2')] })
+  assert.deepEqual(baseline.value.items[1], { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, originalTitle: '远端一', sessionIds: [V('s1'), V('s2')] })
   assert.deepEqual(baseline.value.archivedSessionIds, [V('s2')])
   assert.deepEqual(baseline.value.pinnedSessionIds, [V('s3')])
-  assert.deepEqual(upsert1, { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, sessionIds: [V('s1'), V('s2')] } })
-  assert.deepEqual(upsert2, { type: 'upsert', workspace: { ...W2, workspaceId: V('w-2'), title: `${NAME} · 远端二`, sessionIds: [V('s3')] } })
+  // the upserts restate the remote content
+  assert.deepEqual(upsert1, { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, originalTitle: '远端一', sessionIds: [V('s1'), V('s2')] } })
+  assert.deepEqual(upsert2, { type: 'upsert', workspace: { ...W2, workspaceId: V('w-2'), title: `${NAME} · 远端二`, originalTitle: '远端二', sessionIds: [V('s3')] } })
   assert.ok(out.every((frame) => frame.type !== 'baseline' || frame === baseline))
 })
 
@@ -110,7 +111,7 @@ test('remote upsert of a KNOWN workspace: one upsert, no order frame', () => {
   m.onRemote(REMOTE_BASELINE)
   const renamed = remoteWorkspace('w-1', '改名', ['s1', 's2', 's9'])
   const out = m.onRemote({ type: 'upsert', workspace: renamed })
-  assert.deepEqual(out, [{ type: 'upsert', workspace: { ...renamed, workspaceId: V('w-1'), title: `${NAME} · 改名`, sessionIds: [V('s1'), V('s2'), V('s9')] } }])
+  assert.deepEqual(out, [{ type: 'upsert', workspace: { ...renamed, workspaceId: V('w-1'), title: `${NAME} · 改名`, originalTitle: '改名', sessionIds: [V('s1'), V('s2'), V('s9')] } }])
 })
 
 test('remote upsert of a NEW workspace: upsert + merged order', () => {
@@ -120,7 +121,7 @@ test('remote upsert of a NEW workspace: upsert + merged order', () => {
   const w3 = remoteWorkspace('w-3', '新组', ['s4'])
   const out = m.onRemote({ type: 'upsert', workspace: w3 })
   assert.equal(out.length, 2)
-  assert.deepEqual(out[0], { type: 'upsert', workspace: { ...w3, workspaceId: V('w-3'), title: `${NAME} · 新组`, sessionIds: [V('s4')] } })
+  assert.deepEqual(out[0], { type: 'upsert', workspace: { ...w3, workspaceId: V('w-3'), title: `${NAME} · 新组`, originalTitle: '新组', sessionIds: [V('s4')] } })
   assert.deepEqual(out[1], { type: 'order', workspaceIds: ['ws-local', V('w-1'), V('w-2'), V('w-3')] })
 })
 
@@ -134,11 +135,11 @@ test('CP4-client-fix2: a session the server stopped serving keeps a TOMBSTONE in
   // and an archived CURRENT session would be kicked off its page.
   const out = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2']) })
   assert.deepEqual(out, [
-    { type: 'upsert', workspace: { ...remoteWorkspace('w-1', '远端一', ['s2']), workspaceId: V('w-1'), title: `${NAME} · 远端一`, sessionIds: [V('s2'), V('s1')] } },
+    { type: 'upsert', workspace: { ...remoteWorkspace('w-1', '远端一', ['s2']), workspaceId: V('w-1'), title: `${NAME} · 远端一`, originalTitle: '远端一', sessionIds: [V('s2'), V('s1')] } },
   ])
   const again = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '改名', ['s2']) })
   assert.deepEqual(again, [
-    { type: 'upsert', workspace: { ...remoteWorkspace('w-1', '改名', ['s2']), workspaceId: V('w-1'), title: `${NAME} · 改名`, sessionIds: [V('s2'), V('s1')] } },
+    { type: 'upsert', workspace: { ...remoteWorkspace('w-1', '改名', ['s2']), workspaceId: V('w-1'), title: `${NAME} · 改名`, originalTitle: '改名', sessionIds: [V('s2'), V('s1')] } },
   ])
 })
 
@@ -150,18 +151,18 @@ test('CP4-client-fix2: a re-shared session returns to its live position — once
   // Back in the SAME group: the live list rules, no tombstone duplicate.
   const back = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2', 's1']) })
   assert.deepEqual(back, [
-    { type: 'upsert', workspace: { ...remoteWorkspace('w-1', '远端一', ['s2', 's1']), workspaceId: V('w-1'), title: `${NAME} · 远端一`, sessionIds: [V('s2'), V('s1')] } },
+    { type: 'upsert', workspace: { ...remoteWorkspace('w-1', '远端一', ['s2', 's1']), workspaceId: V('w-1'), title: `${NAME} · 远端一`, originalTitle: '远端一', sessionIds: [V('s2'), V('s1')] } },
   ])
   // Shared into a DIFFERENT group instead: the home moves, the old group
   // drops the tombstone.
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2']) }) // s1 tombstoned again
   const moved = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-2', '远端二', ['s3', 's1']) })
   assert.deepEqual(moved, [
-    { type: 'upsert', workspace: { ...remoteWorkspace('w-2', '远端二', ['s3', 's1']), workspaceId: V('w-2'), title: `${NAME} · 远端二`, sessionIds: [V('s3'), V('s1')] } },
+    { type: 'upsert', workspace: { ...remoteWorkspace('w-2', '远端二', ['s3', 's1']), workspaceId: V('w-2'), title: `${NAME} · 远端二`, originalTitle: '远端二', sessionIds: [V('s3'), V('s1')] } },
   ])
   const refresh = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '改名', ['s2']) })
   assert.deepEqual(refresh, [
-    { type: 'upsert', workspace: { ...remoteWorkspace('w-1', '改名', ['s2']), workspaceId: V('w-1'), title: `${NAME} · 改名`, sessionIds: [V('s2')] } },
+    { type: 'upsert', workspace: { ...remoteWorkspace('w-1', '改名', ['s2']), workspaceId: V('w-1'), title: `${NAME} · 改名`, originalTitle: '改名', sessionIds: [V('s2')] } },
   ])
 })
 
@@ -218,7 +219,8 @@ test('remote increments before the local baseline stay cached and unknown types 
   assert.deepEqual(local[0].value.items.map((w) => w.workspaceId), ['ws-local', V('w-1')])
   assert.deepEqual(local[0].value.archivedSessionIds, [V('s1')])
   assert.deepEqual(local[0].value.pinnedSessionIds, [V('s1')])
-  assert.deepEqual(local[1], { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, sessionIds: [V('s1'), V('s2')] } })
+  assert.deepEqual(local[1], { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, originalTitle: '远端一', sessionIds: [V('s1'), V('s2')] } })
+  // and a later local order keeps the remote tail
   const out = m.onLocal({ type: 'order', workspaceIds: ['ws-local'] })
   assert.deepEqual(out, [{ type: 'order', workspaceIds: ['ws-local', V('w-1')] }])
 })
@@ -252,7 +254,7 @@ test('a reconnecting baseline removes only workspaces the server dropped', () =>
   // archived set holds only the server's own archived sessions.
   const out = m.onRemote({ type: 'baseline', value: { items: [remoteWorkspace('w-2', '改名了', ['s3'])], archivedSessionIds: [], pinnedSessionIds: [] } })
   assert.deepEqual(out, [
-    { type: 'upsert', workspace: { ...remoteWorkspace('w-2', '改名了', ['s3']), workspaceId: V('w-2'), title: `${NAME} · 改名了`, sessionIds: [V('s3')] } },
+    { type: 'upsert', workspace: { ...remoteWorkspace('w-2', '改名了', ['s3']), workspaceId: V('w-2'), title: `${NAME} · 改名了`, originalTitle: '改名了', sessionIds: [V('s3')] } },
     { type: 'remove', workspaceId: V('w-1') },
     { type: 'order', workspaceIds: ['ws-local', V('w-2')] },
     { type: 'archived', archivedSessionIds: [] },
@@ -278,8 +280,8 @@ test('onServerRenamed re-upserts the shown groups under the new title — no rem
   m.retarget({ serverId: SID, serverName: '改名的服务器' })
   const out = m.onServerRenamed()
   assert.deepEqual(out, [
-    { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: '改名的服务器 · 远端一', sessionIds: [V('s1'), V('s2')] } },
-    { type: 'upsert', workspace: { ...W2, workspaceId: V('w-2'), title: '改名的服务器 · 远端二', sessionIds: [V('s3')] } },
+    { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: '改名的服务器 · 远端一', originalTitle: '远端一', sessionIds: [V('s1'), V('s2')] } },
+    { type: 'upsert', workspace: { ...W2, workspaceId: V('w-2'), title: '改名的服务器 · 远端二', originalTitle: '远端二', sessionIds: [V('s3')] } },
   ])
   const fresh = merger()
   fresh.onRemote(REMOTE_BASELINE)
@@ -839,8 +841,8 @@ test('T34: setStatus offline + onStatusChanged re-upserts the shown groups with 
   m.setStatus('offline')
   const out = m.onStatusChanged()
   assert.deepEqual(out, [
-    { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一（离线）`, sessionIds: [V('s1'), V('s2')] } },
-    { type: 'upsert', workspace: { ...W2, workspaceId: V('w-2'), title: `${NAME} · 远端二（离线）`, sessionIds: [V('s3')] } },
+    { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一（离线）`, originalTitle: '远端一', statusLabel: '离线', sessionIds: [V('s1'), V('s2')] } },
+    { type: 'upsert', workspace: { ...W2, workspaceId: V('w-2'), title: `${NAME} · 远端二（离线）`, originalTitle: '远端二', statusLabel: '离线', sessionIds: [V('s3')] } },
   ])
   // and the annotation rides every later frame until cleared (a local
   // baseline carrying the remote tail, for instance)
@@ -859,13 +861,13 @@ test('T34: clearing the annotation and re-baselining restores the plain titles',
   // onStatusChanged re-upserts the shown groups, now with plain titles
   m.setStatus('none')
   assert.deepEqual(m.onStatusChanged(), [
-    { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, sessionIds: [V('s1'), V('s2')] } },
-    { type: 'upsert', workspace: { ...W2, workspaceId: V('w-2'), title: `${NAME} · 远端二`, sessionIds: [V('s3')] } },
+    { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, originalTitle: '远端一', sessionIds: [V('s1'), V('s2')] } },
+    { type: 'upsert', workspace: { ...W2, workspaceId: V('w-2'), title: `${NAME} · 远端二`, originalTitle: '远端二', sessionIds: [V('s3')] } },
   ])
   const again = m.onRemote(REMOTE_BASELINE)
   assert.deepEqual(again[0], {
     type: 'upsert',
-    workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, sessionIds: [V('s1'), V('s2')] },
+    workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, originalTitle: '远端一', sessionIds: [V('s1'), V('s2')] },
   })
   assert.ok(again.every((frame) => !String(frame.workspace?.title ?? '').includes('（离线）')))
 })
@@ -1094,8 +1096,8 @@ test('T56: connected empty workspaces are forwarded in baseline, order, and live
   m.onLocal(LOCAL_BASELINE)
   const out = m.onRemote(T56_BASELINE)
   assert.deepEqual(out, [
-    { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, sessionIds: [V('s1'), V('s2')] } },
-    { type: 'upsert', workspace: { ...EMPTY_WS, workspaceId: V('w-empty'), title: `${NAME} · 空组`, sessionIds: [] } },
+    { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, originalTitle: '远端一', sessionIds: [V('s1'), V('s2')] } },
+    { type: 'upsert', workspace: { ...EMPTY_WS, workspaceId: V('w-empty'), title: `${NAME} · 空组`, originalTitle: '空组', sessionIds: [] } },
     { type: 'order', workspaceIds: ['ws-local', V('w-1'), V('w-empty')] },
     { type: 'archived', archivedSessionIds: [] },
     { type: 'pinned', pinnedSessionIds: [] },
@@ -1113,8 +1115,8 @@ test('T56: a cached baseline forwards empty workspaces when connected, while unp
   const out = m.onLocal(LOCAL_BASELINE)
   assert.equal(out.length, 3, 'the merged baseline plus both workspaces restated')
   assert.deepEqual(out[0].value.items.map((w) => w.workspaceId), ['ws-local', V('w-1'), V('w-empty')])
-  assert.deepEqual(out[1], { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, sessionIds: [V('s1'), V('s2')] } })
-  assert.deepEqual(out[2], { type: 'upsert', workspace: { ...EMPTY_WS, workspaceId: V('w-empty'), title: `${NAME} · 空组`, sessionIds: [] } })
+  assert.deepEqual(out[1], { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, originalTitle: '远端一', sessionIds: [V('s1'), V('s2')] } })
+  assert.deepEqual(out[2], { type: 'upsert', workspace: { ...EMPTY_WS, workspaceId: V('w-empty'), title: `${NAME} · 空组`, originalTitle: '空组', sessionIds: [] } })
 
   // unpaired/revoked: never-shown workspaces stay withheld, so the local baseline passes verbatim
   const fresh = merger()
@@ -1139,12 +1141,12 @@ test('T56: workspaces withheld while unpaired are revealed with their order posi
 
   m.setStatus('none')
   assert.deepEqual(m.onStatusChanged(), [
-    { type: 'upsert', workspace: { ...remoteWorkspace('w-empty', '改名了', []), workspaceId: V('w-empty'), title: `${NAME} · 改名了`, sessionIds: [] } },
+    { type: 'upsert', workspace: { ...remoteWorkspace('w-empty', '改名了', []), workspaceId: V('w-empty'), title: `${NAME} · 改名了`, originalTitle: '改名了', sessionIds: [] } },
     { type: 'order', workspaceIds: ['ws-local', V('w-empty')] },
   ])
   const again = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-empty', '空组', ['s9']) })
   assert.deepEqual(again, [
-    { type: 'upsert', workspace: { ...remoteWorkspace('w-empty', '空组', ['s9']), workspaceId: V('w-empty'), title: `${NAME} · 空组`, sessionIds: [V('s9')] } },
+    { type: 'upsert', workspace: { ...remoteWorkspace('w-empty', '空组', ['s9']), workspaceId: V('w-empty'), title: `${NAME} · 空组`, originalTitle: '空组', sessionIds: [V('s9')] } },
   ])
 })
 
@@ -1161,7 +1163,7 @@ test('T56: a shown workspace whose sessions all leave keeps showing — no remov
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-2', '远端二', ['s1']) }).forEach(ui.apply)
   const out = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', []) })
   assert.deepEqual(out, [
-    { type: 'upsert', workspace: { ...remoteWorkspace('w-1', '远端一', []), workspaceId: V('w-1'), title: `${NAME} · 远端一`, sessionIds: [] } },
+    { type: 'upsert', workspace: { ...remoteWorkspace('w-1', '远端一', []), workspaceId: V('w-1'), title: `${NAME} · 远端一`, originalTitle: '远端一', sessionIds: [] } },
   ])
   out.forEach(ui.apply)
   assert.equal(ui.ids(), `ws-local,${V('w-1')},${V('w-2')}`, 'the emptied group stays visible until the page reload')
@@ -1182,7 +1184,7 @@ test('T56: a reconnecting baseline removes only SHOWN workspaces — a never-sho
   // and no frame mentions the never-shown one.
   const out = m.onRemote({ type: 'baseline', value: { items: [W2], archivedSessionIds: [], pinnedSessionIds: [] } })
   assert.deepEqual(out, [
-    { type: 'upsert', workspace: { ...W2, workspaceId: V('w-2'), title: `${NAME} · 远端二`, sessionIds: [V('s3')] } },
+    { type: 'upsert', workspace: { ...W2, workspaceId: V('w-2'), title: `${NAME} · 远端二`, originalTitle: '远端二', sessionIds: [V('s3')] } },
     { type: 'remove', workspaceId: V('w-1') },
     { type: 'order', workspaceIds: ['ws-local', V('w-2')] },
     { type: 'archived', archivedSessionIds: [] },
@@ -1212,7 +1214,7 @@ test('T56: onRemoteGone removes only the shown workspaces; an all-hidden unpaire
   m.retarget({ serverId: 'ffffffff', serverName: '新服务器' })
   const reborn = m.onRemote({ type: 'baseline', value: { items: [remoteWorkspace('w-1', '远端一', [])], archivedSessionIds: [], pinnedSessionIds: [] } })
   assert.deepEqual(reborn, [
-    { type: 'upsert', workspace: { ...remoteWorkspace('w-1', '远端一', []), workspaceId: 'zr~ffffffff~w-1', title: '新服务器 · 远端一', sessionIds: [] } },
+    { type: 'upsert', workspace: { ...remoteWorkspace('w-1', '远端一', []), workspaceId: 'zr~ffffffff~w-1', title: '新服务器 · 远端一', originalTitle: '远端一', sessionIds: [] } },
     { type: 'order', workspaceIds: ['ws-local', 'zr~ffffffff~w-1'] },
     { type: 'archived', archivedSessionIds: [] },
     { type: 'pinned', pinnedSessionIds: [] },
@@ -1225,13 +1227,13 @@ test('T56: a server rename and a status annotation re-upsert all shown groups', 
   m.onRemote(T56_BASELINE)
   m.retarget({ serverId: SID, serverName: '改名的服务器' })
   assert.deepEqual(m.onServerRenamed(), [
-    { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: '改名的服务器 · 远端一', sessionIds: [V('s1'), V('s2')] } },
-    { type: 'upsert', workspace: { ...EMPTY_WS, workspaceId: V('w-empty'), title: '改名的服务器 · 空组', sessionIds: [] } },
+    { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: '改名的服务器 · 远端一', originalTitle: '远端一', sessionIds: [V('s1'), V('s2')] } },
+    { type: 'upsert', workspace: { ...EMPTY_WS, workspaceId: V('w-empty'), title: '改名的服务器 · 空组', originalTitle: '空组', sessionIds: [] } },
   ])
   m.setStatus('offline')
   assert.deepEqual(m.onStatusChanged(), [
-    { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: '改名的服务器 · 远端一（离线）', sessionIds: [V('s1'), V('s2')] } },
-    { type: 'upsert', workspace: { ...EMPTY_WS, workspaceId: V('w-empty'), title: '改名的服务器 · 空组（离线）', sessionIds: [] } },
+    { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: '改名的服务器 · 远端一（离线）', originalTitle: '远端一', statusLabel: '离线', sessionIds: [V('s1'), V('s2')] } },
+    { type: 'upsert', workspace: { ...EMPTY_WS, workspaceId: V('w-empty'), title: '改名的服务器 · 空组（离线）', originalTitle: '空组', statusLabel: '离线', sessionIds: [] } },
   ])
 })
 
@@ -1269,7 +1271,7 @@ const T58_BASELINE = { type: 'baseline', value: { items: [W1, W2], archivedSessi
 const T58_LOCAL_BASELINE = { type: 'baseline', value: { items: [LOCAL_WS], archivedSessionIds: ['session-l1'], pinnedSessionIds: [] } }
 const w1As = (sessionIds, title = '远端一') => ({
   type: 'upsert',
-  workspace: { ...remoteWorkspace('w-1', title, sessionIds), workspaceId: V('w-1'), title: `${NAME} · ${title}`, sessionIds: sessionIds.map(V) },
+  workspace: { ...remoteWorkspace('w-1', title, sessionIds), workspaceId: V('w-1'), title: `${NAME} · ${title}`, originalTitle: title, sessionIds: sessionIds.map(V) },
 })
 
 // the grace clock the T65 tests drive
@@ -1498,7 +1500,7 @@ test('T65: a group whose only session is hidden still forwards with its tombston
   const expectedW1 = {
     ...remoteWorkspace('w-1', '远端一', ['s1']),
     workspaceId: V('w-1'),
-    title: `${NAME} · 远端一`,
+    title: `${NAME} · 远端一`, originalTitle: '远端一',
     sessionIds: [V('s1')],
   }
   const flushed = m.onLocal(LOCAL_BASELINE)
@@ -1862,19 +1864,27 @@ test('API-6 mergeSessionSearch, mergeAgentPresetRosters & agentPreset projection
   assert.equal(resolveRemotePresetName('standard', undefined, NAME, 'zh'), `[${NAME}] 标准模式`)
   assert.equal(resolveRemotePresetName('cordis', undefined, NAME, 'en'), `[${NAME}] Creator mode`)
   assert.equal(resolveRemotePresetName('custom', 'SpecWriter', NAME, 'en'), `[${NAME}] SpecWriter`)
+  assert.equal(resolveRemotePresetName('constructor', undefined, NAME, 'en'), `[${NAME}] constructor`)
 
   const mergedPresets = mergeAgentPresetRosters(
     { presets: [{ id: 'standard', isDefault: true }] },
-    { presets: [{ id: 'standard', isDefault: true }, { id: 'ptc', isDefault: false }, { id: 'custom', name: '审计' }] },
+    { presets: [{ id: 'standard', isDefault: true }, { id: 'ptc', isDefault: false }, { id: 'custom', name: '[审计] 模式' }] },
     { serverId: SID, serverName: NAME },
     'zh',
   )
-  assert.deepEqual(mergedPresets, {
+  const fromBothHosts = mergeAgentPresetRosters(
+    mergedPresets,
+    { presets: [{ id: 'standard', isDefault: true }] },
+    { serverId: 'b2c3d4e5', serverName: 'Second Host' },
+    'zh',
+  )
+  assert.deepEqual(fromBothHosts, {
     presets: [
       { id: 'standard', isDefault: true },
-      { id: V('standard'), name: `[${NAME}] 标准模式`, isDefault: false },
-      { id: V('ptc'), name: `[${NAME}] PTC 模式`, isDefault: false },
-      { id: V('custom'), name: `[${NAME}] 审计`, isDefault: false },
+      { id: V('standard'), name: `[${NAME}] 标准模式`, currentSessionName: '标准模式', isDefault: false },
+      { id: V('ptc'), name: `[${NAME}] PTC 模式`, currentSessionName: 'PTC 模式', isDefault: false },
+      { id: V('custom'), name: `[${NAME}] [审计] 模式`, currentSessionName: '[审计] 模式', isDefault: false },
+      { id: toVirtual('b2c3d4e5', 'standard'), name: '[Second Host] 标准模式', currentSessionName: '标准模式', isDefault: false },
     ],
   })
 

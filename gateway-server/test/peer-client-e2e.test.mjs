@@ -10,7 +10,7 @@ import path from 'node:path';
 import { createPeerEngine } from '../../lib/peer/engine.js';
 import { createRelayPool } from '../../lib/relay-pool.js';
 import { createRelayHandler, loadServerId } from '../../lib/relay-server.js';
-import { ensurePeerIdentity, readPeerNetwork, readPeerRevokedNotice } from '../../lib/state-store.js';
+import { ensurePeerIdentity, readPeerNetwork, readPeerRevokedNotice, readStateFile } from '../../lib/state-store.js';
 import { createShareStore } from '../../lib/share-store.js';
 import { toVirtual } from '../../lib/virtual-id.js';
 
@@ -893,6 +893,64 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     await C.engine.joinNetwork(inviteUri(gw, keyNet.id, 'wrong-key'));
     await waitFor(() => C.engine.status().gatewayState === 'revoked', 'C denied');
     assert.equal(C.engine.status().revokedNotice, null);
+  });
+
+  test('same node connection replacement preserves network and trust across restart, while removal clears network', async (t) => {
+    const net = await createNetwork(gw);
+    const oldClock = recordingClock();
+    const old = await startNode(t, gw, { name: 'old-instance', clock: oldClock });
+    const neighbor = await startNode(t, gw, { name: 'neighbor' });
+    const invite = inviteUri(gw, net.id, net.joinKey);
+    await old.engine.joinNetwork(invite);
+    await neighbor.engine.joinNetwork(invite);
+    await waitPeerOnline(old, neighbor.identity.nodeId);
+
+    const persisted = readStateFile(old.stateFile);
+    assert.ok(persisted.peerNetwork?.joinKey);
+    assert.equal(persisted.peerNetwork.everAdmitted, true);
+    assert.equal(persisted.pinnedPeers?.[neighbor.identity.nodeId]?.publicKeyHex, neighbor.identity.publicKeyHex);
+    assert.equal(old.engine.agentSessionLocalFingerprint(), createHash('sha256').update(Buffer.from(old.identity.publicKeyHex, 'hex')).digest('hex'));
+
+    const startFromPersisted = (name) => {
+      const pool = createRelayPool({ stateFile: old.stateFile, requestTimeoutMs: 400, computeOwnFingerprints: () => ({}) });
+      const engine = createPeerEngine({
+        stateFile: old.stateFile,
+        identity: ensurePeerIdentity(old.stateFile),
+        relayPool: pool,
+        relayHandler: () => old.relayHandler,
+        relaySecret: () => SECRET,
+        serverName: () => name,
+        udpProbe: null,
+      });
+      t.after(() => { engine.stop(); pool.stop(); });
+      assert.equal(engine.resumeFromState(), true);
+      return engine;
+    };
+
+    const beforeReplacement = oldClock.armedCount();
+    const winner = startFromPersisted('new-instance');
+    await waitFor(() => winner.status().gatewayState === 'authorized', 'replacement authorized');
+    await waitFor(() => old.engine.status().gatewayState === 'replaced', 'old instance displaced');
+    assert.equal(old.engine.status().networkId, net.id);
+    assert.equal(old.engine.status().deniedReason, 'replaced by a new connection');
+    assert.equal(old.engine.status().revokedNotice, null);
+    assert.deepEqual(old.engine.status().peers, []);
+    assert.equal(old.relayPool.getByServerId(neighbor.identity.nodeId), undefined);
+    assert.equal(old.engine.resumeFromState(), false);
+    assert.deepEqual(oldClock.armedSince(beforeReplacement, 40), []);
+    assert.deepEqual(readStateFile(old.stateFile), persisted);
+
+    old.engine.stop();
+    winner.stop();
+    const restarted = startFromPersisted('restarted-instance');
+    await waitFor(() => restarted.status().gatewayState === 'authorized', 'restart authorized with retained credentials');
+    assert.equal(restarted.status().nodeId, old.identity.nodeId);
+
+    const result = await api(gw.base, 'DELETE', `/api/v1/networks/${net.id}/members/${old.identity.nodeId}`, { cookie: gw.adminCookie });
+    assert.equal(result.status, 200);
+    await waitFor(() => restarted.status().gatewayState === 'revoked', 'member revoked');
+    assert.equal(readPeerNetwork(old.stateFile), undefined);
+    assert.equal(readPeerRevokedNotice(old.stateFile)?.deviceName, 'restarted-instance');
   });
 
   test('6. 250ms peerDirectMaxRttMs cap, network switch & >100KB history load regression', async (t) => {

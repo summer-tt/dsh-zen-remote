@@ -7,8 +7,9 @@ const path = require('node:path')
 const { createRelayHandler, loadServerId } = require('../lib/relay-server.js')
 const { createShareStore } = require('../lib/share-store.js')
 const { createRelayPool } = require('../lib/relay-pool.js')
-const { RelayError } = require('../lib/relay-client.js')
-const { createClientHandler } = require('../lib/client-routes.js')
+const { createRelayClient, RelayError } = require('../lib/relay-client.js')
+const { waitUntil } = require('./helpers/intercept-harness.cjs')
+const { createClientHandler, CLIENT_SESSION_HOST_ROUTE } = require('../lib/client-routes.js')
 const { installIntercept } = require('../lib/intercept.js')
 const { installFetchRouteIntercept, FILE_UPLOAD_PATH, SESSION_EXPORT_PATH } = require('../lib/fetch-route-intercept.js')
 const { toVirtual } = require('../lib/virtual-id.js')
@@ -55,6 +56,101 @@ test('e2e: connect() handshakes through the real gateway and lands online', asyn
   } finally { await env.stop() }
 })
 
+test('async compact returns before execution completes and survives relay reconnection', async (t) => {
+  const request = { agentId: 'session-a', requestId: '0bd2459c-568a-41c5-be41-ce1836c80a7a' }
+  const completion = Promise.withResolvers()
+  const env = await boot({
+    shared: [request.agentId],
+    supportsAsyncCompact: () => true,
+    invoke: () => completion.promise,
+  })
+  t.after(() => { completion.resolve(); return env.stop() })
+  assert.equal((await env.client.connect()).supportsAsyncCompact, true)
+  const losingClient = env.tunedClient({
+    async fetchImpl(url, init) {
+      const response = await fetch(url, init)
+      if (String(url).endsWith('/v1/invoke')) {
+        await response.body?.cancel()
+        throw new Error('receipt connection lost')
+      }
+      return response
+    },
+  })
+  await losingClient.connect()
+  await assert.rejects(losingClient.invoke('zenRemote', 'submitCompact', request), { code: 'offline' })
+  assert.deepEqual(env.invokeCalls[0].args, { agentId: request.agentId, line: '/compact', submittedAttachments: [] })
+  assert.equal(env.invokeCalls[0].namespace, 'commands')
+  assert.equal(env.invokeCalls[0].method, 'execute')
+  env.client.stop()
+  env.dropUpstreams()
+  const reconnected = env.tunedClient()
+  await reconnected.connect()
+  assert.equal(env.invokeCalls[0].signal.aborted, false)
+  assert.equal((await reconnected.invoke('zenRemote', 'compactStatus', request)).status, 'running')
+  assert.deepEqual(await reconnected.invoke('zenRemote', 'submitCompact', request), {
+    accepted: true, operationId: request.requestId,
+  })
+  await assert.rejects(
+    reconnected.invoke('zenRemote', 'submitCompact', { ...request, requestId: '0bd2459c-568a-41c5-be41-ce1836c80a7b' }),
+    { code: 'compact-already-running' },
+  )
+  completion.resolve({ commandId: 'cmd-e2e-1', result: { kind: 'success' } })
+  assert.deepEqual(await reconnected.invoke('zenRemote', 'compactStatus', request), {
+    operationId: request.requestId, status: 'succeeded', commandId: 'cmd-e2e-1',
+  })
+  await reconnected.invoke('zenRemote', 'submitCompact', request)
+  assert.equal(env.invokeCalls.length, 1)
+})
+
+test('async compact checks sharing, drops extra arguments, and aborts only the admitted operation', async (t) => {
+  const request = { agentId: 'session-a', requestId: '0bd2459c-568a-41c5-be41-ce1836c80a7a' }
+  const env = await boot({
+    shared: [request.agentId],
+    supportsAsyncCompact: () => true,
+    invoke: ({ signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })),
+  })
+  t.after(env.stop)
+  const invoke = (method, args = request) => env.client.invoke('zenRemote', method, args)
+  await assert.rejects(invoke('submitCompact', { ...request, line: '/other' }), { code: 'bad-request' })
+  await assert.rejects(invoke('submitCompact', { ...request, agentId: 'session-private' }), { code: 'not-shared' })
+  assert.equal(env.invokeCalls.length, 0)
+  await invoke('submitCompact')
+  await invoke('cancelCompact')
+  assert.equal(env.invokeCalls[0].signal.aborted, true)
+  assert.equal((await invoke('compactStatus')).status, 'cancelled')
+  const replacement = { ...request, requestId: '0bd2459c-568a-41c5-be41-ce1836c80a7b' }
+  await invoke('submitCompact', replacement)
+  env.store.unshare(request.agentId, 'manual')
+  assert.equal(env.invokeCalls[1].signal.aborted, true)
+  await assert.rejects(invoke('compactStatus', replacement), { code: 'not-shared' })
+  await assert.rejects(invoke('cancelCompact', replacement), { code: 'not-shared' })
+})
+
+test('async compact receipts are device-scoped and the gateway revokes further access', async (t) => {
+  const args = { agentId: 'session-gone', requestId: '0bd2459c-568a-41c5-be41-ce1836c80a7a' }
+  const env = await bootIsolated({
+    shared: [args.agentId],
+    supportsAsyncCompact: () => true,
+    invoke() { throw Object.assign(new Error('Session removed'), { code: 'session/not-found' }) },
+  })
+  t.after(env.stop)
+  const other = await pairDesktop(env.gwPort, 'Other compact device')
+  const otherClient = env.tunedClient({ getToken: () => other.token })
+  assert.deepEqual(await env.client.invoke('zenRemote', 'submitCompact', args), { accepted: true, operationId: args.requestId })
+  assert.deepEqual(await env.client.invoke('zenRemote', 'compactStatus', args), {
+    operationId: args.requestId, status: 'failed', code: 'compact-session-not-found',
+  })
+  await assert.rejects(otherClient.invoke('zenRemote', 'compactStatus', args), { code: 'compact-operation-unknown' })
+  await assert.rejects(otherClient.invoke('zenRemote', 'cancelCompact', args), { code: 'compact-operation-unknown' })
+  const revoke = await request(env.gwPort, { method: 'POST', path: '/lan-gate/action', body: { action: 'revoke', id: env.deviceId } })
+  assert.equal(revoke.status, 200)
+  await assert.rejects(env.client.invoke('zenRemote', 'compactStatus', args), { code: 'revoked' })
+  await assert.rejects(env.client.invoke('zenRemote', 'submitCompact', args), { code: 'revoked' })
+  assert.equal(env.invokeCalls.length, 1)
+})
+
+// ---- 2. invoke: shared passes, unshared is refused before the fake gateway ----
+
 test('e2e: a shared session invoke returns the fake gateway value, an unshared one is not-shared', async () => {
   const env = await boot({
     shared: ['session-a'],
@@ -73,6 +169,117 @@ test('e2e: a shared session invoke returns the fake gateway value, an unshared o
     assert.equal(env.invokeCalls.length, 1, 'the unshared call never reached the gateway service')
     assert.equal(env.client.state, 'online', 'a per-call refusal leaves the state alone')
   } finally { await env.stop() }
+})
+
+test('e2e: shared Magpie controls use the exact Fetch route and preserve GET, single and batch POST input', async () => {
+  const address = { sessionId: 'session-a', provider: 'group', model: 'gpt-6.2-sol' }
+  const seen = []
+  const body = '{ "options": ["fast", 500000] }'
+  const env = await boot({
+    shared: [address.sessionId],
+    apiFetch: async (request) => {
+      const url = new URL(request.url)
+      seen.push({
+        path: url.pathname,
+        method: request.method,
+        query: Object.fromEntries(url.searchParams),
+        contentType: request.headers.get('content-type'),
+        body: request.body === null ? null : await request.json(),
+      })
+      return new Response(body, { status: 200, headers: { 'content-type': 'application/json; charset=utf-8' } })
+    },
+  })
+  try {
+    const invoke = (method, input) => env.client.invoke('session', 'magpieControls', { request: { method, input } })
+    const controlsPath = '/api/magpie-session-controls'
+    assert.deepEqual(await invoke('GET', address), { status: 200, body })
+    assert.deepEqual(seen[0], { path: controlsPath, method: 'GET', query: address, contentType: null, body: null })
+    const writes = [
+      { field: 'speed', value: 'fast' },
+      { field: 'contextWindow', value: 500000 },
+      { changes: { speed: 'fast', contextWindow: 500000, reasoningEffort: 'medium' }, expectedRevision: 'rev-1', allowRunning: true },
+    ]
+    for (const [index, write] of writes.entries()) {
+      const input = { ...address, ...write }
+      assert.deepEqual(await invoke('POST', input), { status: 200, body })
+      assert.deepEqual(seen[index + 1], { path: controlsPath, method: 'POST', query: {}, contentType: 'application/json', body: input })
+    }
+    assert.deepEqual(env.invokeCalls, [], 'the specialized call bypasses the generic gateway')
+  } finally { await env.stop() }
+})
+
+test('e2e: Magpie controls refuse unshared sessions, virtual IDs and alternate coordinates', async () => {
+  const address = { sessionId: 'session-a', provider: 'group', model: 'gpt-6.2-sol' }
+  const virtualSession = toVirtual('12345678', address.sessionId)
+  const env = await boot({ shared: [address.sessionId, virtualSession], apiFetch: () => Response.json({}) })
+  try {
+    const invoke = (input, method = 'GET') => env.client.invoke('session', 'magpieControls', { request: { method, input } })
+    const relayFailure = (code, status) => (error) => error instanceof RelayError && error.code === code && error.status === status
+    await assert.rejects(() => invoke({ ...address, sessionId: 'session-private' }), relayFailure('not-shared', 403))
+    await assert.rejects(() => invoke({ ...address, sessionId: virtualSession }), relayFailure('bad-request', 400))
+    await assert.rejects(() => invoke({ ...address, provider: toVirtual('12345678', address.provider) }), relayFailure('bad-request', 400))
+    await assert.rejects(() => invoke({ ...address, field: 'speed', value: 'fast', path: '/api/other' }, 'POST'), relayFailure('bad-request', 400))
+    await assert.rejects(
+      () => env.client.invoke('session', 'magpieControls', { request: { method: 'GET', input: address }, route: '/api/other' }),
+      relayFailure('bad-request', 400),
+    )
+    for (const [namespace, method] of [['Session', 'magpieControls'], ['session/', 'magpieControls'], ['session', 'MagpieControls']]) {
+      await assert.rejects(
+        () => env.client.invoke(namespace, method, { request: { method: 'GET', input: address } }),
+        relayFailure('forbidden-method', 403),
+      )
+    }
+    env.store.unshare(address.sessionId, 'manual')
+    await assert.rejects(() => invoke({ ...address, field: 'speed', value: 'fast' }, 'POST'), relayFailure('not-shared', 403))
+    assert.deepEqual(env.apiFetchCalls, [])
+    assert.deepEqual(env.invokeCalls, [])
+  } finally { await env.stop() }
+})
+
+test('e2e: Magpie controls distinguish missing routes and JSON errors and limit the response body', async () => {
+  const address = { sessionId: 'session-a', provider: 'group', model: 'gpt-6.2-sol' }
+  let response
+  const env = await boot({ shared: [address.sessionId], apiFetch: () => response })
+  try {
+    const invoke = () => env.client.invoke('session', 'magpieControls', { request: { method: 'GET', input: address } })
+    response = new Response('not found', { status: 404 })
+    await assert.rejects(() => invoke(), (error) => error instanceof RelayError && error.code === 'unsupported' && error.status === 501)
+    const body = '{"code":"session-not-found"}'
+    response = new Response(body, { status: 404, headers: { 'content-type': 'application/json' } })
+    assert.deepEqual(await invoke(), { status: 404, body })
+    const internal = (error) => error instanceof RelayError && error.code === 'internal' && error.status === 502
+    response = new Response('<html>private</html>', { status: 500 })
+    await assert.rejects(() => invoke(), internal)
+    response = new Response('invalid JSON', { headers: { 'content-type': 'application/json' } })
+    await assert.rejects(() => invoke(), internal)
+    response = Response.json('x'.repeat(32 * 1024))
+    await assert.rejects(() => invoke(), internal)
+  } finally { await env.stop() }
+})
+
+test('e2e: aborting a Magpie controls invoke aborts the Fetch request and cancels its response body', async () => {
+  const address = { sessionId: 'session-a', provider: 'group', model: 'gpt-6.2-sol' }
+  let bodyStarted = false
+  let bodyCancelled = false
+  const env = await boot({
+    shared: [address.sessionId],
+    apiFetch: () => new Response(new ReadableStream({
+      pull() { bodyStarted = true },
+      cancel() { bodyCancelled = true },
+    }, { highWaterMark: 0 }), { headers: { 'content-type': 'application/json' } }),
+  })
+  const controller = new AbortController()
+  try {
+    const pending = env.client.invoke('session', 'magpieControls', { request: { method: 'GET', input: address } }, controller.signal)
+    const refused = assert.rejects(pending, (error) => error instanceof RelayError && error.code === 'aborted')
+    await waitFor(() => bodyStarted)
+    controller.abort()
+    await refused
+    await waitFor(() => env.apiFetchCalls[0].signal.aborted && bodyCancelled)
+  } finally {
+    controller.abort()
+    await env.stop()
+  }
 })
 
 test('e2e: workspaceFiles/readBytes rides the binary-envelope relay directly as Uint8Array', async () => {
@@ -383,8 +590,8 @@ test('e2e T23b-2: the interceptor merges the global workspace stream — local g
     // w-2 forwards with an empty sessionIds list (unshared session-c stripped)
     // so new sessions can still target any workspace on connected nodes;
     // titles carry the server name; and the UI never sees a second baseline.
-    assert.deepEqual(remote[0].workspace, { ...SERVER_W1, workspaceId: V('w-1'), title: `${SERVER_NAME} · 服务端一`, sessionIds: [V('session-a')] })
-    assert.deepEqual(remote[1].workspace, { ...SERVER_W2, workspaceId: V('w-2'), title: `${SERVER_NAME} · 服务端二`, sessionIds: [] })
+    assert.deepEqual(remote[0].workspace, { ...SERVER_W1, workspaceId: V('w-1'), title: `${SERVER_NAME} · 服务端一`, originalTitle: '服务端一', sessionIds: [V('session-a')] })
+    assert.deepEqual(remote[1].workspace, { ...SERVER_W2, workspaceId: V('w-2'), title: `${SERVER_NAME} · 服务端二`, originalTitle: '服务端二', sessionIds: [] })
     assert.deepEqual(remote[2], { type: 'order', workspaceIds: ['ws-local', V('w-1'), V('w-2')] })
     assert.ok(remote.every((frame) => frame.type !== 'baseline'))
 
@@ -394,7 +601,7 @@ test('e2e T23b-2: the interceptor merges the global workspace stream — local g
     env.store.share('session-b')
     const shared = await collectFrames(iterator, 1)
     assert.deepEqual(shared, [
-      { type: 'upsert', workspace: { ...SERVER_W1, workspaceId: V('w-1'), title: `${SERVER_NAME} · 服务端一`, sessionIds: [V('session-a'), V('session-b')] } },
+      { type: 'upsert', workspace: { ...SERVER_W1, workspaceId: V('w-1'), title: `${SERVER_NAME} · 服务端一`, originalTitle: '服务端一', sessionIds: [V('session-a'), V('session-b')] } },
     ])
 
     // External abort: the merged iteration ends and the server-side stream
@@ -406,6 +613,881 @@ test('e2e T23b-2: the interceptor merges the global workspace stream — local g
     handle.uninstall()
   } finally { await env.stop() }
 })
+
+// ---- Verified session history through the paired relay -----------------------
+
+async function openHistoryBrowser(t, env, poolExtra = {}) {
+  const { pool, wiring } = makePool(path.join(ROOT, `history-${env.gwPort}-${Math.random()}.json`), poolExtra)
+  const serverUrl = `http://127.0.0.1:${env.proxyPort}`
+  const pairing = await pool.pair({ serverUrl, token: env.deviceToken, deviceId: env.deviceId })
+  assert.equal(pairing.ok, true)
+  const client = pairing.entry.client
+  await client.connect()
+  const controller = new AbortController()
+  const peer = { principal: { kind: 'owner' } }
+  let currentPeer = peer
+  let gate = makeLocalGate(controller.signal)
+  // Per-test gateway whose `$events` open answers with the CURRENT gate, so a
+  // local-leg reopen (Core's RemoteStream on a new Web generation) gets a
+  // fresh iterable instead of the exhausted one the shared class returns.
+  const gateway = new LocalEventsGateway(gate)
+  gateway.openWireStream = (endpoint, payload, uplink, p, signal) => {
+    if (endpoint === '$events') return gate.iterable
+    return (async function* () { yield { type: 'baseline', value: { items: [] } } })()
+  }
+  const desktopRewinds = []
+  const handle = installIntercept({ raw: gateway, pool, getHistoryBrowserPeer: () => currentPeer, prewarm: false,
+    onDesktopHistoryRewind: (id, scope) => desktopRewinds.push({ id, scope }) })
+  wiring.notePoolEvent = () => handle.notePoolEvent()
+  t.after(async () => {
+    controller.abort()
+    handle.uninstall()
+    pool.stop()
+    await env.stop()
+  })
+  const frames = []
+  let reopen = true
+  // Core's RemoteStream owns a per-generation AbortController: a carrier
+  // loss or `stream.stop()` aborts it, and the ConnectionController opens
+  // the next generation under the SAME peer with a fresh one. Mirror that
+  // exactly: one controller + one local gate per generation, `abortLocalLeg()`
+  // is the real WebSocket-close path, and the reopen is immediate + automatic.
+  let generation = 0
+  let legController = new AbortController()
+  const openGeneration = () => {
+    generation += 1
+    legController = new AbortController()
+    gate = makeLocalGate(controller.signal)
+    // Core's Host emits `ready` then `api-session/history-owner` as its first
+    // two `$events` frames; Zen gates the history-route replay on the owner
+    // notice, so the fake must send both like the real gateway does.
+    gate.push({ type: 'ready', clientId: `browser-${generation}` })
+    gate.push({ type: 'emit', event: 'api-session/history-owner', args: [{ ownerEpoch: 'e2e-owner', supportsHistoryWindowStart: true }] })
+  }
+  openGeneration()
+  const reading = (async () => {
+    while (reopen && !controller.signal.aborted) {
+      const mine = legController
+      try {
+        const events = await gateway.wireStream.open('$events', { args: {} }, undefined, peer, mine.signal)
+        for await (const frame of events) frames.push(frame)
+      } catch { /* aborted mid-stream */ }
+      if (controller.signal.aborted) return
+      // Let the intercept's own teardown push its suspend frames into the
+      // OLD channel before Core would reopen — the reopen reads the NEW one.
+      await new Promise(resolve => setImmediate(resolve))
+      openGeneration()
+    }
+  })()
+  t.after(() => reading)
+  /** The real Core WebSocket close: the generation's AbortSignal fires. The
+   * merged stream tears down (suspend, not wipe); the reader reopens at once. */
+  const abortLocalLeg = () => { legController.abort(new Error('client api: Remote stream reconnect requested')) }
+  const serverId = client.handshakeInfo.serverId
+  const nextRoute = async (...previous) => {
+    const find = () => frames.find(frame => frame.event === 'api-session/history-route' &&
+      frame.args[0].available && !previous.includes(frame.args[0].routeEpoch))?.args[0]
+    await waitFor(() => find() !== undefined)
+    const route = find()
+    assert.equal(route.serverId, serverId)
+    return route.routeEpoch
+  }
+  const address = { kind: 'session', sessionId: toVirtual(serverId, 'session-a') }
+  const marker = (epoch) => epoch === undefined ? {} : { verifiedHistoryWindow: true, historyRouteEpoch: epoch }
+  const follow = async (epoch, request = {}) => {
+    const stream = await gateway.wireStream.open('session/follow', { args: { request: {
+      address, ...marker(epoch), ...request,
+    } } }, undefined, peer, controller.signal)
+    return stream[Symbol.asyncIterator]()
+  }
+  const page = (epoch, request = {}) => gateway.rpcBridge('session/page', { args: { request: {
+    address, beforeSeq: 3, throughSeq: 8, ...marker(epoch), ...request,
+  } } }, controller.signal, peer)
+  const openWindow = (windowPeer = currentPeer) => {
+    const signal = new AbortController()
+    gate = makeLocalGate(signal.signal)
+    gate.push({ type: 'ready', clientId: 'another-window' })
+    gate.push({ type: 'emit', event: 'api-session/history-owner', args: [{ ownerEpoch: 'e2e-owner', supportsHistoryWindowStart: true }] })
+    const frames = []
+    const reading = (async () => {
+      const events = await gateway.wireStream.open('$events', { args: {} }, undefined, windowPeer, signal.signal)
+      for await (const frame of events) frames.push(frame)
+    })()
+    const close = () => { signal.abort(); return reading }
+    t.after(close)
+    return { frames, close }
+  }
+  return {
+    abortLocalLeg, address, client, desktopRewinds, follow, frames, gateway, handle, nextRoute, openWindow, page, peer, pool, serverId, serverUrl,
+    closeInitialWindow() { reopen = false; abortLocalLeg(); return reading },
+    changePeer() { currentPeer = { principal: { kind: 'owner' } } },
+  }
+}
+
+test('verified history retries quota refusal only on its original event route', async (t) => {
+  const service = {}
+  let limit = 1
+  let admissions = 0
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service,
+    maxStreamsPerDevice: () => { admissions += 1; return limit },
+    invoke: () => ({ records: [] }),
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const epoch = await browser.nextRoute()
+  const before = admissions
+  const follow = await browser.follow(epoch)
+  const first = follow.next()
+  await waitFor(() => admissions > before)
+  assert.equal(env.streams.length, 0)
+  limit = 2
+  await waitFor(() => env.streams.length === 1)
+  env.streams[0].push({ type: 'snapshot', header: { id: 'session-a' }, cursor: 0, hasMore: false, records: [] })
+  env.streams[0].finish()
+  assert.equal((await first).value.header.id, browser.address.sessionId)
+  assert.equal((await follow.next()).done, true)
+
+  limit = 1
+  const beforeRevocation = admissions
+  const revoked = await browser.follow(epoch)
+  const failed = assert.rejects(revoked.next(), { code: 'history-route-changed' })
+  await waitFor(() => admissions > beforeRevocation)
+  browser.abortLocalLeg()
+  await failed
+  assert.equal(env.streams.length, 1, 'no stream opened on the retired event route')
+})
+
+test('verified history reads use the live session service and bypass populated legacy caches', async (t) => {
+  const service = {}
+  let pageVersion = 0
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service,
+    invoke: (call) => call.method === 'page' ? { records: [], version: ++pageVersion } : { items: [] },
+  })
+  const browser = await openHistoryBrowser(t, env)
+  assert.equal(browser.client.handshakeInfo.supportsVerifiedHistoryWindow, true)
+  const epoch = await browser.nextRoute()
+  assert.equal(browser.frames[0].type, 'ready')
+
+  const snapshot = (cursor) => ({ type: 'snapshot', header: { id: 'session-a' }, cursor, hasMore: true, records: [] })
+  const legacy = await browser.follow()
+  const first = legacy.next()
+  await waitFor(() => env.streams.length === 1)
+  env.streams[0].push(snapshot(8))
+  env.streams[0].finish()
+  assert.equal((await first).value.cursor, 8)
+  assert.equal((await legacy.next()).done, true)
+  assert.equal(browser.handle.historyCacheStats().snapshotCount, 1)
+
+  const cold = await browser.follow(epoch, { activate: true, assistantStream: true })
+  const coldFirst = cold.next()
+  await waitFor(() => env.streams.length === 2)
+  assert.deepEqual(env.streams[1].call.args.request, { ...FOLLOW_ARGS.request, activate: true, assistantStream: true })
+  env.streams[1].push({ ...snapshot(1), assistantStream: { revision: 1 } })
+  env.streams[1].finish()
+  const opening = (await coldFirst).value
+  assert.equal(opening.cursor, 1, 'the populated legacy cache did not win')
+  assert.equal(opening.header.id, browser.address.sessionId)
+  assert.deepEqual(opening.assistantStream, { revision: 1 })
+  assert.equal((await cold.next()).done, true)
+
+  const extended = await browser.follow(epoch, { historyWindowStart: 0, assistantStream: true })
+  const expanded = extended.next()
+  await waitFor(() => env.streams.length === 3)
+  assert.deepEqual(env.streams[2].call.args.request, { ...FOLLOW_ARGS.request, historyWindowStart: 0, assistantStream: true })
+  env.streams[2].push(snapshot(2))
+  env.streams[2].finish()
+  assert.equal((await expanded).value.cursor, 2)
+  await extended.return()
+
+  assert.equal((await browser.page()).value.version, 1)
+  assert.equal((await browser.page()).value.version, 1, 'old request still hits the page cache')
+  assert.equal((await browser.page(epoch)).value.version, 2)
+  assert.equal((await browser.page(epoch)).value.version, 3)
+  const lastPage = env.invokeCalls.filter(call => call.method === 'page').at(-1)
+  assert.deepEqual(lastPage.args.request, { ...FOLLOW_ARGS.request, beforeSeq: 3, throughSeq: 8 })
+  const rejected = await browser.gateway.rpcBridge('session/page', { args: { request: {
+    address: browser.address, verifiedHistoryWindow: true, historyRouteEpoch: epoch,
+  } } }, undefined, { principal: { kind: 'owner' } })
+  assert.equal(rejected.error.code, 'history-route-changed')
+})
+
+test('verified history invalidates inactive descendant history and resumes other reads on the new route', async (t) => {
+  const service = {}
+  const parents = new Map([['child', 'parent'], ['parent', 'grandparent']])
+  const env = await boot({
+    shared: ['session-a', 'grandparent'], parentOf: id => parents.get(id),
+    getHistoryWindowService: () => service, invoke: () => ({ records: [] }),
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const epoch = await browser.nextRoute()
+  const address = { kind: 'subagent', parentSessionId: toVirtual(browser.serverId, 'parent'), childSessionId: 'child', mode: 'continuable' }
+  assert.equal((await browser.page(epoch, { address })).ok, true)
+  assert.equal((await browser.page(undefined, { address })).ok, true)
+  assert.equal(browser.handle.historyCacheStats().pageCount, 1)
+  assert.equal(env.handler.viewerCount('child'), 0)
+  env.store.unshare('grandparent', 'manual')
+  const nextEpoch = await browser.nextRoute(epoch)
+  assert.deepEqual(browser.frames.filter(frame => frame.event === 'api-session/history-unshared').map(frame => frame.args[0]), [
+    { serverId: browser.serverId, routeEpoch: epoch, sessionId: toVirtual(browser.serverId, 'grandparent') },
+  ])
+  assert.ok(browser.frames.some(frame => frame.event === 'api-session/history-route' &&
+    frame.args[0].routeEpoch === epoch && !frame.args[0].available))
+  assert.equal(browser.handle.historyCacheStats().pageCount, 0)
+  assert.equal((await browser.page(epoch)).error.code, 'history-route-changed')
+  assert.equal((await browser.page(nextEpoch, { address })).error.code, 'not-shared')
+  assert.equal((await browser.page(nextEpoch)).ok, true)
+})
+
+test('the browser receives a rewind and keeps its verified route for the next page', async (t) => {
+  const service = {}
+  let version = 0
+  const env = await boot({ shared: ['session-a'], getHistoryWindowService: () => service,
+    invoke: () => ({ records: [], version: ++version }) })
+  const browser = await openHistoryBrowser(t, env)
+  const epoch = await browser.nextRoute()
+  const before = await browser.page()
+  assert.ok(before.ok)
+  assert.deepEqual((await browser.page()).value, before.value)
+  env.handler.invalidateHistoryPages('session-a')
+  const notifications = () => browser.frames.filter(frame => frame.event === 'api-session/history-rewound')
+  await waitFor(() => notifications().length === 1)
+  assert.deepEqual(notifications()[0].args[0], {
+    serverId: browser.serverId, routeEpoch: epoch, sessionId: toVirtual(browser.serverId, 'session-a'),
+  })
+  assert.ok(!browser.frames.some(frame => frame.event === 'api-session/history-unshared'))
+  assert.equal(browser.handle.historyCacheStats().pageCount, 0)
+  const fresh = await browser.page(epoch)
+  assert.ok(fresh.ok)
+  assert.ok(fresh.value.version > before.value.version)
+})
+
+test('verified history rejects a delayed page after a standalone event leg loss and a same-server re-pair', async (t) => {
+  const service = {}
+  let releasePage
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service,
+    invoke: (call) => call.method === 'page' ? new Promise(resolve => { releasePage = resolve }) : { items: [] },
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const epoch = await browser.nextRoute()
+  const late = browser.page(epoch)
+  await waitFor(() => releasePage !== undefined)
+  env.eventsGates.at(-1).finish()
+  const result = await late
+  assert.equal(result.error.code, 'history-route-changed')
+  releasePage({ records: [{ value: 'old event leg' }] })
+  const nextEpoch = await browser.nextRoute(epoch)
+  assert.equal(browser.client.state, 'online')
+
+  releasePage = undefined
+  const afterPair = browser.page(nextEpoch)
+  await waitFor(() => releasePage !== undefined)
+  const paired = await pairDesktop(env.gwPort, 'history replacement')
+  const replaced = await browser.pool.pair({ serverUrl: browser.serverUrl, token: paired.token, deviceId: paired.id })
+  assert.equal(replaced.ok, true)
+  assert.equal(replaced.replaced, true)
+  assert.equal(replaced.entry.client, browser.client)
+  assert.equal((await afterPair).error.code, 'history-route-changed')
+  releasePage({ records: [{ value: 'old credentials' }] })
+  const replacedEpoch = await browser.nextRoute(epoch, nextEpoch)
+  const beforeReplacement = routeFrames(browser).find(frame => frame.routeEpoch === nextEpoch)
+  const afterReplacement = routeFrames(browser).find(frame => frame.routeEpoch === replacedEpoch)
+  assert.notEqual(afterReplacement.cacheEpoch, beforeReplacement.cacheEpoch)
+  assert.ok(afterReplacement.cacheRevision > beforeReplacement.cacheRevision)
+  assert.ok(routeFrames(browser).some(frame => frame.revokedCacheEpoch === beforeReplacement.cacheEpoch))
+  assert.equal((await browser.page(nextEpoch)).error.code, 'history-route-changed')
+  releasePage = undefined
+  const freshPage = browser.page(replacedEpoch)
+  await waitFor(() => releasePage !== undefined)
+  releasePage({ records: [] })
+  assert.equal((await freshPage).ok, true)
+
+  assert.equal(browser.pool.unpair(replaced.entry.entryId), true)
+  await waitFor(() => routeFrames(browser).some(frame => frame.revokedCacheEpoch === afterReplacement.cacheEpoch))
+  const revoked = routeFrames(browser).find(frame => frame.revokedCacheEpoch === afterReplacement.cacheEpoch)
+  assert.equal(revoked.cacheRevision, afterReplacement.cacheRevision)
+})
+
+test('verified history replaces an idle event leg when the capable Core service changes', async (t) => {
+  let service = {}
+  const env = await boot({
+    shared: ['session-a'], heartbeatMs: 25, getHistoryWindowService: () => service,
+    invoke: () => ({ records: [] }),
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const epoch = await browser.nextRoute()
+  service = {}
+  const nextEpoch = await browser.nextRoute(epoch)
+  const previousLeg = env.eventsGates.at(-1)
+  assert.ok(browser.frames.some(frame => frame.event === 'api-session/history-route' &&
+    frame.args[0].routeEpoch === epoch && !frame.args[0].available))
+  assert.equal((await browser.page(epoch)).error.code, 'history-route-changed')
+  assert.equal((await browser.page(nextEpoch)).ok, true)
+
+  // The new leg can open during a temporary service gap, with handshake info
+  // still reporting support. Recovery must also notice undefined → service.
+  service = undefined
+  await waitFor(() => env.eventsGates.at(-1) !== previousLeg)
+  service = {}
+  const recovered = await browser.nextRoute(epoch, nextEpoch)
+  assert.equal((await browser.page(recovered)).ok, true)
+})
+
+test('verified history rechecks delayed page errors at the target after a share was withdrawn and restored', async (t) => {
+  let rejectPage
+  const service = {}
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service,
+    invoke: () => new Promise((_resolve, reject) => { rejectPage = reject }),
+  })
+  const controller = new AbortController()
+  t.after(async () => {
+    controller.abort()
+    await env.stop()
+  })
+  const events = env.client.openStream('$zr', 'events', {}, controller.signal, { historyEvents: true })[Symbol.asyncIterator]()
+  const [ready] = await collectFrames(events, 1)
+  assert.equal(ready.type, 'history-ready')
+  const late = env.client.invoke('session', 'page', FOLLOW_ARGS, undefined, ready.leg)
+  const refused = assert.rejects(late, error => error.code === 'history-route-changed')
+  await waitFor(() => rejectPage !== undefined)
+  env.store.unshare('session-a', 'manual')
+  env.store.share('session-a')
+  rejectPage(Object.assign(new Error('superseded Host result'), { code: 'gateway/bad-request' }))
+  await refused
+  controller.abort()
+  await events.return()
+})
+
+test('verified history declines pending page results across an unshare and re-share', async (t) => {
+  let resolvePage
+  const service = {}
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service,
+    invoke: () => new Promise(resolve => { resolvePage = resolve }),
+  })
+  const controller = new AbortController()
+  t.after(async () => { controller.abort(); await env.stop() })
+  const events = env.client.openStream('$zr', 'events', {}, controller.signal, { historyEvents: true })[Symbol.asyncIterator]()
+  const [ready] = await collectFrames(events, 1)
+  assert.equal(ready.type, 'history-ready')
+  const late = env.client.invoke('session', 'page', FOLLOW_ARGS, undefined, ready.leg)
+  const refused = assert.rejects(late, error => error.code === 'history-route-changed')
+  await waitFor(() => resolvePage !== undefined)
+  env.store.unshare('session-a', 'manual')
+  env.store.share('session-a')
+  resolvePage({ records: [{ value: 'synthetic old read' }] })
+  await refused
+  const changes = await collectFrames(events, 2)
+  const updated = changes.find(frame => frame.type === 'history-unshared')
+  assert.ok(updated)
+  assert.notEqual(updated.leg, ready.leg)
+  assert.notEqual(updated.shareEpoch, ready.shareEpoch)
+  await assert.rejects(env.client.invoke('session', 'page', FOLLOW_ARGS, undefined, ready.leg), error => error.code === 'history-route-changed')
+  resolvePage = undefined
+  const fresh = env.client.invoke('session', 'page', FOLLOW_ARGS, undefined, updated.leg)
+  await waitFor(() => resolvePage !== undefined)
+  resolvePage({ records: [] })
+  assert.deepEqual(await fresh, { records: [] })
+})
+
+test('v4 pages require the current share epoch and recheck the Host version before publishing', async (t) => {
+  let current = true
+  let authorized
+  const service = {
+    readRelayHistoryPage: async (request, _signal, check) => {
+      assert.equal(request.remoteHistoryPageVersion, 4)
+      authorized = check()
+      return request.ifRemoteHistoryVersion === 'host-version'
+        ? { notModified: true, historyVersion: 'host-version' }
+        : { records: [], historyVersion: 'host-version', header: { id: 'session-a' } }
+    },
+    async *followRelayHistory(request, _signal, check) {
+      assert.equal(check(), true)
+      assert.equal(request.address.sessionId, 'session-a')
+      yield { type: 'snapshot', header: { id: 'session-a' }, records: [], historyVersion: 'host-version',
+        desktopHistoryOpening: request.desktopHistoryOpening, cursor: 4 }
+    },
+    isCurrentRelayHistoryVersion: (id, version) => current && id === 'session-a' && version === 'host-version',
+  }
+  const env = await boot({ shared: ['session-a'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }) })
+  const controller = new AbortController()
+  t.after(async () => { controller.abort(); await env.stop() })
+  const events = env.client.openStream('$zr', 'events', {}, controller.signal, { historyEvents: true })[Symbol.asyncIterator]()
+  const [ready] = await collectFrames(events, 1)
+  const read = (epoch) => env.client.invoke('session', 'page', FOLLOW_ARGS, undefined, ready.leg, epoch)
+  await assert.rejects(read('invalid-epoch'), error => error.code === 'history-route-changed')
+  assert.equal(authorized, undefined)
+  assert.deepEqual(await read(ready.shareEpoch), { records: [], historyVersion: 'host-version', header: { id: 'session-a' } })
+  assert.equal(authorized, true)
+  assert.equal(ready.historyPageVersion, 4)
+  const browser = await openHistoryBrowser(t, env)
+  const epoch = await browser.nextRoute()
+  const route = browser.frames.find(frame => frame.event === 'api-session/history-route' && frame.args[0].routeEpoch === epoch)
+  assert.equal(route.args[0].historyPageVersion, 4)
+  assert.deepEqual(await browser.page(epoch, { localHistoryVersion: true }), { ok: true, value: { records: [] } })
+  const page = await browser.page(epoch, { remoteHistoryPageVersion: 4 })
+  assert.deepEqual(page, { ok: true, value: { records: [], historyVersion: 'host-version', header: { id: 'session-a' } } })
+  env.handler.invalidateHistoryPages('session-a')
+  await waitFor(() => browser.desktopRewinds.length === 1)
+  const scope = { serverId: browser.serverId, cacheEpoch: route.args[0].cacheEpoch, cacheRevision: route.args[0].cacheRevision }
+  const id = toVirtual(browser.serverId, 'session-a')
+  assert.deepEqual(browser.desktopRewinds[0], { id, scope })
+  assert.deepEqual(await browser.handle.readDesktopHistoryPage(id, scope, 8, 3, controller.signal), { ...page.value, header: { id } })
+  assert.deepEqual(await browser.handle.readDesktopHistoryPage(id, scope, 8, 3, controller.signal, 'host-version'), {
+    notModified: true, historyVersion: 'host-version',
+  })
+  assert.equal(await browser.handle.readDesktopHistoryPage(id, { ...scope, cacheRevision: scope.cacheRevision + 1 }, 8, 3, controller.signal),
+    undefined)
+  const desktopHistoryOpening = { historyVersion: 'host-version', startSeq: 0, endSeq: 5 }
+  const follow = () => env.client.openStream('session', 'follow', {
+    request: { ...FOLLOW_ARGS.request, remoteHistoryPageVersion: 4, desktopHistoryOpening },
+  }, controller.signal, { historyEventLeg: ready.leg })[Symbol.asyncIterator]()
+  assert.deepEqual((await collectFrames(follow(), 1))[0].desktopHistoryOpening, desktopHistoryOpening)
+  current = false
+  await assert.rejects(read(ready.shareEpoch), error => error.code === 'history-version-changed')
+  await assert.rejects(follow().next(), error => error.code === 'history-version-changed')
+})
+
+test('legacy history declines pending pages across a share change and accepts fresh ones', async (t) => {
+  let resolvePage
+  const env = await boot({
+    shared: ['session-a'], invoke: () => new Promise(resolve => { resolvePage = resolve }),
+  })
+  t.after(() => env.stop())
+  const pending = env.client.invoke('session', 'page', FOLLOW_ARGS)
+  const refused = assert.rejects(pending, error => error.code === 'history-route-changed')
+  await waitFor(() => resolvePage !== undefined)
+  env.store.unshare('session-a', 'manual')
+  env.store.share('session-a')
+  resolvePage({ records: [{ value: 'synthetic old read' }] })
+  await refused
+  resolvePage = undefined
+  const fresh = env.client.invoke('session', 'page', FOLLOW_ARGS)
+  await waitFor(() => resolvePage !== undefined)
+  const response = { records: [] }
+  resolvePage(response)
+  assert.deepEqual(await fresh, response)
+})
+
+test('rewind invalidates only pending pages that depend on the changed session', async (t) => {
+  const pending = []
+  const env = await boot({
+    shared: ['session-a', 'session-b'],
+    invoke: call => new Promise(resolve => { pending.push({ args: call.args, resolve }) }),
+  })
+  t.after(() => env.stop())
+  const first = env.client.invoke('session', 'page', FOLLOW_ARGS)
+  const denied = assert.rejects(first, error => error.code === 'history-version-changed')
+  const second = env.client.invoke('session', 'page', { request: { address: { kind: 'session', sessionId: 'session-b' } } })
+  await waitFor(() => pending.length === 2)
+  env.handler.invalidateHistoryPages('session-a')
+  for (const entry of pending.splice(0)) entry.resolve({ records: [] })
+  await denied
+  assert.deepEqual(await second, { records: [] })
+  const fresh = env.client.invoke('session', 'page', FOLLOW_ARGS)
+  await waitFor(() => pending.length === 1)
+  pending[0].resolve({ records: [] })
+  assert.deepEqual(await fresh, { records: [] })
+})
+
+test('rewind is sent proactively on the current verified event leg only for a shared session', async (t) => {
+  const service = {}
+  const env = await boot({ shared: ['session-a'], getHistoryWindowService: () => service })
+  const controller = new AbortController()
+  t.after(async () => { controller.abort(); await env.stop() })
+  const events = env.client.openStream('$zr', 'events', {}, controller.signal, { historyEvents: true })[Symbol.asyncIterator]()
+  const [ready, upstreamReady] = await collectFrames(events, 2)
+  assert.equal(ready.type, 'history-ready')
+  assert.equal(upstreamReady.type, 'ready')
+  env.handler.invalidateHistoryPages('private-session')
+  env.handler.invalidateHistoryPages('session-a')
+  const [rewound] = await collectFrames(events, 1)
+  assert.deepEqual(rewound, { type: 'history-rewound', leg: ready.leg, shareEpoch: ready.shareEpoch, sessionId: 'session-a' })
+})
+
+test('a Zen relay without the Core history capability keeps unmarked reads and declines marked reads', async (t) => {
+  const env = await boot({ shared: ['session-a'], invoke: () => ({ records: [] }) })
+  const browser = await openHistoryBrowser(t, env)
+  await waitFor(() => env.eventsGates.length > 0)
+  assert.equal(browser.client.handshakeInfo.supportsVerifiedHistoryWindow, undefined)
+  assert.equal((await browser.page()).ok, true)
+  assert.equal((await browser.page('old-epoch')).error.code, 'history-route-changed')
+  assert.equal(browser.frames.some(frame => frame.event === 'api-session/history-route'), false)
+})
+
+// ---- Continuity: a PROVEN transient leg loss suspends the route; every other
+// close is terminal. The Core keeps authorized history across a suspend only
+// when the resume carries the same opaque continuityEpoch; routeEpoch still
+// rotates per leg so in-flight requests on the old leg stay fenced.
+
+/** All history-route frames, in arrival order. */
+const routeFrames = (browser) => browser.frames.filter(frame => frame.event === 'api-session/history-route').map(frame => frame.args[0])
+/** Wait until the nth history-route frame lands and return the slice. */
+async function routeFramesAtLeast(browser, n) {
+  await waitFor(() => routeFrames(browser).length >= n)
+  return routeFrames(browser)
+}
+const isUuid = (value) => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(value)
+
+test('history cache authorization is shared across windows and revoked on unshare and peer change', async (t) => {
+  const service = {}
+  const env = await boot({
+    shared: ['session-a', 'session-b'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }),
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const first = (await routeFramesAtLeast(browser, 1))[0]
+  const second = browser.openWindow()
+  const [other] = await routeFramesAtLeast(second, 1)
+  assert.ok(isUuid(first.cacheEpoch))
+  assert.ok(Number.isSafeInteger(first.cacheRevision))
+  assert.equal(other.cacheEpoch, first.cacheEpoch)
+  assert.equal(other.cacheRevision, first.cacheRevision)
+  assert.notEqual(other.routeEpoch, first.routeEpoch)
+  assert.notEqual(other.continuityEpoch, first.continuityEpoch)
+
+  env.store.unshare('session-b', 'manual')
+  const stillAuthorized = (window) => routeFrames(window).find(frame => frame.available && frame.cacheEpoch !== first.cacheEpoch)
+  await waitFor(() => stillAuthorized(browser) !== undefined && stillAuthorized(second) !== undefined)
+  const renewed = stillAuthorized(browser)
+  assert.ok(renewed.cacheRevision > first.cacheRevision)
+  assert.equal(stillAuthorized(second).cacheEpoch, renewed.cacheEpoch)
+  for (const window of [browser, second]) {
+    const revoked = routeFrames(window).find(frame => frame.revokedCacheEpoch === first.cacheEpoch && !frame.available)
+    assert.equal(revoked?.cacheRevision, first.cacheRevision)
+  }
+  assert.equal((await browser.page(other.routeEpoch)).error.code, 'history-route-changed')
+  assert.equal((await browser.page(renewed.routeEpoch)).ok, true)
+
+  browser.changePeer()
+  const newOwner = browser.openWindow()
+  const [newOwnerRoute] = await routeFramesAtLeast(newOwner, 1)
+  assert.notEqual(newOwnerRoute.cacheEpoch, renewed.cacheEpoch)
+  assert.ok(newOwnerRoute.cacheRevision > renewed.cacheRevision)
+  assert.ok(routeFrames(browser).some(frame => frame.revokedCacheEpoch === renewed.cacheEpoch))
+  assert.equal((await browser.page(renewed.routeEpoch)).error.code, 'history-route-changed')
+})
+
+test('history cache authorization survives the last window closing and checks for unshare on reopen', async (t) => {
+  const service = {}
+  const env = await boot({
+    shared: ['session-a', 'session-b'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }),
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const [first] = await routeFramesAtLeast(browser, 1)
+  await browser.closeInitialWindow()
+  const reopened = browser.openWindow()
+  await waitFor(() => routeFrames(reopened).some(frame => frame.available))
+  const same = routeFrames(reopened).find(frame => frame.available)
+  assert.equal(same.cacheEpoch, first.cacheEpoch)
+  assert.equal(same.cacheRevision, first.cacheRevision)
+  assert.notEqual(same.routeEpoch, first.routeEpoch)
+  await reopened.close()
+  env.store.unshare('session-b', 'manual')
+
+  const refreshed = browser.openWindow()
+  await waitFor(() => routeFrames(refreshed).some(frame => frame.available))
+  const frames = routeFrames(refreshed)
+  const fresh = frames.find(frame => frame.available)
+  assert.ok(fresh.cacheRevision > first.cacheRevision)
+  assert.notEqual(fresh.cacheEpoch, first.cacheEpoch)
+  const revoke = frames.find(frame => frame.revokedCacheEpoch === first.cacheEpoch)
+  assert.ok(revoke !== undefined && frames.indexOf(revoke) < frames.indexOf(fresh))
+})
+
+test('history cache authorization retries a delayed ready from a superseded share generation', async (t) => {
+  const service = {}
+  const env = await boot({
+    shared: ['session-a', 'session-b'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }),
+  })
+  let holdNext = false
+  let releaseReady
+  const fetchImpl = async (url, init) => {
+    if (!holdNext || typeof url !== 'string' || !url.endsWith('/relay/v1/stream')) return fetch(url, init)
+    holdNext = false
+    const response = await fetch(url, init)
+    return holdHistoryReady(response, (release) => { releaseReady = release })
+  }
+  const browser = await openHistoryBrowser(t, env, { fetchImpl })
+  const [first] = await routeFramesAtLeast(browser, 1)
+  holdNext = true
+  const delayed = browser.openWindow()
+  await waitFor(() => releaseReady !== undefined)
+  t.after(() => releaseReady())
+
+  env.store.unshare('session-b', 'manual')
+  const next = await browser.nextRoute(first.routeEpoch)
+  const current = routeFrames(browser).find(frame => frame.routeEpoch === next)
+  assert.ok(current.cacheRevision > first.cacheRevision)
+  releaseReady()
+  await waitFor(() => routeFrames(delayed).some(frame => frame.available))
+  const ready = routeFrames(delayed).find(frame => frame.available)
+  assert.equal(ready.cacheEpoch, current.cacheEpoch)
+  assert.equal(ready.cacheRevision, current.cacheRevision)
+  assert.equal((await browser.page(ready.routeEpoch)).ok, true)
+})
+
+test('a parked peer suspends verified history without removing the row and reopens only after handshake', async t => {
+  const service = {}
+  const env = await boot({ shared: ['session-a'], getHistoryWindowService: () => service,
+    invoke: call => call.method === 'page' ? { records: [] } : { items: [] } })
+  const browser = await openHistoryBrowser(t, env)
+  const first = (await routeFramesAtLeast(browser, 1))[0]
+  const { client } = browser
+  client.disconnect()
+  const suspended = (await routeFramesAtLeast(browser, 2))[1]
+  assert.equal(suspended.suspended, true)
+  assert.equal(suspended.continuityEpoch, first.continuityEpoch)
+  assert.equal(client.state, 'offline')
+  assert.equal(client.nextRetryAt, null)
+  assert.equal(client.reconnect(), false)
+  assert.equal(client.networkRestored(), false)
+  await assert.rejects(client.invoke('session', 'prompt', {}), { code: 'offline' })
+  assert.equal(browser.frames.some(frame => frame.event === 'api-session/removed'), false)
+  client.resume()
+  const resumed = (await routeFramesAtLeast(browser, 3))[2]
+  assert.equal(resumed.available, true)
+  assert.equal(resumed.continuityEpoch, first.continuityEpoch)
+  assert.notEqual(resumed.routeEpoch, first.routeEpoch)
+  assert.equal((await browser.page(resumed.routeEpoch)).ok, true)
+})
+
+test('continuity: a transport death of the Zen leg suspends with the same continuityEpoch and the resume keeps it', async (t) => {
+  const service = {}
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service,
+    invoke: (call) => call.method === 'page' ? { records: [] } : { items: [] },
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const opened = (await routeFramesAtLeast(browser, 1))[0]
+  assert.equal(opened.available, true)
+  assert.ok(isUuid(opened.continuityEpoch), `continuityEpoch is an opaque UUID, got ${JSON.stringify(opened)}`)
+  assert.equal(opened.suspended, undefined)
+  assert.ok(isUuid(opened.routeEpoch))
+  // The replay is gated on Core's owner notice, which the fake sends right
+  // after `ready`; the owner frame precedes every history-route frame.
+  const ownerIndex = browser.frames.findIndex(frame => frame.event === 'api-session/history-owner')
+  const routeIndex = browser.frames.findIndex(frame => frame.event === 'api-session/history-route')
+  assert.ok(ownerIndex >= 0 && ownerIndex < routeIndex, 'history-owner precedes the first history-route replay')
+  // Warm the Zen cache the way the existing verified-history test does: an
+  // UNMARKED legacy follow delivers a snapshot (putSnapshot), which the
+  // suspend must then preserve. (Verified pages are never cached — the
+  // pageCacheable gate requires `!verified`.)
+  const snapshot = { type: 'snapshot', header: { id: 'session-a' }, cursor: 8, hasMore: true, records: [] }
+  const legacy = await browser.follow()
+  const firstLegacy = legacy.next()
+  await waitFor(() => env.streams.length === 1)
+  env.streams[0].push(snapshot)
+  env.streams[0].finish()
+  assert.equal((await firstLegacy).value.cursor, 8)
+  await waitFor(() => browser.handle.historyCacheStats().snapshotCount === 1)
+  assert.equal((await browser.page(opened.routeEpoch)).ok, true)
+
+  // Kill every live upstream connection at the proxy: the Zen `$zr/events`
+  // stream resets mid-body — the real transport death RelayClient maps to
+  // the typed `offline`, and the reconnect ladder (1s first step) reopens it.
+  env.dropUpstreams()
+  await new Promise(r => setTimeout(r, 300))
+  await waitFor(() => routeFrames(browser).length >= 2)
+  const suspended = routeFrames(browser)[1]
+  assert.deepEqual(
+    { available: suspended.available, suspended: suspended.suspended, continuityEpoch: suspended.continuityEpoch, routeEpoch: suspended.routeEpoch },
+    { available: false, suspended: true, continuityEpoch: opened.continuityEpoch, routeEpoch: opened.routeEpoch },
+    'the suspend reuses the dead leg\'s routeEpoch and the SAME continuityEpoch',
+  )
+  // The Zen cache survived the gap (the existing 30 min offline TTL owns it).
+  assert.equal(browser.handle.historyCacheStats().snapshotCount, 1, 'suspend must not wipe the Zen history cache')
+
+  // The ladder reopens on its own (real clock, first step ~1s): the resume
+  // carries the SAME continuityEpoch on a NEW routeEpoch.
+  const resumedFrames = await routeFramesAtLeast(browser, 3)
+  const resumed = resumedFrames[2]
+  assert.equal(resumed.available, true)
+  assert.equal(resumed.suspended, undefined)
+  assert.equal(resumed.continuityEpoch, opened.continuityEpoch, 'the resume carries the SAME continuityEpoch')
+  assert.notEqual(resumed.routeEpoch, opened.routeEpoch, 'routeEpoch still rotates per leg')
+  // The old leg's epoch is dead even after resume; the new one serves.
+  assert.equal((await browser.page(opened.routeEpoch)).error.code, 'history-route-changed')
+  assert.equal((await browser.page(resumed.routeEpoch)).ok, true)
+  // The leg never rides the frame.
+  for (const frame of routeFrames(browser)) assert.equal(frame.leg, undefined)
+})
+
+test('continuity: an unshare rotates the Host leg and the next route mints a fresh continuityEpoch and wipes the cache', async (t) => {
+  const service = {}
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }),
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const first = (await routeFramesAtLeast(browser, 1))[0]
+  assert.equal((await browser.page(first.routeEpoch)).ok, true)
+  // An UNMARKED page is the cacheable kind (the verified one never is).
+  assert.equal((await browser.page()).ok, true)
+  assert.equal(browser.handle.historyCacheStats().pageCount, 1)
+
+  env.store.unshare('session-a', 'manual')
+  await browser.nextRoute(first.routeEpoch)
+  const afterUnshare = routeFrames(browser).filter(frame => frame.revokedCacheEpoch === undefined)
+  const closed = afterUnshare[1]
+  assert.equal(closed.available, false)
+  assert.equal(closed.suspended, undefined, 'an unshare is terminal — never a suspend')
+  assert.equal(closed.continuityEpoch, first.continuityEpoch)
+  const reopened = afterUnshare[2]
+  assert.equal(reopened.available, true)
+  assert.notEqual(reopened.continuityEpoch, first.continuityEpoch, 'a rotated Host leg never resumes the old continuity')
+  assert.equal(browser.handle.historyCacheStats().pageCount, 0, 'the terminal close wipes the Zen cache exactly as before')
+  assert.equal((await browser.page(first.routeEpoch)).error.code, 'history-route-changed')
+})
+
+test('continuity: a suspend followed by an unshare before any resume never resumes the suspended continuity', async (t) => {
+  const service = {}
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }),
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const first = (await routeFramesAtLeast(browser, 1))[0]
+  assert.equal((await browser.page()).ok, true)
+  assert.equal(browser.handle.historyCacheStats().pageCount, 1)
+  env.dropUpstreams()
+  const suspended = (await routeFramesAtLeast(browser, 2))[1]
+  assert.equal(suspended.suspended, true)
+  assert.equal(browser.handle.historyCacheStats().pageCount, 1, 'the suspend keeps the cache')
+
+  // Unshare while the leg is down (Host-side, synchronous, before the 1s
+  // ladder reconnects). The reopen reaches a Host whose share table no
+  // longer carries session-a under the suspended leg's authority: the
+  // terminal `history-unshared` path runs and the suspended continuity
+  // must NOT be resumed onto the next route.
+  env.store.unshare('session-a', 'manual')
+  // Read frames AFTER the predicate: the reopen's `available:true` is the
+  // frame that proves the Zen leg is back; only then judge the sequence.
+  const reopenedFrame = async () => {
+    await waitFor(() => routeFrames(browser).slice(2).some(frame => frame.available))
+    return routeFrames(browser).slice(2).find(frame => frame.available)
+  }
+  const afterReopen = await reopenedFrame()
+  // The terminal close of the suspended entry (Core must discard it)…
+  await waitFor(() => routeFrames(browser).slice(2).some(frame => !frame.available && !frame.suspended))
+  const terminalFrames = routeFrames(browser).slice(2).filter(frame => !frame.available && !frame.suspended)
+  // …names the SUSPENDED entry's epochs, never the fresh route's.
+  for (const frame of terminalFrames) {
+    if (frame.revokedCacheEpoch !== undefined) continue
+    assert.equal(frame.continuityEpoch, first.continuityEpoch, 'the terminal frame closes the suspended continuity')
+    assert.equal(frame.routeEpoch, suspended.routeEpoch, "the terminal frame names the dead leg's routeEpoch")
+  }
+  // NO later available frame may reuse the suspended continuityEpoch…
+  assert.notEqual(afterReopen.continuityEpoch, first.continuityEpoch, 'the dead suspended continuity is never resumed')
+  assert.notEqual(afterReopen.routeEpoch, suspended.routeEpoch, 'the reopen is a fresh leg')
+  // …and the Zen cache is purged with the dropped entry.
+  await waitFor(() => browser.handle.historyCacheStats().pageCount === 0)
+  assert.equal(browser.handle.historyCacheStats().pageCount, 0)
+})
+
+test('continuity: a Core WebSocket close (caller AbortSignal) suspends, and the same-peer reopen re-announces after the owner notice', async (t) => {
+  const service = {}
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }),
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const first = (await routeFramesAtLeast(browser, 1))[0]
+  assert.equal(browser.handle.historyCacheStats().pageCount, 0)
+
+  // Core's real carrier loss: the RemoteStream is stopped, which aborts
+  // the `$events` caller signal. The intercept is still installed and the
+  // browser peer is unchanged, so this is a TRANSIENT loss: the routes
+  // suspend (NOT wiped), and Core reopens `$events` under the same peer.
+  browser.abortLocalLeg()
+  const suspended = (await routeFramesAtLeast(browser, 2))[1]
+  assert.equal(suspended.suspended, true, 'a caller abort under a live install suspends')
+  assert.equal(suspended.continuityEpoch, first.continuityEpoch)
+  assert.equal(suspended.routeEpoch, first.routeEpoch)
+
+  // Core's ConnectionController reopens at once: a fresh `$events` open
+  // under the SAME peer with its own `ready` + owner notice. The Zen leg is
+  // still offline (the ladder has not reconnected yet), so the reopen must
+  // RE-ANNOUNCE the suspended route — after the owner notice, with the dead
+  // leg's epoch — not resume it.
+  // The predicate IS the re-announcement: a suspended frame that belongs to
+  // the SECOND Web generation (the local `ready` after the abort came first).
+  const secondReady = () => browser.frames.filter(frame => frame.type === 'ready').length >= 2
+  await waitFor(() => secondReady() && routeFrames(browser).slice(2).some(frame => frame.suspended === true))
+  const ownerFrames = browser.frames.filter(frame => frame.event === 'api-session/history-owner')
+  const lastOwnerIndex = browser.frames.lastIndexOf(ownerFrames.at(-1))
+  const reannounced = routeFrames(browser).slice(2).find(frame => frame.suspended === true)
+  assert.ok(reannounced !== undefined, 'the suspended route is re-announced on the new generation')
+  assert.equal(reannounced.continuityEpoch, first.continuityEpoch)
+  assert.equal(reannounced.routeEpoch, first.routeEpoch, 're-announcement carries the dead leg\'s routeEpoch')
+  const reannounceIndex = browser.frames.findIndex(frame => frame.event === 'api-session/history-route' && frame.args[0] === reannounced)
+  assert.ok(lastOwnerIndex >= 0 && lastOwnerIndex < reannounceIndex, 'the re-announcement follows the owner notice')
+  assert.equal(browser.handle.historyCacheStats().pageCount, 0)
+})
+
+test('continuity: uninstall is terminal — a caller abort after uninstall never suspends or resumes', async (t) => {
+  const service = {}
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }),
+  })
+  const browser = await openHistoryBrowser(t, env)
+  const first = (await routeFramesAtLeast(browser, 1))[0]
+  // Uninstall flips `installed` and clears the map BEFORE any abort reaches
+  // the merged stream: nothing may be retained, so no later reopen can resume.
+  browser.handle.uninstall()
+  const framesBeforeAbort = routeFrames(browser).length
+  browser.abortLocalLeg()
+  // Give the teardown its tick (the suspend, if any, would land here), THEN
+  // judge — a synchronous read would race the merged stream's finally.
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  const after = routeFrames(browser).slice(framesBeforeAbort)
+  // The uninstall may close the LIVE route (a bare terminal frame is
+  // correct and expected); what must NEVER appear is a suspend.
+  for (const frame of after) assert.notEqual(frame.suspended, true, 'no suspend frame survives an uninstall')
+  assert.equal(routeFrames(browser).filter(frame => frame.suspended === true).length, 0, 'no suspend frame survives an uninstall')
+  assert.equal(browser.handle.historyCacheStats().pageCount, 0)
+  assert.notEqual(first.continuityEpoch, undefined)
+})
+
+test('continuity: a LEGACY Host (no shareEpoch) never suspends and emits the pre-continuity wire', async (t) => {
+  const service = {}
+  const env = await boot({
+    shared: ['session-a'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }),
+  })
+  const browser = await openHistoryBrowser(t, env, { fetchImpl: makeLegacyHostFetch() })
+  const first = (await routeFramesAtLeast(browser, 1))[0]
+  assert.equal(first.available, true)
+  // Pre-continuity wire: no continuityEpoch, no staged-send capability.
+  assert.equal(first.continuityEpoch, undefined, 'legacy route carries no continuityEpoch')
+  assert.equal(first.cacheEpoch, undefined)
+  assert.equal(first.cacheRevision, undefined)
+  assert.equal(first.supportsExpectedPromptTurn, undefined, 'legacy route advertises no staged-send capability')
+  assert.ok(isUuid(first.routeEpoch))
+
+  // A transport death must close TERMINALLY: the client cannot prove no
+  // unshare happened while detached, so it may not retain anything.
+  env.dropUpstreams()
+  await waitFor(() => routeFrames(browser).length >= 2)
+  const closed = routeFrames(browser)[1]
+  assert.equal(closed.available, false)
+  assert.equal(closed.suspended, undefined, 'a legacy Host never yields a suspend')
+  assert.equal(closed.continuityEpoch, undefined)
+  assert.equal(closed.routeEpoch, first.routeEpoch)
+  assert.equal(browser.handle.historyCacheStats().pageCount, 0)
+
+  // The ladder reopens a fresh legacy route — again bare.
+  const afterReopen = await routeFramesAtLeast(browser, 3)
+  const reopened = afterReopen[2]
+  assert.equal(reopened.available, true)
+  assert.equal(reopened.continuityEpoch, undefined)
+  assert.notEqual(reopened.routeEpoch, first.routeEpoch)
+  for (const frame of routeFrames(browser)) {
+    assert.equal(frame.suspended, undefined)
+    assert.equal(frame.continuityEpoch, undefined)
+    assert.equal(frame.supportsExpectedPromptTurn, undefined)
+  }
+})
+
+// ---- T32: the forwarded approval/question events, end to end --------------------
 
 /**
  * The sub-client's own DSH, faked at the seam the intercept wraps: async
@@ -1331,6 +2413,9 @@ async function bootStack(opts = {}) {
     secret: SECRET,
     store,
     gateway,
+    listDraftFileCandidates: opts.listDraftFileCandidates,
+    describeDraftPermissions: opts.describeDraftPermissions,
+    createWithFirstMessage: opts.createWithFirstMessage,
     serverInfo: {
       serverId: loadServerId(home),
       serverName: () => serverName,
@@ -1374,6 +2459,7 @@ async function bootStack(opts = {}) {
   env.serverId = loadServerId(home)
   env.token = paired.token
   env.deviceId = paired.id
+  env.gwPort = gwPort
   env.stop = async () => {
     handler.closeAll('e2e teardown')
     await stopAll({ close: (done) => { target.closeAllConnections(); target.close(done) } }, gw.child)
@@ -1385,16 +2471,73 @@ async function bootStack(opts = {}) {
 /** The REAL pool over one state file, with the intercept's pool hub wired
  * through a mutable ref (the handle does not exist at pool creation — the
  * same ordering src/index.ts lives with). */
-function makePool(stateFile) {
+function makePool(stateFile, extra = {}) {
   const wiring = { notePoolEvent: () => {} }
   const pool = createRelayPool({
     stateFile,
     computeOwnFingerprints: () => ({}),
     onStateChange: () => wiring.notePoolEvent(),
     onServerRemoved: () => wiring.notePoolEvent(),
+    ...extra,
   })
   return { pool, wiring }
 }
+
+/** Hold the actual Host's history-ready frame while another window advances. */
+function holdHistoryReady(response, onHold) {
+  const decode = new TextDecoder()
+  const encode = new TextEncoder()
+  let rest = ''
+  const body = response.body.pipeThrough(new TransformStream({
+    async transform(chunk, controller) {
+      rest += decode.decode(chunk, { stream: true })
+      const lines = rest.split('\n')
+      rest = lines.pop()
+      for (const line of lines) {
+        if (line.includes('"history-ready"')) await new Promise(onHold)
+        controller.enqueue(encode.encode(`${line}\n`))
+      }
+    },
+  }))
+  return new Response(body, { status: response.status, headers: response.headers })
+}
+
+/** Simulate an older Host by stripping shareEpoch from its history frames. */
+function makeLegacyHostFetch() {
+  return async (url, init) => {
+    const response = await fetch(url, init)
+    if (typeof url !== 'string' || !url.endsWith('/relay/v1/stream') || response.body === null) return response
+    const decode = new TextDecoder()
+    const encode = new TextEncoder()
+    let rest = ''
+    const rewrite = (chunk) => {
+      rest += decode.decode(chunk, { stream: true })
+      const lines = rest.split('\n')
+      rest = lines.pop() ?? ''
+      return lines.map((line) => {
+        if (line === '' || !line.includes('"history-ready"') && !line.includes('"history-unshared"')) return line
+        try {
+          const parsed = JSON.parse(line)
+          const frame = typeof parsed === 'object' && parsed !== null ? parsed.frame : undefined
+          if (typeof frame === 'object' && frame !== null) delete frame.shareEpoch
+          return JSON.stringify(parsed)
+        } catch { return line }
+      }).join('\n') + (lines.length > 0 ? '\n' : '')
+    }
+    const body = response.body.pipeThrough(new TransformStream({
+      transform(chunk, controller) {
+        const out = rewrite(chunk)
+        if (out !== '') controller.enqueue(encode.encode(out))
+      },
+      flush(controller) {
+        const tail = rest + decode.decode()
+        if (tail !== '') controller.enqueue(encode.encode(tail))
+      },
+    }))
+    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
+  }
+}
+
 
 /** The client routes (createClientHandler, pool mode) on a plain port, the
  * same composition the CLIENT role's mount serves. */
@@ -1420,6 +2563,62 @@ function postRoute(port, route, body) {
   })
 }
 
+test('a paired draft can choose a Host preset before any session is shared', async (t) => {
+  const calls = []
+  const invoke = ({ namespace, method, args }) => {
+    calls.push({ namespace, method, args })
+    assert.equal(`${namespace}/${method}`, 'agentPresets/list')
+    return { presets: [
+      { id: 'standard', isDefault: true },
+      { id: 'custom', name: 'Custom', description: 'Custom mode', isDefault: false, content: 'private YAML' },
+      { id: 'broken', broken: 'Private configuration error' },
+    ] }
+  }
+  const submissions = []
+  const target = await bootStack({ invoke, createWithFirstMessage: async (device, request) => {
+    submissions.push({ device, request })
+    return { sessionId: 'new-session' }
+  } })
+  t.after(target.stop)
+  const { pool } = makePool(path.join(target.home, 'draft-presets-paired.json'))
+  t.after(() => pool.stop())
+  const serverUrl = `http://127.0.0.1:${target.proxyPort}`
+  assert.equal((await pool.pair({ serverUrl, token: target.token, deviceId: target.deviceId })).ok, true)
+  await waitFor(() => pool.getByServerId(target.serverId)?.client.state === 'online')
+  const relay = pool.getByServerId(target.serverId).client
+  const { port, stop } = await startClientRouteServer(pool)
+  t.after(stop)
+
+  assert.deepEqual(target.store.list(), [])
+  assert.deepEqual(await relay.invoke('agentPresets', 'list', {}), { presets: [] })
+  await assert.rejects(relay.invoke('agentPresets', 'read', { agentPreset: 'custom' }), { code: 'not-shared' })
+  await assert.rejects(relay.invoke('session', 'draftAgentPresets', { agentPreset: 'custom' }), { code: 'bad-request' })
+  assert.deepEqual(calls, [])
+
+  const result = await postRoute(port, CLIENT_SESSION_HOST_ROUTE, { operation: 'agentPresets', hostId: target.serverId })
+  assert.equal(result.status, 200)
+  const { value } = await result.json()
+  assert.deepEqual(value, { presets: [
+    { id: 'standard', isDefault: true },
+    { id: 'custom', name: 'Custom', description: 'Custom mode', isDefault: false },
+  ] })
+  assert.deepEqual(calls, [{ namespace: 'agentPresets', method: 'list', args: {} }])
+  const request = { workspaceId: 'workspace', agentPreset: value.presets[1].id, text: 'first message' }
+  assert.deepEqual(await relay.invoke('session', 'createWithFirstMessage', { request }), { sessionId: 'new-session' })
+  assert.deepEqual(submissions, [{ device: target.deviceId, request }])
+
+  const unpaired = createRelayClient({ getServerUrl: () => serverUrl, getToken: () => '' })
+  t.after(() => unpaired.stop())
+  await assert.rejects(unpaired.invoke('session', 'draftAgentPresets', {}), { code: 'unpaired' })
+
+  const unsupported = await bootStack({ invoke })
+  t.after(unsupported.stop)
+  const unsupportedRelay = createRelayClient({ getServerUrl: () => `http://127.0.0.1:${unsupported.proxyPort}`, getToken: () => unsupported.token })
+  t.after(() => unsupportedRelay.stop())
+  await assert.rejects(unsupportedRelay.invoke('session', 'draftAgentPresets', {}), { code: 'unsupported' })
+  assert.equal(calls.length, 1)
+})
+
 /** Drain a merged stream into an array forever — the tolerant way to consume
  * a stream that carries background noise (the summary/status sync frames)
  * while the test waits for ONE specific frame. */
@@ -1432,6 +2631,143 @@ async function drainInto(iterator, sink) {
     }
   } catch {}
 }
+
+test('paired devices use native draft presets and independent directory grants on the selected Host', async (t) => {
+  const { createDraftFileCandidates } = require('../lib/new-conversation/draft-file-candidates.js')
+  const { readDraftPathGrants } = require('../lib/new-conversation/draft-path-grants.js')
+  if (!process.env.DSH_AT_ENHANCEMENT_ENTRY || !process.env.DSH_INSTALL_DIR) return t.skip('requires the enhancement plugin and DSH installation')
+  const plugin = await import(require('node:url').pathToFileURL(process.env.DSH_AT_ENHANCEMENT_ENTRY).href)
+  const coreRequire = require('node:module').createRequire(path.join(process.env.DSH_INSTALL_DIR, 'lib/bin.js'))
+  const loadCore = name => import(require('node:url').pathToFileURL(coreRequire.resolve(name)).href)
+  const { Context } = await loadCore('@deepseek-ai/cordis')
+  const { mountAgentLoopTestDependencies } = await loadCore('@deepseek-ai/dsh-agent-loop-testkit')
+  const { default: ApprovalService } = await loadCore('@deepseek-ai/dsh-user-approval')
+  const { default: PermissionService } = await loadCore('@deepseek-ai/dsh-permission-presets')
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(ROOT, 'draft-paths-')))
+  const registered = path.join(root, 'registered')
+  const code = path.join(root, 'data', 'code')
+  const policy = path.join(root, 'policy.json')
+  const { createDraftPermissionPolicy } = require('../lib/new-conversation/draft-permissions.js')
+  const full = 'danger-full-access'
+  fs.mkdirSync(registered)
+  fs.mkdirSync(code, { recursive: true })
+  fs.writeFileSync(path.join(code, 'read me.md'), '')
+  const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+  await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
+  await ctx.plugin(ApprovalService, { policy: 'ask' })
+  ctx.provide('shell', { sandboxMode: 'workspace-write' })
+  await ctx.plugin(PermissionService, { defaultPreset: full })
+  const permission = createDraftPermissionPolicy(() => ctx.permissionPresets, id => id === 'workspace')
+  ctx.provide('webServer', { register: () => () => {} })
+  ctx.provide('profileContext', { dir: root })
+  ctx.plugin({ ...plugin, inject: ['webServer', 'profileContext'] }, { enabled: true })
+  await waitUntil(() => ctx.reflect.get('draftExternalFileReferences') !== undefined)
+  const lookup = (file, resolvePermission) => createDraftFileCandidates(() => ({ get: id => id === 'workspace' ? { path: registered } : undefined }),
+    path.join(process.env.DSH_INSTALL_DIR, 'lib/bin.js'), () => ctx.reflect.get('draftExternalFileReferences'), true,
+    (device, workspaceId) => readDraftPathGrants(file, device, workspaceId), resolvePermission)
+  const { NewConversationHost, parseNewConversationRequest } = require('../lib/new-conversation/index.js')
+  const workspace = { path: registered, sessionIds: [], attachSession: async id => { workspace.sessionIds.push(id) } }
+  const agents = new Map()
+  const model = { provider: 'test', model: 'test' }
+  const prompted = []
+  const services = {
+    workspaceRegistry: { get: id => id === 'workspace' ? workspace : undefined, archivedSessionIds: [] },
+    agents: {
+      get: id => agents.get(id),
+      resume: () => assert.fail('unexpected resume'),
+      async create({ sessionId, meta, setup }) {
+        const session = ctx.sessions.create(sessionId, { meta })
+        const agent = { id: sessionId, session, model: { select() {}, current: () => model } }
+        await setup({}, agent)
+        // Agent creation pins the configured default when setup added no permission facts.
+        if (session.snapshotEvents().length === 0) ctx.permissionPresets.set(session, ctx.permissionPresets.defaultPreset)
+        agents.set(sessionId, agent)
+        return { agent }
+      },
+    },
+    sessions: { flush: async () => true },
+    sessionPersistence: { stat: async () => undefined },
+    llm: { listModels: async () => [{ id: model.model }], resolveCallConfig: async () => ({}) },
+    sessionController: { prompt: async req => {
+      const { session } = agents.get(req.sessionId)
+      prompted.push({ preset: ctx.permissionPresets.current(session), events: session.snapshotEvents().map(item => item.type), content: req.content })
+      return { accepted: true }
+    } },
+  }
+  const host = new NewConversationHost({ get: name => services[name], journalDirectory: path.join(root, 'journal'), installModelSelection() {} })
+  const first = await bootStack({ listDraftFileCandidates: lookup(policy, permission.resolve), describeDraftPermissions: permission.catalog,
+    createWithFirstMessage: (device, incoming, authorize) => host.submit(device, parseNewConversationRequest(incoming), {
+      authorize, resolvePermission: (workspaceId, preset) => permission.resolve(device, workspaceId, preset),
+    }),
+  })
+  t.after(first.stop)
+  const second = await bootStack({ listDraftFileCandidates: lookup(path.join(root, 'second-policy.json')) })
+  t.after(second.stop)
+  const { pool } = makePool(path.join(root, 'paired.json'))
+  t.after(() => pool.stop())
+  const pair = (env, token = env.token, deviceId = env.deviceId) => pool.pair({ serverUrl: `http://127.0.0.1:${env.proxyPort}`, token, deviceId })
+  const hostA = await pair(first)
+  const hostB = await pair(second)
+  assert.equal(hostA.ok, true)
+  assert.equal(hostB.ok, true)
+  await waitFor(() => [first, second].every(env => pool.getByServerId(env.serverId)?.client.state === 'online'))
+  fs.writeFileSync(policy, JSON.stringify([{ device: first.deviceId, workspaceId: 'workspace', root: code }]))
+  const { createNewConversationRoute, NEW_CONVERSATION_ROUTE } = require('../lib/new-conversation-routes.js')
+  const handler = createNewConversationRoute({ admit: () => ({}), getPool: () => pool, onRemoteCreated() {}, saveRecentHost: async () => {} })
+  const server = http.createServer((req, res) => { void handler(req, res) })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve) }))
+  const post = async (hostId, operation) => (await postRoute(server.address().port, NEW_CONVERSATION_ROUTE, { hostId, ...operation })).json()
+  const query = (hostId, query, permissionPreset) => post(hostId, { fileCandidates: { query, workspaceId: 'workspace', permissionPreset } })
+  const catalog = hostId => post(hostId, { permissionCatalog: { workspaceId: 'workspace' } })
+  const extra = path.join(root, 'outside')
+  fs.mkdirSync(extra)
+  fs.writeFileSync(path.join(extra, 'file.txt'), '')
+  const hostCatalog = { options: ctx.permissionPresets.catalog().options, defaultPreset: ctx.permissionPresets.defaultPreset }
+  assert.deepEqual(await catalog(first.serverId), { ok: true, value: hostCatalog })
+  assert.deepEqual(await post(first.serverId, { permissionCatalog: { workspaceId: 'missing' } }), { ok: false, error: { code: 'workspace-not-found' } })
+  assert.deepEqual(await post(first.serverId, { fileCandidates: { workspaceId: 'missing', query: extra + '/', permissionPreset: full } }), { ok: false, error: { code: 'workspace-not-found' } })
+  assert.deepEqual(await query(first.serverId, extra + '/'), { ok: true, value: [] })
+  const fullResults = { ok: true, value: [{ path: path.join(extra, 'file.txt'), kind: 'file', external: true }] }
+  assert.deepEqual(await query(first.serverId, extra + '/', full), fullResults)
+  const localLookup = createDraftFileCandidates(() => services.workspaceRegistry, path.join(process.env.DSH_INSTALL_DIR, 'lib/bin.js'), () => ctx.reflect.get('draftExternalFileReferences'))
+  for (const input of [extra, extra + '/', '~/']) {
+    assert.deepEqual((await query(first.serverId, input, full)).value, await localLookup({ workspaceId: 'workspace', query: input }, new AbortController().signal))
+  }
+  const creation = { workspaceId: 'workspace', creationRequestId: 'creation', requestId: 'request', model, text: `Inspect @${extra}/file.txt`, permissionPreset: full }
+  assert.deepEqual(await post(first.serverId, { request: { ...creation, workspaceId: 'missing' } }), { ok: false, error: { code: 'workspace-not-found' } })
+  assert.deepEqual(await post(first.serverId, { request: { ...creation, permissionPreset: 'unknown' } }), { ok: false, error: { code: 'draft-permission-denied' } })
+  assert.equal(agents.size, 0)
+  const created = await post(first.serverId, { request: creation })
+  assert.equal(created.ok, true, JSON.stringify(created))
+  assert.deepEqual(prompted, [{ preset: full, events: ['permission/preset', 'sandbox/mode', 'approval/policy'], content: [{ type: 'text', text: creation.text }] }])
+  assert.deepEqual(await query(second.serverId, extra + '/', full), { ok: false, error: { code: 'draft-permission-denied' } })
+  assert.deepEqual(await query(first.serverId, path.dirname(code)), { ok: true, value: [{ path: path.dirname(code), kind: 'directory', external: true, browseOnly: true }] })
+  assert.deepEqual(await query(first.serverId, code), { ok: true, value: [{ path: code, kind: 'directory', external: true }] })
+  assert.deepEqual(await query(first.serverId, code + '/'), { ok: true, value: [{ path: path.join(code, 'read me.md'), kind: 'file', external: true }] })
+  assert.deepEqual(await query(second.serverId, code + '/'), { ok: true, value: [] })
+  const other = await pairDesktop(first.gwPort, 'another device')
+  const otherClient = createRelayClient({ getServerUrl: () => `http://127.0.0.1:${first.proxyPort}`, getToken: () => other.token })
+  t.after(() => otherClient.stop())
+  await otherClient.connect()
+  const fileRequest = { request: { workspaceId: 'workspace', query: extra + '/', permissionPreset: full } }
+  assert.deepEqual(await otherClient.invoke('session', 'draftPermissionCatalog', { request: { workspaceId: 'workspace' } }), hostCatalog)
+  assert.deepEqual(await otherClient.invoke('session', 'draftFileCandidates', fileRequest), fullResults.value)
+  assert.deepEqual(await otherClient.invoke('session', 'draftFileCandidates', { request: { workspaceId: 'workspace', query: code + '/' } }), [])
+  const unpaired = createRelayClient({ getServerUrl: () => `http://127.0.0.1:${first.proxyPort}`, getToken: () => '' })
+  t.after(() => unpaired.stop())
+  await assert.rejects(unpaired.invoke('session', 'draftFileCandidates', fileRequest))
+  const revoke = await request(first.gwPort, { method: 'POST', path: '/lan-gate/action', body: { action: 'revoke', id: other.id } })
+  assert.equal(revoke.status, 200)
+  await assert.rejects(otherClient.invoke('session', 'draftFileCandidates', fileRequest), { code: 'revoked' })
+  assert.equal(agents.size, 1)
+  const reduced = 'workspace-write'
+  assert.deepEqual(await query(first.serverId, extra + '/', reduced), { ok: true, value: [] })
+  assert.equal((await post(first.serverId, { request: { ...creation, creationRequestId: 'reduce', permissionPreset: reduced } })).ok, true)
+  assert.equal(prompted.at(-1).preset, reduced)
+
+})
 
 test('e2e MS-9: two main servers pair into one sub-client — the sidebar merges in PAIRING order with -1/-2 names, session/list follows, and unpairing one leaves the other serving', async () => {
   const MS9_NAME = 'MS9同名服务器'
@@ -1520,7 +2856,7 @@ test('e2e MS-9: two main servers pair into one sub-client — the sidebar merges
       workspace: {
         workspaceId: V1('w-1'),
         path: '/srv/first',
-        title: `${MS9_NAME}-1 · 甲工作区`,
+        title: `${MS9_NAME}-1 · 甲工作区`, originalTitle: '甲工作区',
         sessionIds: [V1('s1a')],
         createdAt: '2026-01-01T00:00:00.000Z',
         updatedAt: '2026-01-01T00:00:00.000Z',
@@ -1591,7 +2927,7 @@ test('e2e MS-9: two main servers pair into one sub-client — the sidebar merges
         workspace: {
           workspaceId: V2('w-2'),
           path: '/srv/second',
-          title: `${MS9_NAME} · 乙工作区`,
+          title: `${MS9_NAME} · 乙工作区`, originalTitle: '乙工作区',
           sessionIds: [V2('s2a')],
           createdAt: '2026-01-02T00:00:00.000Z',
           updatedAt: '2026-01-02T00:00:00.000Z',
@@ -2214,8 +3550,10 @@ test('D23-5 e2e: sessionStatus/mark & sessionStatus/follow enforce share filteri
     const nextFrame = () => iter.next().then((r) => r.value)
 
     const localRec = { sessionId: 'local-1', completedTurn: 1, failed: false, readTurn: 1, manualUnread: false }
-    const sharedRec = { sessionId: 's-shared', completedTurn: 3, failed: false, readTurn: 1, manualUnread: false }
-    const hiddenRec = { sessionId: 's-hidden', completedTurn: 2, failed: true, readTurn: 0, manualUnread: true }
+    const sharedRec = { sessionId: 's-shared', completedTurn: 3, failed: false, readTurn: 1, manualUnread: false,
+      completion: { token: 'shared-completion-3', seq: 23, time: 1700 }, completionRead: false }
+    const hiddenRec = { sessionId: 's-hidden', completedTurn: 2, failed: true, readTurn: 0, manualUnread: true,
+      completion: { token: 'hidden-completion-2', seq: 19, time: 1500 }, completionRead: false }
 
     localGate.push({ type: 'baseline', items: [localRec] })
     assert.deepEqual(await nextFrame(), { type: 'baseline', items: [localRec] })
@@ -2236,12 +3574,29 @@ test('D23-5 e2e: sessionStatus/mark & sessionStatus/follow enforce share filteri
       state: { ...hiddenRec, sessionId: V('s-hidden') },
     })
 
+    const markObserved = (sessionId, completionToken) => localGateway.rpcBridge('sessionStatus/mark', {
+      args: { sessionId: V(sessionId), completionToken },
+    })
+    const mark = await markObserved('s-hidden', hiddenRec.completion.token)
+    assert.equal(mark.ok, true)
+    assert.deepEqual(markCalls.at(-1), { sessionId: 's-hidden', completionToken: 'hidden-completion-2' })
+    const resetRec = { ...sharedRec, completedTurn: 0, readTurn: 0, completion: null }
+    remoteGate.push({ type: 'changed', state: resetRec })
+    assert.deepEqual(await nextFrame(), {
+      type: 'changed',
+      state: { ...resetRec, sessionId: V('s-shared') },
+    })
+
     // Live unshare re-baselines keeping localRec + sharedRec
     env.store.unshare('s-hidden')
     assert.deepEqual(await nextFrame(), {
       type: 'baseline',
-      items: [localRec, { ...sharedRec, sessionId: V('s-shared') }],
+      items: [localRec, { ...resetRec, sessionId: V('s-shared') }],
     })
+    const revokedMark = await markObserved('s-hidden', hiddenRec.completion.token)
+    assert.equal(revokedMark.ok, false)
+    assert.equal(revokedMark.error.code, 'not-shared')
+    assert.equal(markCalls.length, 2)
 
     // Uninstall / disconnect clears remote records cleanly
     handle.uninstall()

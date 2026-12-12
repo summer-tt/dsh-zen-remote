@@ -879,6 +879,301 @@ export const WIZARD_CSS = `
   gap: 8px;
   flex-wrap: wrap;
 }
+[data-zen-remote="wizard"] .zr-wizard-hostAppearance {
+  min-width: 0;
+}
+[data-zen-remote="wizard"] .zr-wizard-hostAppearance > summary {
+  cursor: pointer;
+}
+[data-zen-remote="wizard"] .zr-wizard-hostAppearance[open] > :not(summary) {
+  margin-top: 8px;
+}
+[data-zen-remote="wizard"] .zr-host-appearanceFields {
+  container-type: inline-size;
+}
+[data-zen-remote="wizard"] .zr-host-picker {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+[data-zen-remote="wizard"] .zr-host-picker > legend {
+  margin-bottom: 5px;
+  padding: 0;
+}
+[data-zen-remote="wizard"] .zr-host-iconGrid {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 32px));
+  gap: 4px;
+}
+[data-zen-remote="wizard"] .zr-host-swatches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 284px;
+}
+[data-zen-remote="wizard"] .zr-host-pickerOption {
+  position: relative;
+  min-inline-size: 0;
+}
+[data-zen-remote="wizard"] :is(.zr-host-pickerOption > input, .zr-host-visuallyHidden) {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+[data-zen-remote="wizard"] .zr-host-pickerOption > input {
+  inset: 50% auto auto 50%;
+}
+[data-zen-remote="wizard"] :is(.zr-host-iconTile, .zr-host-swatch) {
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--dsw-alias-border-l2);
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+}
+[data-zen-remote="wizard"] .zr-host-iconTile {
+  aspect-ratio: 1;
+  border-radius: 6px;
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-module-platform));
+}
+/* The swatch is a plain frame: no border of its own, so no theme token reaches
+   the color. Selection paints a separate ring (::after) and focus an outline,
+   each independent of the dot and of each other. */
+[data-zen-remote="wizard"] .zr-host-swatch {
+  position: relative;
+  inline-size: 28px;
+  block-size: 28px;
+  border: 0;
+  border-radius: 50%;
+}
+[data-zen-remote="wizard"] .zr-host-colorDot {
+  box-sizing: border-box;
+  display: block;
+  inline-size: 17px;
+  block-size: 17px;
+  flex: none;
+  border: 0;
+  border-radius: 50%;
+/* The hex IS the data (also for the palette preview): keep the author color
+     under Windows high contrast, where the UA would otherwise repaint it. */
+  forced-color-adjust: none;
+}
+[data-zen-remote="wizard"] .zr-host-pickerOption > input:checked + .zr-host-iconTile {
+  border-color: var(--dsw-alias-label-primary);
+  box-shadow: inset 0 0 0 1px var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-module-platform));
+}
+[data-zen-remote="wizard"] .zr-host-pickerOption > input:checked + .zr-host-iconTile::after {
+  content: '';
+  position: absolute;
+  inset: 4px 4px auto auto;
+  inline-size: 5px;
+  block-size: 3px;
+  border-inline-start: 1px solid;
+  border-block-end: 1px solid;
+  transform: rotate(-45deg);
+}
+[data-zen-remote="wizard"] .zr-host-pickerOption > input:checked + .zr-host-swatch::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  border: 2px solid var(--dsw-alias-label-primary);
+  border-radius: 50%;
+  pointer-events: none;
+}
+[data-zen-remote="wizard"] .zr-host-pickerOption > input:disabled + span {
+  cursor: default;
+  opacity: .55;
+}
+[data-zen-remote="wizard"] .zr-host-pickerOption > input:focus-visible + span,
+[data-zen-remote="wizard"] :is(.zr-host-pickerToggle, .zr-host-colorPlane):focus-visible {
+  outline: 2px solid var(--dsw-alias-label-primary);
+  outline-offset: 2px;
+}
+[data-zen-remote="wizard"] .zr-host-tooltip {
+  position: absolute;
+  z-index: 1;
+  inset: auto auto calc(100% + 5px) 50%;
+  transform: translateX(-50%);
+  padding: 3px 6px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 5px;
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-module-platform));
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  white-space: nowrap;
+  visibility: hidden;
+  pointer-events: none;
+}
+[data-zen-remote="wizard"] .zr-host-pickerOption > input:focus-visible ~ .zr-host-tooltip {
+  visibility: visible;
+}
+@media (hover: hover) {
+  [data-zen-remote="wizard"] .zr-host-pickerOption:hover > .zr-host-tooltip {
+    visibility: visible;
+  }
+}
+[data-zen-remote="wizard"] :is(.zr-host-iconGrid, .zr-host-swatches) > :nth-child(8n + 1) > .zr-host-tooltip {
+  inset-inline-start: 0;
+  transform: none;
+}
+@container (max-width: 263px) {
+  [data-zen-remote="wizard"] .zr-host-iconGrid {
+    grid-template-columns: repeat(4, minmax(0, 32px));
+  }
+  [data-zen-remote="wizard"] .zr-host-iconGrid > :nth-child(4n + 1) > .zr-host-tooltip {
+    inset-inline-start: 0;
+    transform: none;
+  }
+}
+[data-zen-remote="wizard"] .zr-host-pickerToggle {
+  align-self: flex-start;
+  display: block;
+  margin-top: 4px;
+  padding: 4px 0;
+  color: var(--dsw-alias-label-secondary);
+  background: none;
+  border: 0;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+[data-zen-remote="wizard"] .zr-host-appearanceFields > .zr-host-pickerToggle {
+  margin-top: -8px;
+}
+[data-zen-remote="wizard"] .zr-host-pickerToggle:disabled {
+  cursor: default;
+  opacity: .55;
+}
+[data-zen-remote="wizard"] .zr-host-pickerToggle[aria-controls]::after {
+  content: '';
+  display: inline-block;
+  inline-size: 5px;
+  block-size: 5px;
+  margin-inline-start: 6px;
+  vertical-align: 3px;
+  border-inline-end: 1px solid;
+  border-block-end: 1px solid;
+  transform: rotate(45deg);
+}
+[data-zen-remote="wizard"] .zr-host-pickerToggle[aria-expanded="true"]::after {
+  transform: rotate(225deg);
+  vertical-align: 0;
+}
+/* Preview and editor actions share one row while there is room; the preview
+   has a basis so that a narrow container wraps the actions below it instead
+   of squeezing the host name. */
+[data-zen-remote="wizard"] .zr-host-editorBar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--dsw-alias-border-l2);
+}
+[data-zen-remote="wizard"] .zr-host-editorBar > .zr-wizard-deviceActions {
+  margin-inline-start: auto;
+}
+[data-zen-remote="wizard"] .zr-host-preview {
+  flex: 1 1 160px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+[data-zen-remote="wizard"] .zr-host-preview > :not(:last-child) {
+  flex: none;
+}
+/* Pending pairing color: the hint takes the bar's next line; the glyph stays (the
+   icon is known) but reads as provisional, matching the unchecked swatches. */
+[data-zen-remote="wizard"] .zr-host-pendingHint {
+  flex-basis: 100%;
+}
+[data-zen-remote="wizard"] .zr-host-preview[data-pending-color="true"] .zr-session-host-glyph {
+  opacity: .55;
+}
+[data-zen-remote="wizard"] .zr-host-paletteDialog {
+  box-sizing: border-box;
+  width: min(318px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  margin: auto;
+  padding: 16px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-module-platform));
+  color: var(--dsw-alias-label-primary);
+}
+[data-zen-remote="wizard"] .zr-host-paletteDialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+[data-zen-remote="wizard"] .zr-host-paletteDialog::backdrop {
+  background: rgba(0, 0, 0, .45);
+}
+[data-zen-remote="wizard"] .zr-host-paletteDialog > h3 {
+  margin: 0;
+  font-size: 15px;
+}
+[data-zen-remote="wizard"] .zr-host-colorPlane {
+  position: relative;
+  min-height: 138px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 7px;
+  background: linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, transparent), hsl(var(--zr-host-hue) 100% 50%);
+  cursor: crosshair;
+  touch-action: none;
+  forced-color-adjust: none;
+}
+[data-zen-remote="wizard"] .zr-host-planeMarker {
+  position: absolute;
+  inline-size: 12px;
+  block-size: 12px;
+  box-sizing: border-box;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px #000;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+[data-zen-remote="wizard"] .zr-host-hueSlider {
+  --zr-host-spectrum: linear-gradient(to right in hsl longer hue, hsl(0 100% 50%), hsl(0 100% 50%));
+  inline-size: 100%;
+  min-block-size: 22px;
+  margin: 0;
+  accent-color: var(--dsw-alias-label-primary);
+}
+[data-zen-remote="wizard"] .zr-host-hueSlider::-webkit-slider-runnable-track {
+  border-radius: 999px;
+  background: var(--zr-host-spectrum);
+}
+[data-zen-remote="wizard"] .zr-host-hueSlider::-moz-range-track {
+  block-size: 8px;
+  border-radius: 999px;
+  background: var(--zr-host-spectrum);
+}
+[data-zen-remote="wizard"] .zr-host-paletteActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+[data-zen-remote="wizard"] .zr-host-paletteActions button[aria-disabled="true"] {
+  opacity: .6;
+  cursor: default;
+}
+@media (forced-colors: active) {
+  [data-zen-remote="wizard"] .zr-host-pickerOption > input:checked + .zr-host-iconTile {
+    border: 2px solid Highlight;
+  }
+  [data-zen-remote="wizard"] .zr-host-pickerOption > input:checked + .zr-host-swatch::after {
+    border-color: Highlight;
+  }
+}
 [data-zen-remote="wizard"] .zr-wizard-select {
   height: 30px;
   font: inherit;

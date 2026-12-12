@@ -1,0 +1,73 @@
+export interface DraftCompletionSession {
+    readonly id: string;
+    readonly hostId?: string;
+    readonly label: string;
+    readonly cwd?: string;
+    readonly updatedAt?: number;
+}
+export interface DraftFileCandidate {
+    readonly path: string;
+    readonly kind: 'file' | 'directory';
+    readonly browseOnly?: true;
+}
+export interface DraftFileReference {
+    readonly offset: number;
+    readonly length: number;
+    readonly label: string;
+    readonly clipboardText: string;
+    readonly appearance: 'file' | 'folder';
+}
+export declare function draftFileReference(offset: number, label: string, clipboardText: string, appearance: DraftFileReference['appearance']): DraftFileReference;
+export declare function replaceDraftFileReferences(references: readonly DraftFileReference[], start: number, end: number, insertedLength: number): DraftFileReference[];
+/** Preserve references outside an edit when the legacy textarea owns the draft. */
+export declare function updateDraftFileReferences(references: readonly DraftFileReference[], before: string, after: string): readonly DraftFileReference[];
+export interface DraftCompletionToken {
+    readonly trigger: '@' | '/';
+    readonly query: string;
+    readonly quoted: boolean;
+    readonly position: 'leading' | 'inline';
+    readonly span: {
+        readonly start: number;
+        readonly end: number;
+    };
+}
+/** These native actions require an open Session and never run in a draft. */
+export declare const SESSION_ONLY_COMMANDS: readonly [{
+    readonly name: "compact";
+    readonly alias: "压缩";
+}, {
+    readonly name: "export";
+    readonly alias: "导出";
+}, {
+    readonly name: "rewind";
+}, {
+    readonly name: "undo";
+}];
+export declare function bareSessionOnlyCommand(text: string): string | undefined;
+/** Use the native @ grammar first, then the native slash word and URL boundaries. */
+export declare function detectDraftCompletion(text: string, caret: number, files?: readonly DraftFileReference[]): DraftCompletionToken | null;
+/** Quote paths with spaces. A directory drill leaves any opening quote live. */
+export declare function formatDraftFileMention(candidate: DraftFileCandidate, quoted: boolean, drill?: boolean): string | undefined;
+/** Encode the same JSON string and base64url payload as DSH's session URI. */
+export declare function formatDraftSessionMention({ id, label }: DraftCompletionSession): string;
+/** Recover editable chips from stored draft text without changing its wire representation. */
+export declare function draftSessionReferenceSpans(text: string): {
+    offset: number;
+    length: number;
+    label: string;
+    clipboardText: string;
+}[];
+/** Make the selected skill match the Host's whitespace-bounded /name grammar. */
+export declare function replaceDraftSkill(text: string, token: DraftCompletionToken, name: string): {
+    caret: number;
+    text: string;
+};
+export declare function isDraftSkillReserved(name: string): boolean;
+/** Keep the suffix outside the native trigger span, including any existing separator. */
+export declare function replaceDraftCompletion(text: string, token: DraftCompletionToken, replacement: string, separate?: boolean): {
+    text: string;
+    caret: number;
+};
+/** Keep the eligible Session rows in the store's recency order. */
+export declare function matchDraftCompletionSessions(sessions: readonly DraftCompletionSession[], query: string): readonly DraftCompletionSession[];
+//# sourceMappingURL=completion.d.ts.map

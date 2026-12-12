@@ -34,6 +34,9 @@ export interface PairedServerRecord {
   /** The server's 8-hex id as of the last completed handshake; unset until
    * the first one succeeds. */
   serverId?: string
+  /** Existing serverId belongs to an earlier pairing until the new credentials handshake. */
+  identityPending?: true
+  /** The server's display name as of the last completed handshake. */
   serverName?: string
   deviceId?: string
   deviceName?: string
@@ -114,6 +117,8 @@ export interface ZenRemoteStateFile {
   version: 1
   serverId?: string
   sessions?: Record<string, PersistedShareRow>
+  /** Sessions whose initial remote share has already been issued. */
+  conversationShares?: string[]
   servers?: PairedServerRecord[]
   /** PG-2: the peer halves' three blocks — identity, network membership,
    * TOFU anchors. `version` stays 1: readers of the older layout see a file
@@ -274,6 +279,9 @@ function readStateFileStrict(filePath: string): ZenRemoteStateFile {
     // bad field just drops the field here. The PG-2 peer blocks are the
     // exception: they carry key material, so a bad one drops at read time.
     if (isPlainObject(parsed.sessions)) state.sessions = parsed.sessions as Record<string, PersistedShareRow>
+    if (Array.isArray(parsed.conversationShares)) {
+      state.conversationShares = parsed.conversationShares.filter((id): id is string => typeof id === 'string')
+    }
     if (Array.isArray(parsed.servers)) state.servers = parsed.servers as PairedServerRecord[]
     if (isLegalPeerIdentity(parsed.peerIdentity)) state.peerIdentity = parsed.peerIdentity
     const peerNetwork = normalizePeerNetwork(parsed.peerNetwork)
@@ -364,6 +372,7 @@ export function writeStateFile(filePath: string, updater: (current: ZenRemoteSta
   const out: ZenRemoteStateFile = { version: 1 }
   if (isLegalServerId(merged.serverId)) out.serverId = merged.serverId
   if (isPlainObject(merged.sessions)) out.sessions = merged.sessions
+  if (Array.isArray(merged.conversationShares)) out.conversationShares = merged.conversationShares
   if (Array.isArray(merged.servers)) out.servers = merged.servers
   // The PG-2 peer blocks: write-time passthrough (the read path is the
   // validator), so the three-in-one belt covers them exactly like the rest.
@@ -483,6 +492,7 @@ function normalizeRecord(value: unknown): PairedServerRecord | undefined {
   if (!isFiniteNumber(createdAt)) return undefined
   const record: PairedServerRecord = { id, serverUrl, token, createdAt }
   if (isLegalServerId(value.serverId)) record.serverId = value.serverId
+  if (value.identityPending === true) record.identityPending = true
   if (typeof value.serverName === 'string' && value.serverName !== '') record.serverName = value.serverName
   if (typeof value.deviceId === 'string' && value.deviceId !== '') record.deviceId = value.deviceId
   if (typeof value.deviceName === 'string' && value.deviceName !== '') record.deviceName = value.deviceName
@@ -533,10 +543,12 @@ export function upsertPairedServer(
   if (existingIndex !== -1) {
     const updated: PairedServerRecord = {
       ...records[existingIndex],
+      ...(records[existingIndex]?.token === token ? {} : { identityPending: true as const }),
       token,
       ...(deviceId !== undefined ? { deviceId } : {}),
       ...(deviceName !== undefined ? { deviceName } : {}),
     }
+    if (deviceId === undefined && records[existingIndex]?.token !== token) delete updated.deviceId
     const nextServers = [...records]
     nextServers[existingIndex] = updated
     writeStateFile(filePath, (current) => ({ ...current, version: 1, servers: nextServers }))
@@ -568,6 +580,7 @@ export function recordServerHandshake(
   const nextServers: PairedServerRecord[] = []
   for (const record of records) {
     if (record.id === entryId) {
+      delete record.identityPending
       nextServers.push({
         ...record,
         serverId: handshake.serverId,
@@ -576,7 +589,7 @@ export function recordServerHandshake(
       })
       continue
     }
-    if (record.serverId === handshake.serverId) {
+    if (record.identityPending !== true && record.serverId === handshake.serverId) {
       removed.push(record.id)
       continue
     }

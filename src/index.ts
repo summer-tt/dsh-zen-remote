@@ -60,6 +60,14 @@ import type { PeerEngine } from './peer/engine.js'
 import { HostedDirectBridge, type HostedDirectSignalRequest, type HostedDirectSignalResponse } from './hosted-pwa/direct-bridge.js'
 import { HostedPwaManager, isOfficialGatewayOrigin } from './hosted-pwa/manager.js'
 import { HostedSpliceClient } from './hosted-pwa/splice-client.js'
+import { NewConversationHost, NewConversationError, isManagedConversation, parseNewConversationRequest, saveRecentConversationHost } from './new-conversation/index.js'
+import { createDraftSkillCandidates } from './new-conversation/draft-skill-candidates.js'
+import { createDraftPermissionPolicy } from './new-conversation/draft-permissions.js'
+import { DRAFT_PATH_GRANTS_FILE, readDraftPathGrants } from './new-conversation/draft-path-grants.js'
+import { createDraftFileCandidates } from './new-conversation/draft-file-candidates.js'
+import { createNewConversationRoute, NEW_CONVERSATION_ROUTE } from './new-conversation-routes.js'
+import { createRemoteModelControlsRoute, REMOTE_MODEL_CONTROLS_ROUTE } from './magpie-controls.js'
+import { createAgentSessionsRpc } from './agent-sessions-rpc.js'
 import { volatileUpdateTouchesServerName } from './relay-client.js'
 import type { RelayClient } from './relay-client.js'
 import { computeFingerprints } from './fingerprint.js'
@@ -73,13 +81,13 @@ import { checkWebServerShape, installPluginRouteIntercept } from './plugin-route
 import type { PluginRouteInterceptDiagnostics, PluginRouteInterceptHandle, WebServerShapeCheck } from './plugin-route-intercept.js'
 import { normalizeAdapter, adapterOwnsRegistryEntry } from './plugin-adapter-core.js'
 import type { NormalizedAdapter } from './plugin-adapter-core.js'
+import { betterSidebarSurfaceDigest, extractBetterSidebarSurface, surfaceLooksHealthy } from './adapters/dsh-better-sidebar/surface.js'
 import { ADAPTERS } from './adapters/index.js'
 // PB-19: the better-sidebar surface extractor, a PURE utility inside the
 // adapters directory — the one subdirectory import the wiring makes besides
 // the ADAPTERS array (test/adapters-pluggable.test.cjs pins both to this
 // file). The fs read that feeds it also lives HERE: nothing inside
 // src/adapters/ touches the disk.
-import { betterSidebarSurfaceDigest, extractBetterSidebarSurface, surfaceLooksHealthy } from './adapters/dsh-better-sidebar/surface.js'
 import { createRelayHandler, loadServerId, RELAY_PREFIX, resolveDshVersion } from './relay-server.js'
 import { compareSemver, parseSemver } from './peer/version-sync.js'
 import type { RelayGateway, RelayHandler } from './relay-server.js'
@@ -107,6 +115,7 @@ import type { CliIpcDelegate, CliRouteHandler } from './cli/ipc-server.js'
 // author can `import type { … } from 'dsh-zen-remote'` without reaching into
 // lib/types. Type-only: no runtime code, no Context augmentation.
 export type { BridgeDeclaration, ZenRemoteService } from './plugin-bridge.js'
+export type { AgentSessionHandler, AgentSessionOperation, AgentSessionPeer, AgentSessionsService } from './agent-sessions-rpc.js'
 
 // The loader's config schema (settings form) and the role normalizer live in
 // src/config.ts next to the resolution they describe; re-exported so the
@@ -258,6 +267,9 @@ export interface MobileNavConfig {
   /** Max upload body in bytes; larger bodies get 413. Default {@link DEFAULT_MAX_UPLOAD_BYTES}.
    * Volatile: re-read per request through `unwrapVolatile`. */
   maxUploadBytes?: unknown
+  /** Per authenticated device on this Host, default 32, supported range 1–128. */
+  maxStreamsPerDevice?: unknown
+  recentConversationHost?: unknown
   /** Fold each turn's process at every viewport width, not just below the
    * phone breakpoint. Default false (phone-only). A browser can still opt
    * itself in via `?mobile-nav-turn-fold=1` when this is off. Volatile:
@@ -696,6 +708,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   // T3 routes per-request noise through this channel.
   const logDebug = pluginLog.debug
   const effective = resolveConfig(config, readFileConfig(), process.env)
+  const getLocalServerIcon = () => resolveConfig(config, readFileConfig(), process.env).values.serverIcon
   // Lifecycle: the row came up. Role and both versions are the first things
   // an issue report needs.
   ring.push('info', 'row apply: role=%s plugin=%s dsh=%s', effective.values.role, pluginVersion, resolveDshVersion())
@@ -771,8 +784,12 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     warn: (text) => { logWarn('dsh-zen-remote plugin bridge: %s', text) },
   })
   bridgeRegistry = registry
+  let peerEngineForAgentSessions: PeerEngine | undefined
+  const agentSessionsRpc = createAgentSessionsRpc(() => peerEngineForAgentSessions)
   try {
     const service: ZenRemoteService = {
+      supportsHostLocator: true,
+      agentSessions: agentSessionsRpc.service,
       bridge: (declaration: BridgeDeclaration) => registry.register(declaration),
     }
     ctx.provide('zenRemote', service)
@@ -780,37 +797,20 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     logWarn('dsh-zen-remote: cannot provide the "zenRemote" service: %s', message(error))
   }
   ctx.effect(() => () => {
+    agentSessionsRpc.dispose()
     if (bridgeRegistry === registry) bridgeRegistry = undefined
   }, 'dsh-zen-remote: plugin bridge registry disposal')
-  // The adapters (PB-11): each one registers ONLY against its target's
-  // EXACT installed version, probed off the host's `pluginPackages` service
-  // (`packageOf(name, ctx.baseUrl)` — verified on 0.2.0-rc.2 to answer
-  // `{name, version, dir, …}` or undefined; any other shape, a missing
-  // service or a probe failure reads as "not installed" and the adapter
-  // stays out). PB-19 exception: a version OUTSIDE the list still registers
-  // when the installed build's wire-surface digest (extracted here from its
-  // lib/index.js, the wiring being the only place the feature touches the
-  // disk) is whitelisted in the adapter's `surfaces` table — a wire-identical
-  // patch release bridges without a zen-remote release, and every failure of
-  // the extraction is logged apart from the digest-mismatch refusal. A plugin
-  // that registers its OWN cooperative declaration always wins: the adapter
-  // yields at registration time (logged), and the runtime re-checks the
-  // registry digest on every request. Both roles run this loop — the registry
-  // entries drive the handshake table, the bridge verdicts and the settings
-  // listing on either side, while the returned array feeds the two request
-  // halves.
+  // Register adapters for installed packages. A plugin's own declaration takes precedence.
   const adapters: NormalizedAdapter[] = []
   {
     const adapterWarn = (text: string): void => { logWarn('dsh-zen-remote adapter: %s', text) }
+    const holder = ctx as unknown as { get?: (name: string) => unknown; baseUrl?: string }
     for (const adapter of ADAPTERS) {
       try {
-        const holder = ctx as unknown as { get?: (name: string) => unknown; baseUrl?: string }
-        const packages = holder.get?.('pluginPackages') as { packageOf?: (specifier: string, parentURL: string) => unknown } | undefined
-        const found = packages?.packageOf?.(adapter.plugin, holder.baseUrl ?? '') as { version?: unknown; dir?: unknown } | undefined
-        const installedVersion = found !== null && typeof found === 'object' && typeof (found as { version?: unknown }).version === 'string'
-          ? (found as { version: string }).version
-          : undefined
-        if (installedVersion === undefined || installedVersion === '') {
+        const packages = holder.get?.('pluginPackages') as { packageOf?: (specifier: string, parentURL: string) => { version?: unknown; dir?: unknown } | undefined } | undefined
+        const found = packages?.packageOf?.(adapter.plugin, holder.baseUrl ?? '')
+        const installedVersion = found?.version
+        if (typeof installedVersion !== 'string' || installedVersion === '') {
           adapterWarn(`${adapter.plugin}: target package (or its version) not found; not registered`)
           continue
         }
@@ -827,7 +827,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         // a listed version whose surface can no longer be extracted refuses
         // closed inside normalizeAdapter rather than bridging half a table.
         const unlisted = !adapter.versions.includes(installedVersion)
-        const needsSurface = unlisted || adapter.routes.some((route) => route.requiresSurface !== undefined)
+        const needsSurface = (unlisted && adapter.bridgeVersion === undefined) || adapter.routes.some((route) => route.requiresSurface !== undefined)
         let surfaceDigest: string | undefined
         if (needsSurface) {
           if (adapter.plugin !== 'dsh-better-sidebar') {
@@ -857,11 +857,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         }
         registry.registerNormalized(normalized.declaration)
         adapters.push(normalized)
-        if (unlisted && surfaceDigest !== undefined) {
-          logInfo('dsh-zen-remote adapter: %s bridged by surface digest %s (version %s unlisted)', normalized.plugin, surfaceDigest, installedVersion)
-        } else {
-          logInfo('dsh-zen-remote adapter: %s adapted at version %s', normalized.plugin, installedVersion)
-        }
+        logInfo('dsh-zen-remote adapter: %s adapted at version %s', normalized.plugin, installedVersion)
       } catch (error) {
         adapterWarn(`${adapter.plugin} refused: ${error instanceof Error ? error.message : String(error)}`)
       }
@@ -907,6 +903,52 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
    * historic owner of the stop — never fires). */
   const cliManagedChildren: Array<{ stop(): void }> = []
   const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+  // Cordis 0.2.2 exposes the root context directly. Newer hosts expose reflection on the current context.
+  type ServiceContext = { reflect?: { get(key: string): unknown } }
+  const serviceContext = ctx as unknown as ServiceContext & { root?: ServiceContext }
+  const getHostService = (name: string) => (serviceContext.root ?? serviceContext).reflect?.get(name)
+  const newConversation = new NewConversationHost({
+    get: getHostService,
+    journalDirectory: join(home, 'zen-remote-new-conversations'),
+  })
+  const getWorkspaceRegistry = () => getHostService('workspaceRegistry') as ReturnType<Parameters<typeof createDraftFileCandidates>[0]>
+  const draftPermissionPolicy = createDraftPermissionPolicy(
+    () => getHostService('permissionPresets'), id => getWorkspaceRegistry()?.get(id) !== undefined)
+  const getDraftExternalFiles = () => getHostService('draftExternalFileReferences')
+  const listLocalDraftFileCandidates = createDraftFileCandidates(getWorkspaceRegistry, undefined, getDraftExternalFiles)
+  const listDraftFileCandidates = createDraftFileCandidates(getWorkspaceRegistry, undefined, getDraftExternalFiles, true,
+    (device, workspaceId) => readDraftPathGrants(join(home, DRAFT_PATH_GRANTS_FILE), device, workspaceId),
+    draftPermissionPolicy.resolve,
+  )
+  const listDraftSkillCandidates = createDraftSkillCandidates(() => getHostService('sessionSkillCatalog'))
+  let publishNewRemoteSession = (_sessionId: string): void => {}
+  let submitLocalConversation: Parameters<typeof createNewConversationRoute>[0]['submitLocal'] =
+    request => newConversation.submit('local-owner', request)
+  ctx.inject(['webServer', 'connection'], webCtx => {
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: REMOTE_MODEL_CONTROLS_ROUTE,
+      handler: createRemoteModelControlsRoute({ admit: createAdmitFn(webCtx), getPool: getRelayPool }),
+    }), 'dsh-zen-remote: remote model controls')
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: NEW_CONVERSATION_ROUTE,
+      handler: createNewConversationRoute({
+        admit: createAdmitFn(webCtx),
+        getPool: getRelayPool,
+        getRecentHost: () => {
+          const configured = unwrapVolatile(config.recentConversationHost)
+          return typeof configured === 'string' && /^(?:local|[a-f0-9]{8})$/u.test(configured) ? configured : 'local'
+        },
+        saveRecentHost: hostId => saveRecentConversationHost(ctx as unknown as Parameters<typeof saveRecentConversationHost>[0], hostId),
+        submitLocal: request => submitLocalConversation(request),
+        listLocalDraftFileCandidates,
+        listLocalDraftSkillCandidates: listDraftSkillCandidates,
+        describeLocalModelControls: address => newConversation.describeModelControls(address),
+        onRemoteCreated: sessionId => publishNewRemoteSession(sessionId),
+      }),
+    }), 'dsh-zen-remote: new conversation')
+  })
   // PG-8: the peer role runs BOTH halves, so the connects branch needs two
   // facts the serves branch owns — the relay secret (the marking header the
   // mux stamps onto every inbound virtual request) and the live relay
@@ -1060,6 +1102,15 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // teardown (identity-checked: a row reload builds a NEW handler before
     // the old one's disposer runs) — the admin route reads whatever is live
     // at request time and answers 0 viewers when none is mounted.
+    const confirmConversationShare = (sessionId: string, state: 'initial' | 'recovering' | 'confirmed'): void => {
+      const shared = state === 'confirmed' ? store.isShared(sessionId) : store.shareNewConversation(sessionId)
+      if (!shared) throw new NewConversationError(409, 'share-unconfirmed', 'The Session share could not be confirmed')
+      const agents = reflectNow()?.get('agents') as { list?: () => readonly AgentStatusLike[] } | undefined
+      restoreBusy(store, () => agents?.list?.() ?? [])
+    }
+    submitLocalConversation = request => newConversation.submit('local-owner', request,
+      resolveConfig(config, readFileConfig(), process.env).values.autoShareNewSessions
+        ? { confirmShare: confirmConversationShare } : {})
     let relayHandler: RelayHandler | undefined
     // Keep the table's clocks honest (T22c). The subscription mirrors
     // dsh-push.mjs's session/event listener — post-commit append feed for
@@ -1093,13 +1144,19 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         parentIndex.observe(session)
         const sessionId: unknown = session?.id
         if (typeof sessionId !== 'string' || sessionId === '') return
+        if (event.type === 'user/message' && typeof event.surfaceOp === 'object' && event.surfaceOp !== null
+          && 'op' in event.surfaceOp && event.surfaceOp.op === 'replace'
+          && String(event.data.source.kind) === 'dsh-rewind' && (event.sourceEventSeqs?.length ?? 0) > 0) {
+          relayHandler?.invalidateHistoryPages(sessionId)
+        }
         // When `session/create` reuses a blank session that was ALREADY live
         // in memory (`reuseLive`), DSH emits no `agent/created`. If that blank
         // session was not shared (e.g. `autoShareNewSessions` was turned on
         // after it was pre-created, or its idle window expired in memory) and
         // was not manually unshared while blank, share it as Turn 1 starts so
         // `tracker.onEvent` right below marks it busy too.
-        if (isFirstTurnStart(session, event) && !manuallyUnshared.has(sessionId) && !store.isShared(sessionId)) {
+        if (!isManagedConversation(sessionId) && isFirstTurnStart(session, event)
+          && !manuallyUnshared.has(sessionId) && !store.isShared(sessionId)) {
           try {
             onSessionCreated(session.header, {
               store,
@@ -1141,6 +1198,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           // whose share it inherits through its parent, and the forwarded
           // status frames the client needs to announce the row never left.
           parentIndex.observe(agent.session)
+          if (isManagedConversation(agent.id)) return
           const turnBoundaryOf = (s: unknown): TurnBoundaryLike | undefined => {
             const ag = reflectNow()?.get('agents') as { turnBoundaryOf?: (sess: unknown) => TurnBoundaryLike } | undefined
             return typeof ag?.turnBoundaryOf === 'function' ? ag.turnBoundaryOf(s) : undefined
@@ -1670,6 +1728,43 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           secret: relaySecret,
           store,
           gateway: createLocalOnlyGateway(gatewayService),
+          maxStreamsPerDevice: () => unwrapVolatile(config.maxStreamsPerDevice),
+          getHistoryWindowService() {
+            const proxy = relayCtx.reflect.get('sessionController') as Record<PropertyKey, unknown> | undefined
+            const controller = proxy?.[symbols.original] as { supportsHistoryWindowStart?: unknown } | undefined
+            return controller?.supportsHistoryWindowStart === true ? controller : undefined
+          },
+          supportsExpectedPromptTurn() {
+            const proxy = relayCtx.reflect.get('sessionController') as Record<PropertyKey, unknown> | undefined
+            const controller = proxy?.[symbols.original] as { supportsExpectedPromptTurn?: unknown } | undefined
+            return controller?.supportsExpectedPromptTurn === true
+          },
+          supportsQueueActions() {
+            const proxy = relayCtx.reflect.get('sessionController') as Record<PropertyKey, unknown> | undefined
+            const controller = proxy?.[symbols.original] as { queueActionsVersion?: unknown } | undefined
+            return controller?.queueActionsVersion === 2
+          },
+          getConversationSearch: () => relayCtx.get('conversationSearch'),
+          supportsAsyncCompact() {
+            const commands = relayCtx.reflect.get('commands') as { execute?: unknown } | undefined
+            return typeof commands?.execute === 'function'
+          },
+          supportsWorkspaceAdd() {
+            const picker = relayCtx.reflect.get('directoryPicker') as { capability(): { kind: string } } | undefined
+            return picker?.capability().kind === 'browse'
+          },
+          listDraftFileCandidates,
+          describeDraftPermissions: draftPermissionPolicy.catalog,
+          listDraftSkillCandidates,
+          describeDraftModelControls: address => newConversation.describeModelControls(address),
+          createWithFirstMessage(device, incoming, authorize) {
+            const request = parseNewConversationRequest(incoming)
+            return newConversation.submit(`paired-device:${device}`, request, {
+              authorize,
+              resolvePermission: (workspaceId, preset) => draftPermissionPolicy.resolve(device, workspaceId, preset),
+              confirmShare: confirmConversationShare,
+            })
+          },
           getApiFetch,
           // DSH 0.2.1-alpha.3: one cached owner/answer Peer for every relay
           // gateway call — `$events/result` must come from the Peer that
@@ -1687,6 +1782,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             // SAME row object apply() received at every handshake — never
             // snapshotted from the resolveConfig call above.
             serverName: () => resolveConfig(config, readFileConfig(), process.env).values.serverName,
+            serverIcon: getLocalServerIcon,
             dshVersion: resolveDshVersion(),
             // The server's interface fingerprints (T42): recomputed at EVERY
             // handshake, deliberately uncached — the typert loader registers
@@ -1820,6 +1916,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             admit,
             getRowConfig: () => config,
             remoteStatusOnly: true,
+            getLocalServerIcon,
             getServiceProbe: uploadServiceProbe(clientCtx),
             getLogSnapshot: () => ring.snapshot(),
             getGatewaySummary: gatewaySummary,
@@ -1838,6 +1935,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         admit: noopAdmit,
         getRowConfig: () => config,
         remoteStatusOnly: true,
+        getLocalServerIcon,
         getServiceProbe: uploadServiceProbe(ctx),
         getLogSnapshot: () => ring.snapshot(),
         getGatewaySummary: gatewaySummary,
@@ -1953,6 +2051,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           // undefined until the relay route's own effect mounts it (and on
           // compositions with no webServer — the mux then answers 503).
           relayHandler: () => servingRelayHandler,
+          agentSessionRequest: agentSessionsRpc.handlePeerRequest,
           relaySecret: () => servingRelaySecret ?? '',
           serverName: () => resolveConfig(config, readFileConfig(), process.env).values.serverName,
           pluginVersion: () => pluginVersion,
@@ -2017,6 +2116,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         })()
       : undefined
     livePeerEngine = peerEngine
+    peerEngineForAgentSessions = peerEngine
     // PG-9 启动自动恢复：state 文件里已有 peerNetwork 记录（本机曾入网）
     // 就直接按 join 序列连回——重启 DSH 不再需要重新粘贴邀请链接。未入网
     // 时 resumeFromState() 自己回答 false，什么也不做。
@@ -2032,6 +2132,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       hostedDirectBridge?.close()
       hostedManager?.stop()
       hostedSplice?.reset()
+      peerEngineForAgentSessions = undefined
       peerEngine?.stop()
       if (livePeerEngine === peerEngine) livePeerEngine = undefined
       relayPool.stop()
@@ -2195,6 +2296,14 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         // order. (The single-server `relay` + `getServerId` form is gone
         // from the wiring with the row client.)
         pool: relayPool,
+        getHistoryBrowserPeer: () => gatewayCtx.reflect.get('connection')?.browserPeer,
+        onDesktopHistoryRewind(id, scope) {
+          const proxy = gatewayCtx.reflect.get('sessionController') as Record<PropertyKey, unknown> | undefined
+          const controller = proxy?.[symbols.original] as {
+            invalidateDesktopRelayHistory?: (id: string, authorization: typeof scope) => void
+          } | undefined
+          controller?.invalidateDesktopRelayHistory?.(id, scope)
+        },
         getCurrentSession: () => reportedCurrentSession,
         lang: resolveActiveLang,
         // PB-25b: each merged stream reports its real-session inventory
@@ -2203,6 +2312,15 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         log: (format, ...args) => { logInfo(`dsh-zen-remote ${format}`, ...args) },
       })
       interceptHandle = handle
+      gatewayCtx.inject(['sessionController'], (scope) => {
+        const proxy = scope.reflect.get('sessionController') as Record<PropertyKey, unknown> | undefined
+        const controller = proxy?.[symbols.original] as {
+          registerDesktopRelayPageReader?: (reader: InterceptHandle['readDesktopHistoryPage']) => () => void
+        } | undefined
+        const release = controller?.registerDesktopRelayPageReader?.(handle.readDesktopHistoryPage)
+        if (release !== undefined) scope.effect(() => release, 'dsh-zen-remote: Desktop history reader')
+      })
+      publishNewRemoteSession = id => handle.nudgeSummarySync([id])
       gatewayCtx.effect(() => () => {
         handle.uninstall()
         if (interceptHandle === handle) interceptHandle = undefined
@@ -2230,6 +2348,14 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         log: logWarn,
         info: (format, ...args) => { logInfo(`dsh-zen-remote ${format}`, ...args) },
         getPeer: createOwnerPeerSource(() => gatewayCtx.reflect.get('connection')),
+      }).then((result) => {
+        if (!result.ok || interceptHandle !== handle || !handle.diagnostics().installed) return
+        // A window can have opened local-only streams while the row was absent.
+        // A fresh browser carrier reopens them through the verified interceptor.
+        const reconnect: unknown = Reflect.get(raw, 'reconnectBrowserStreams')
+        if (typeof reconnect === 'function') Reflect.apply(reconnect, raw, [])
+      }).catch((error: unknown) => {
+        logWarn('dsh-zen-remote could not reconnect browser streams: %s', message(error))
       })
     })
     // The exact-fetch-route interception (T51): the local backend's
@@ -2420,9 +2546,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     ctx.effect(() => () => { stopFallbackTimer() }, 'dsh-zen-remote: fetch-route fallback timer')
     // The plugin bridge's route interception (PB-4): the local webServer's
     // `match` wrap forwarding bridged-plugin requests for REMOTE sessions
-    // through the relay. Injected on `webServer` alone — the only service
-    // it reads — and the raw instance comes off the reflection layer's
-    // symbols lookup, the same face the typert and fetch-route wraps use.
+    // through the relay. Raw HTTP routes depend only on `webServer`.
+    // Connection-backed adapters separately attach to the authenticated Fetch table.
     // The diagnostics flow to the client status route like theirs, refused
     // installs included.
     let pluginRouteHandle: PluginRouteInterceptHandle | undefined
@@ -2498,6 +2623,16 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         debug: (format, ...args) => { logDebug(`dsh-zen-remote ${format}`, ...args) },
       })
       pluginRouteHandle = handle
+      if (adapters.some((adapter) => adapter.routes.some((route) => route.transport === 'connection-fetch'))) {
+        wsCtx.inject(['connection'], (connectionCtx) => {
+          const connection = (connectionCtx as Context & { connection?: unknown }).connection
+          const rawConnection = connection !== null && typeof connection === 'object'
+            ? (connection as unknown as Record<PropertyKey, unknown>)[symbols.original]
+            : undefined
+          const detach = handle.attachConnection(rawConnection)
+          if (detach !== undefined) connectionCtx.effect(() => detach, 'dsh-zen-remote: plugin connection-fetch intercept')
+        })
+      }
       wsCtx.effect(() => () => {
         handle.uninstall()
         if (pluginRouteHandle === handle) pluginRouteHandle = undefined
@@ -2526,6 +2661,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       getPeerNetworkOrigin: () => readPeerNetwork(clientStateFile)?.gatewayHttpOrigin,
       pairingStateFile: clientStateFile,
       getPluginBridgeStatusForServer: pluginBridgeStatusFor,
+      getLocalServerIcon,
+      bridgeRegistry: registry,
       getIntercept: interceptDiagnostics,
       getFetchRouteIntercept: fetchRouteDiagnostics,
       getServiceProbe: uploadServiceProbe(probeCtx),
@@ -2548,7 +2685,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       getPluginVersion: () => pluginVersion,
       lang: resolveActiveLang,
     })
-    cliClientHandler = createClientHandler(clientOptionsFor(noopAdmit, ctx))
+    cliClientHandler = createClientHandler({ ...clientOptionsFor(noopAdmit, ctx), includePeerFingerprints: true })
     ctx.inject(['webServer', 'connection'], (clientCtx) => {
       const admit = createAdmitFn(clientCtx)
       clientCtx.effect(() => clientCtx.webServer.register({

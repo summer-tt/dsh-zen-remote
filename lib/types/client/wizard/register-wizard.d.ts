@@ -16,6 +16,7 @@
  * writes rows.
  */
 import type { ClientContext } from '../compat/types.ts';
+import type { HostAppearanceStore } from '../../client-data/session-host-appearance.ts';
 import type { GatewayWizard } from './GatewayWizard.tsx';
 declare module '@deepseek-ai/dsh-client-ui-slots' {
     interface SlotMap {
@@ -32,5 +33,12 @@ export declare const WIZARD_BUNDLE_KEY = "dsh-zen-remote";
 export interface SaveRowFieldsOptions {
     unset?: readonly string[];
 }
-export declare function registerGatewayWizard(ctx: ClientContext, section: typeof GatewayWizard): void;
+/**
+ * Register the wizard stylesheet and (lazily, only where the settings
+ * service exists) the bundle detail-page top block.
+ * @param ctx - client root context.
+ * @param section - the block component; a parameter so this module stays
+ *   JSX-free and importable under Node's type stripping.
+ */
+export declare function registerGatewayWizard(ctx: ClientContext, section: typeof GatewayWizard, appearance: HostAppearanceStore): void;
 //# sourceMappingURL=register-wizard.d.ts.map

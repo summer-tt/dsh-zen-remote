@@ -331,6 +331,15 @@ export interface InstallInterceptOptions {
     relay?: RelayClient;
     getServerId?: () => string | undefined;
     pool?: RelayPool;
+    /** Exact Peer used by the authenticated standard Web transport. */
+    getHistoryBrowserPeer?: () => unknown;
+    /** Forward a verified rewind to the private Desktop Host channel when installed. */
+    onDesktopHistoryRewind?: (id: string, scope: {
+        serverId: string;
+        cacheEpoch: string;
+        cacheRevision: number;
+    }) => void;
+    /** Progress logging, wired to the context logger by index.ts. */
     log?: (format: string, ...args: unknown[]) => void;
     clock?: RelayClock;
     getCurrentSession?: () => CurrentSessionRead;
@@ -344,6 +353,13 @@ export interface PoolEventDetail {
     removedServerId?: string;
 }
 export interface InterceptHandle {
+    readDesktopHistoryPage(id: string, scope: {
+        serverId: string;
+        cacheEpoch: string;
+        cacheRevision: number;
+    }, throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string): Promise<unknown>;
+    /** Remove both own properties, restoring exactly what was installed over
+     * (another wrapper's value, or nothing). Idempotent. */
     uninstall(): void;
     diagnostics(): InterceptDiagnostics;
     wrappedCalls(): {

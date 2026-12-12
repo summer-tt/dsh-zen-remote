@@ -87,7 +87,8 @@ export interface PluginLoopback {
    * this module's. Throws {@link LoopbackAuthError} when the cookie cannot
    * be obtained; every other failure (target unreachable, the signal
    * aborted, the body dying mid-flight) rejects with the underlying error
-   * and is the caller's `internal`/hang-up case. */
+   * and is the caller's `internal`/hang-up case. `beforeDispatch` can recheck
+   * authorization after cookie exchange, immediately before sending. */
   request(
     method: string,
     path: string,
@@ -95,6 +96,7 @@ export interface PluginLoopback {
     headers: PluginLoopbackHeaders,
     body: import('node:http').IncomingMessage | import('node:stream').Readable | null,
     signal: AbortSignal,
+    beforeDispatch?: () => void,
   ): Promise<PluginLoopbackResponse>
 }
 
@@ -203,14 +205,14 @@ export function createPluginLoopback(options: CreatePluginLoopbackOptions): Plug
       if (cookie === undefined) await exchangeCookie(new AbortController().signal)
       return cookie ?? ''
     },
-    async request(method, path, query, headers, body, signal) {
+    async request(method, path, query, headers, body, signal, beforeDispatch) {
       const target = options.getTarget()
       const pathWithQuery = query === '' ? path : `${path}?${query}`
       // A body cannot be replayed: the first attempt pumps it into the
       // loopback socket, and a 401 arriving afterwards leaves nothing to
       // retry with. So a body-bearing request WARMS the cookie first (one
-      // exchange, no plugin request), and a 401 after that travels verbatim
-      // — the plugin's own auth answer, like any other status. Bodyless
+      // exchange, no plugin request). A 401 travels verbatim and evicts the
+      // rejected cookie so the next explicit write can refresh it. Bodyless
       // requests keep the full 401 → re-exchange → retry ladder.
       if (body !== null && cookie === undefined) {
         await exchangeCookie(signal)
@@ -228,6 +230,7 @@ export function createPluginLoopback(options: CreatePluginLoopbackOptions): Plug
         if (options.loopbackSecret !== undefined && options.loopbackSecret !== '') {
           requestHeaders['x-zen-remote-loopback'] = options.loopbackSecret
         }
+        beforeDispatch?.()
         return rawRequest(
           { protocol: target.protocol, hostname: '127.0.0.1', port: target.port },
           method,
@@ -237,14 +240,15 @@ export function createPluginLoopback(options: CreatePluginLoopbackOptions): Plug
           signal,
         )
       }
+      const usedCookie = cookie
       let response = await attempt()
+      if (response.statusCode === 401 && cookie === usedCookie) cookie = undefined
       if (response.statusCode === 401 && body === null) {
         // Stale or missing cookie: exchange ONCE and retry. A 401 after the
         // fresh cookie is the plugin's own answer — it travels to the
         // sub-client verbatim, like any other status.
         response.resume()
-        cookie = undefined
-        await exchangeCookie(signal)
+        if (cookie === undefined) await exchangeCookie(signal)
         response = await attempt()
       }
       return {

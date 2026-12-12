@@ -8,18 +8,18 @@ export interface MergerIdentity {
 export type MergerAnnotation = 'none' | 'offline' | 'revoked' | 'unpaired' | 'mismatch'
 export type MergerLang = 'zh' | 'en'
 
-const ANNOTATION_SUFFIX_BY_LANG: Record<MergerLang, Record<Exclude<MergerAnnotation, 'none'>, string>> = {
+const ANNOTATION_LABEL_BY_LANG: Record<MergerLang, Record<Exclude<MergerAnnotation, 'none'>, string>> = {
   zh: {
-    offline: '（离线）',
-    revoked: '（令牌已吊销）',
-    unpaired: '（已解除配对）',
-    mismatch: '（版本有差异）',
+    offline: '离线',
+    revoked: '令牌已吊销',
+    unpaired: '已解除配对',
+    mismatch: '版本有差异',
   },
   en: {
-    offline: ' (offline)',
-    revoked: ' (token revoked)',
-    unpaired: ' (unpaired)',
-    mismatch: ' (version mismatch)',
+    offline: 'offline',
+    revoked: 'token revoked',
+    unpaired: 'unpaired',
+    mismatch: 'version mismatch',
   },
 }
 
@@ -59,8 +59,13 @@ export function virtualizeWorkspace(
   const out: Record<string, unknown> = { ...record }
   if (typeof record.workspaceId === 'string') out.workspaceId = virtualizeWs(record.workspaceId)
   if (typeof record.title === 'string') {
-    const suffix = annotation === 'none' ? '' : ANNOTATION_SUFFIX_BY_LANG[lang][annotation]
+    const statusLabel = annotation === 'none' ? undefined : ANNOTATION_LABEL_BY_LANG[lang][annotation]
+    const suffix = statusLabel === undefined ? '' : lang === 'en' ? ` (${statusLabel})` : `（${statusLabel}）`
     out.title = `${identity.serverName} · ${record.title}${suffix}`
+    // New clients can render the original name and keep connection status separate.
+    out.originalTitle = record.title
+    if (statusLabel === undefined) delete out.statusLabel
+    else out.statusLabel = statusLabel
   }
   if (Array.isArray(record.sessionIds)) {
     out.sessionIds = record.sessionIds.map((id) => (typeof id === 'string' ? virtualize(id) : id))
@@ -94,7 +99,10 @@ export interface WorkspaceMerger {
   readonly serverId: string
   readonly serverName: string
   onLocal(frame: unknown): unknown[]
-  onRemote(frame: unknown): unknown[]
+  /** Feed one server-filtered frame of the REMOTE stream; returns the frames
+   * the UI should see (possibly none — state-only while the local baseline
+   * has not passed). A later baseline is DIFFED against what was shown. */
+  onRemote(frame: unknown, current?: () => boolean): unknown[]
   /** The remote stream died or the relay went offline (the same server is
    * expected back): emits NOTHING and keeps the shown state — the UI keeps
    * the last projection visible across carrier loss, and a `remove` here
@@ -148,6 +156,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
   let localPinned: string[] = []
 
   let remote = new Map<string, Record<string, unknown>>()
+  let pendingRemoteAuthority: (() => boolean) | undefined
   let remoteArchived: string[] = []
   let remotePinned: string[] = []
   let sessionHome = new Map<string, string>()
@@ -422,6 +431,9 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
 
     onLocal(frame: unknown): unknown[] {
       if (!isPlainObject(frame)) return [frame]
+      if (frame.type === 'baseline' && !localSeen && pendingRemoteAuthority?.() === false) {
+        this.onRemoteGone()
+      }
       observeLocal(frame)
       if (frame.type === 'baseline') {
         syncHiddenSessions()
@@ -465,7 +477,12 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
       return [frame]
     },
 
-    onRemote(frame: unknown): unknown[] {
+    onRemote(frame: unknown, current?: () => boolean): unknown[] {
+      if (current?.() === false) return []
+      if (!localSeen) {
+        if (pendingRemoteAuthority?.() === false) this.onRemoteGone()
+        pendingRemoteAuthority = current
+      }
       if (!isPlainObject(frame)) {
         drop('dropped a non-object workspace/follow frame from the relay')
         return []
@@ -639,6 +656,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
         out.push({ type: 'pinned', pinnedSessionIds: [...localPinned] })
       }
       remote.clear()
+      pendingRemoteAuthority = undefined
       remoteArchived = []
       remotePinned = []
       sessionHome = new Map()
@@ -668,7 +686,9 @@ export interface ControlMerger {
    * arriving before the local baseline are buffered (the host's snapshot
    * stream treats an update before the opening snapshot as a protocol
    * violation and kills the stream). */
-  onRemote(frame: unknown): unknown[]
+  onRemote(frame: unknown, current?: () => boolean): unknown[]
+  /** Always [] — a control stream has nothing to remove on a temporary
+   * remote end (the workspace merger owns the group). */
   onRemoteDown(): unknown[]
   onRemoteGone(): unknown[]
   onServerRenamed(): unknown[]
@@ -730,7 +750,7 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
   // violation that permanently fails the stream — so nothing may leave
   // before the local baseline has passed.
   let localSeen = false
-  let buffered: unknown[] = []
+  let buffered: { frame: unknown; current?: () => boolean }[] = []
 
   function convert(frame: Record<string, unknown>): unknown[] {
     if (frame.type === 'baseline') {
@@ -812,21 +832,23 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
     onLocal(frame: unknown): unknown[] {
       if (isPlainObject(frame) && frame.type === 'baseline' && !localSeen) {
         localSeen = true
-        const out = [frame, ...buffered]
+        // The baseline opens the stream; the buffered remote output follows.
+        const out = [frame, ...buffered.filter(entry => entry.current?.() !== false).map(entry => entry.frame)]
         buffered = []
         return out
       }
       return [frame]
     },
 
-    onRemote(frame: unknown): unknown[] {
+    onRemote(frame: unknown, current?: () => boolean): unknown[] {
       if (!isPlainObject(frame)) {
         onDiagnostic?.('dropped a non-object session/control frame from the relay')
         return []
       }
       const converted = convert(frame)
       if (!localSeen) {
-        buffered.push(...converted)
+        buffered = buffered.filter(entry => entry.current?.() !== false)
+        for (const frame of converted) buffered.push({ frame, ...(current === undefined ? {} : { current }) })
         return []
       }
       return converted
@@ -1355,18 +1377,20 @@ const BUILTIN_PRESET_NAMES: Record<MergerLang, Readonly<Record<string, string>>>
   },
 }
 
+function remotePresetBaseName(presetId: string, rawName: unknown, lang: MergerLang): string {
+  if (typeof rawName === 'string' && rawName.trim() !== '') return rawName
+  const builtIn = BUILTIN_PRESET_NAMES[lang === 'en' ? 'en' : 'zh']
+  return Object.hasOwn(builtIn, presetId) ? builtIn[presetId]! : presetId
+}
+
+/** Disambiguate a remote preset in a multi-Host picker or management view. */
 export function resolveRemotePresetName(
   presetId: string,
   rawName: unknown,
   serverName: string,
   lang: MergerLang = 'zh',
 ): string {
-  const resolvedLang: MergerLang = lang === 'en' ? 'en' : 'zh'
-  const base =
-    typeof rawName === 'string' && rawName.trim() !== ''
-      ? rawName
-      : (BUILTIN_PRESET_NAMES[resolvedLang][presetId] ?? presetId)
-  return `[${serverName}] ${base}`
+  return `[${serverName}] ${remotePresetBaseName(presetId, rawName, lang)}`
 }
 
 export function mergeAgentPresetRosters(
@@ -1380,10 +1404,12 @@ export function mergeAgentPresetRosters(
   const remotePresets: Record<string, unknown>[] = []
   for (const item of remoteResult.presets) {
     if (!isPlainObject(item) || typeof item.id !== 'string' || item.id === '') continue
+    const currentSessionName = remotePresetBaseName(item.id, item.name, lang)
     remotePresets.push({
       ...item,
       id: toVirtual(identity.serverId, item.id),
-      name: resolveRemotePresetName(item.id, item.name, identity.serverName, lang),
+      name: `[${identity.serverName}] ${currentSessionName}`,
+      currentSessionName,
       isDefault: false,
     })
   }

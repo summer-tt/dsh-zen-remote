@@ -35,6 +35,7 @@
  */
 import { ServerResponse } from 'node:http';
 import type { IncomingMessage } from 'node:http';
+import type { AgentSessionPeer, AgentSessionPeerRequest } from '../agent-sessions-rpc.js';
 import type { PeerIdentityKeyPair } from './crypto.js';
 import type { PunchFrameSender } from './punch.js';
 import type { PeerFrameHeader } from './wire.js';
@@ -44,6 +45,9 @@ export interface PeerMuxOptions {
     identity: PeerIdentityKeyPair;
     sendGatewayBinary: ((bytes: Uint8Array) => void) | null;
     relayHandler: () => ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | undefined;
+    /** A mux-private request handler. Its caller identity never enters HTTP headers. */
+    agentSessionRequest?: AgentSessionPeerRequest;
+    /** 每条入站虚拟请求都要盖上的本机标记密文（relayHandler 自己的门）。 */
     relaySecret: () => string;
     clock?: MuxClock;
     onPathChanged?: (nodeId: string, path: PeerPath) => void;
@@ -98,6 +102,9 @@ export declare class PeerMux {
     hasSession(nodeId: string): boolean;
     sessionPath(nodeId: string): PeerPath;
     hasActiveTraffic(nodeId: string): boolean;
+    /** An announcement alone cannot make a key available for an agent grant. */
+    authenticatedPeers(): AgentSessionPeer[];
+    /** 存活会话 id（诊断用）。 */
     sessionIds(): string[];
     close(): void;
     /**
@@ -144,6 +151,7 @@ export declare class PeerMux {
     private abortStream;
     private resetStream;
     private openInbound;
+    /** Construct virtual `req`/`res` and dispatch to a local in-process handler. */
     private materializeInboundRequest;
     private parseCapture;
     private finishResponse;

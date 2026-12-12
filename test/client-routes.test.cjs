@@ -8,7 +8,10 @@ const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { request } = require('./util.cjs')
 const { RelayError, relayCredentialsDigest } = require('../lib/relay-client.js')
+const { createRelayPool } = require('../lib/relay-pool.js')
 const { toVirtual } = require('../lib/virtual-id.js')
+const { createRemoteModelControlsRoute, REMOTE_MODEL_CONTROLS_ROUTE } = require('../lib/magpie-controls.js')
+const { createBridgeRegistry, T3_FAVORITES_PATH, T3_FAVORITES_PLUGIN, T3_FAVORITES_SET_PATH } = require('../lib/plugin-bridge.js')
 const {
   sendJson,
   closeServer,
@@ -1784,7 +1787,9 @@ test('MS-5 claim pool mode: the pairing lands in the pool, the response carries 
     })
     assert.equal(res.status, 200)
     const body = JSON.parse(res.body)
-    assert.deepEqual(body, { ok: true, entryId: 'fresh-1', deviceId: 'dev1', deviceName: '台式机', serverUrl: gwUrl }, 'entryId + the normalized address, never the token')
+    const { appearanceProfile, ...pairing } = body
+    assert.deepEqual(pairing, { ok: true, entryId: 'fresh-1', deviceId: 'dev1', deviceName: '台式机', serverUrl: gwUrl }, 'entryId + the normalized address, never the token')
+    if (process.env.DSH_PROFILE_DIR ?? process.env.DSH_PROFILE) assert.match(appearanceProfile, /^[0-9a-f]{64}$/u)
     assert.equal(body.token, undefined)
     assert.equal(pool.calls.pair.length, 1)
     assert.deepEqual(pool.calls.pair[0], { serverUrl: gwUrl, token: 'tok-gateway', deviceId: 'dev1', deviceName: '台式机' }, 'the gateway token went straight into the pool')
@@ -1836,6 +1841,7 @@ test('MS-5 claim pool mode: an ALREADY-paired address re-pairs fine at 8/8 (toke
     const body = JSON.parse(res.body)
     assert.equal(body.ok, true)
     assert.equal(body.entryId, target.entryId, 'the same address keeps its entry')
+    assert.equal(body.previousServerId, target.serverId, 'the settings UI can recognize a re-pair without an earlier status snapshot')
     assert.equal(body.token, undefined)
     assert.equal(pool.calls.pair.length, 1)
     assert.equal(pool.calls.pair[0].serverUrl, target.serverUrl)
@@ -2200,13 +2206,15 @@ test('MS-5 status pool mode: the row credentials are never consulted, the pool i
   }
 })
 
-test('MS-5 remote-status pool mode: per-serverId map with state/versionMismatch/serverName/bridgedPlugins', async () => {
+test('MS-5 remote-status pool mode: reports display names for the owning serverId', async () => {
   const entries = [
     makeEntry('e1', 'abcd1234', 'http://10.0.0.1:3080', 'A', {
       compat: { identical: [], different: ['g9'], unavailable: [] },
+      displayName: 'A-1',
     }),
-    makeEntry('e2', 'ffffffff', 'http://10.0.0.2:3080', 'B', { state: 'revoked', serverNameView: 'B' }),
+    makeEntry('e2', 'ffffffff', 'http://10.0.0.2:3080', 'A', { state: 'revoked', displayName: 'A-2' }),
     makeEntry('e3', undefined, 'http://10.0.0.3:3080', 'C', { state: 'connecting', serverIdView: undefined, serverNameView: 'C' }),
+    makeEntry('e4', '01234567', 'http://10.0.0.4:3080', '', { state: 'offline', displayName: 'http://10.0.0.4:3080' }),
   ]
   const bridgeFor = (serverId) => (
     serverId === 'abcd1234'
@@ -2221,8 +2229,9 @@ test('MS-5 remote-status pool mode: per-serverId map with state/versionMismatch/
     assert.equal(res.status, 200)
     const body = JSON.parse(res.body)
     assert.deepEqual(body.servers, {
-      abcd1234: { state: 'online', versionMismatch: true, serverName: 'A', bridgedPlugins: ['aaa-first', 'zzz-later'] },
-      ffffffff: { state: 'revoked', versionMismatch: false, serverName: 'B', bridgedPlugins: [] },
+      abcd1234: { state: 'online', versionMismatch: true, serverName: 'A', displayName: 'A-1', bridgedPlugins: ['aaa-first', 'zzz-later'] },
+      ffffffff: { state: 'revoked', versionMismatch: false, serverName: 'A', displayName: 'A-2', bridgedPlugins: [] },
+      '01234567': { state: 'offline', versionMismatch: false, serverName: '', displayName: '01234567', bridgedPlugins: [] },
     }, 'an entry without a handshake serverId is not addressable and is skipped')
     assert.equal(body.state, 'online')
     assert.equal(body.versionMismatch, true)
@@ -2232,6 +2241,36 @@ test('MS-5 remote-status pool mode: per-serverId map with state/versionMismatch/
   } finally {
     await closeServer(server)
   }
+})
+
+test('remote-status uses the inner relay icon under the peer nodeId and reports the live local icon', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-remote-status-host-icon-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const pool = createRelayPool({ stateFile: path.join(home, 'zen-remote-state.json'), computeOwnFingerprints: () => ({}) })
+  t.after(() => pool.stop())
+  const peerNodeId = 'aaaa1111'
+  const innerRelayId = 'bbbb2222'
+  const mount = pool.mountVirtual({
+    entryId: peerNodeId,
+    serverId: peerNodeId,
+    serverName: 'Peer directory name',
+    fetchImpl: async (url) => {
+      assert.equal(new URL(url).pathname, '/_dsh/zen-remote/relay/v1/handshake')
+      return Response.json({ ok: true, relayProtocol: 1, serverId: innerRelayId, serverName: 'Relay name', serverIcon: 'flask' })
+    },
+  })
+  await mount.client.connect()
+  let localIcon = 'laptop'
+  const { server, port } = await startClientServer(makeRow(), { pool, getLocalServerIcon: () => localIcon })
+  t.after(() => closeServer(server))
+  const readStatus = async () => JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })).body)
+  const status = await readStatus()
+  assert.equal(status.localServerIcon, 'laptop')
+  assert.equal(status.servers[peerNodeId].serverIcon, 'flask')
+  assert.equal(status.servers[peerNodeId].serverName, 'Peer directory name')
+  assert.equal(status.servers[innerRelayId], undefined)
+  localIcon = 'server'
+  assert.equal((await readStatus()).localServerIcon, 'server')
 })
 
 test('MS-5 unshare pool mode: the session id\'s serverId picks the client, a foreign server refuses locally', async () => {
@@ -2315,7 +2354,7 @@ test('peer-mode remote-status: offline/revoked/unconfigured with 0 entries and m
       const body = JSON.parse(res.body)
       assert.equal(body.peerMode, true)
       assert.equal(body.state, 'online')
-      assert.deepEqual(body.servers.aaaa1111, { state: 'online', versionMismatch: false, serverName: 'mac-mini', bridgedPlugins: [] })
+      assert.deepEqual(body.servers.aaaa1111, { state: 'online', versionMismatch: false, serverName: 'mac-mini', displayName: 'mac-mini', bridgedPlugins: [] })
       assert.deepEqual(body.servers.bbbb2222, { state: 'offline', versionMismatch: false, serverName: 'imac', bridgedPlugins: [] })
     }
 
@@ -2352,4 +2391,587 @@ test('peer-mode remote-status: offline/revoked/unconfigured with 0 entries and m
   } finally {
     await closeServer(server)
   }
+})
+
+test('conversation search roster is local, owner-only, and includes offline pairings', async (t) => {
+  const pending = makeEntry('pending', 'eeeeeeee', gwUrl, 'Pending')
+  pending.identityPending = true
+  const pool = fakePool([
+    makeEntry('online', 'abcd1234', gwUrl, 'Online'),
+    makeEntry('offline', 'ffffffff', gwUrl, 'Offline', { state: 'offline', handshakeInfo: undefined }),
+    makeEntry('revoked', 'dddddddd', gwUrl, 'Revoked', { state: 'revoked' }),
+    makeEntry('unknown', undefined, gwUrl, 'Unknown', { state: 'connecting' }),
+    pending,
+  ])
+  const admit = req => ({ peer: { principal: { kind: req.headers['test-principal'] } } })
+  const { server, port } = await startClientServer(makeRow(), { pool, admit })
+  t.after(() => closeServer(server))
+  const path = routes.CLIENT_CONVERSATION_SEARCH_ROUTE
+  const headers = { 'test-principal': 'owner' }
+  assert.deepEqual(JSON.parse((await request(port, { path, headers })).body), { ok: true, hosts: [
+    { id: 'abcd1234', name: 'Online', online: true }, { id: 'ffffffff', name: 'Offline', online: false },
+  ] })
+  assert.equal((await request(port, { path })).status, 403)
+  assert.equal((await request(port, { path, headers: { 'test-principal': 'guest' } })).status, 403)
+  assert.equal((await request(port, { path, headers: { ...headers, 'x-zen-remote-via': 'gateway' } })).status, 403)
+  assert.equal((await request(port, { path, headers: { ...headers, 'sec-fetch-site': 'cross-site' } })).status, 403)
+  assert.equal((await request(port, { path, headers, method: 'PUT' })).status, 405)
+  assert.equal((await request(port, { path: `${path}?hostId=abcdef01`, headers })).status, 400)
+})
+
+test('conversation search rewrites only structured ids and rejects forged locators and options', async (t) => {
+  const hostId = 'ffffffff'
+  const original = 'session-shared~child'
+  const sessionId = toVirtual(hostId, original)
+  const calls = []
+  const target = makeEntry('target', hostId, gwUrl, 'Target', {
+    invoke: async (namespace, method, args, signal) => {
+      assert.equal(signal.aborted, false)
+      calls.push({ namespace, method, args })
+      if (args.query === 'unsupported') throw new RelayError('forbidden-method', '', 403)
+      if (args.query === 'replaced') target.client.authenticatedCredentialsIdentity = {}
+      if (method === 'search') return { query: { text: args.query }, tookMs: 2, totalSessions: 1, truncated: false, results: [
+        { sessionId: original, title: original, hits: [{ snippet: original }] },
+      ] }
+      if (method === 'sessionHits') return { sessionId: args.sessionId, title: 'Shared', hitCount: 0, hitsTruncated: false, hits: [] }
+      return { found: false, sessionId: args.sessionId, seq: args.seq }
+    },
+  })
+  const pool = fakePool([target, makeEntry('offline', 'abcd1234', gwUrl, 'Offline', { state: 'offline' })])
+  const { server, port } = await startClientServer(makeRow(), { pool, admit: () => ({ peer: { principal: { kind: 'owner' } } }) })
+  t.after(() => closeServer(server))
+  const post = async body => {
+    const response = await request(port, { path: routes.CLIENT_CONVERSATION_SEARCH_ROUTE, method: 'POST', body: { hostId, ...body } })
+    return { status: response.status, json: JSON.parse(response.body) }
+  }
+  for (const invalid of [
+    { operation: 'search', query: 'x', allowedSessionIds: [original] },
+    { operation: 'search', query: 'x', options: { allowedSessionIds: [original] } },
+    { operation: 'search', query: 'x', sessionId },
+    { operation: 'message', sessionId, seq: -1 },
+    { operation: 'message', sessionId, seq: 1, query: 'x' },
+    { operation: 'message', sessionId: original, seq: 1 },
+    { operation: 'sessionHits', sessionId: toVirtual('abcd1234', original), query: 'x' },
+    { operation: 'sessionHits', sessionId, query: 'x', options: { limit: 3 } },
+  ]) assert.equal((await post(invalid)).status, 400)
+  assert.equal((await post({ hostId: 'abcd1234', operation: 'search', query: 'x' })).status, 503)
+  assert.equal((await post({ hostId: 'aaaaaaaa', operation: 'search', query: 'x' })).status, 404)
+  assert.deepEqual(calls, [])
+  const options = { caseSensitive: true, kinds: ['tool'], includeSubagents: true, limit: 3 }
+  assert.deepEqual((await post({ operation: 'search', query: 'needle', options })).json, { ok: true, value: {
+    query: { text: 'needle' }, tookMs: 2, totalSessions: 1, truncated: false,
+    results: [{ sessionId, title: original, hits: [{ snippet: original }] }],
+  } })
+  assert.deepEqual((await post({ operation: 'sessionHits', sessionId, query: 'needle' })).json, { ok: true, value: {
+    sessionId, title: 'Shared', hitCount: 0, hitsTruncated: false, hits: [],
+  } })
+  assert.deepEqual((await post({ operation: 'message', sessionId, seq: 0 })).json, { ok: true, value: { found: false, sessionId, seq: 0 } })
+  assert.deepEqual(calls, [
+    { namespace: 'zenConversationSearch', method: 'search', args: { query: 'needle', options } },
+    { namespace: 'zenConversationSearch', method: 'sessionHits', args: { sessionId: original, query: 'needle' } },
+    { namespace: 'zenConversationSearch', method: 'message', args: { sessionId: original, seq: 0 } },
+  ])
+  assert.deepEqual(await post({ operation: 'search', query: 'unsupported' }), {
+    status: 501, json: { ok: false, error: { code: 'remote-unsupported' } },
+  })
+  const rebound = await post({ operation: 'search', query: 'replaced' })
+  assert.equal(rebound.status, 409)
+  assert.equal(rebound.json.error.code, 'remote-mismatch')
+  assert.equal(rebound.json.value, undefined)
+})
+
+test('session-hosts lists local and known paired identities without relay coordinates', async (t) => {
+  const entries = [
+    makeEntry('e1', 'abcd1234', 'http://10.0.0.1:3080', 'A'),
+    makeEntry('e2', 'ffffffff', 'http://10.0.0.2:3080', 'B', { state: 'offline' }),
+    makeEntry('e3', undefined, 'http://10.0.0.3:3080', '', { state: 'connecting' }),
+  ]
+  entries[0].client.handshakeInfo.supportsCreateDraft = true
+  entries[0].client.handshakeInfo.supportsCreateDraftImages = true
+  const { server, port } = await startClientServer(makeRow(), { pool: fakePool(entries) })
+  t.after(() => closeServer(server))
+  const registered = routes.CLIENT_SESSION_HOSTS_ROUTE
+  const res = await request(port, { path: registered })
+  assert.deepEqual(JSON.parse(res.body), { ok: true, value: [
+    { hostId: 'local', displayName: '本机', state: 'online' },
+    { hostId: 'abcd1234', displayName: 'A', state: 'online', supportsCreateDraft: true, supportsCreateDraftImages: true },
+    { hostId: 'ffffffff', displayName: 'B', state: 'offline' },
+  ] })
+  const forwarded = await request(port, { path: registered, headers: { 'x-zen-remote-via': 'gateway' } })
+  assert.equal(forwarded.status, 403)
+  const hostOnly = await startClientServer(makeRow(), { remoteStatusOnly: true })
+  t.after(() => closeServer(hostOnly.server))
+  assert.deepEqual(JSON.parse((await request(hostOnly.port, { path: registered })).body).value.map((host) => host.hostId), ['local'])
+  const blocked = await startClientServer(makeRow(), { admit: () => ({ rejection: 401 }) })
+  t.after(() => closeServer(blocked.server))
+  assert.equal((await request(blocked.port, { path: registered })).status, 401)
+})
+
+test('session-hosts publishes fingerprints only for the owner and authenticated routes', async (t) => {
+  const localId = '1234abcd'
+  const peerId = 'abcd1234'
+  const legacyId = '1111abcd'
+  const localFingerprint = localId + '1'.repeat(56)
+  const peerFingerprint = peerId + '2'.repeat(56)
+  const peer = makeEntry(peerId, peerId, gwUrl, 'Peer')
+  const legacy = makeEntry('paired', legacyId, gwUrl, 'Ordinary pair')
+  const pool = fakePool([peer, legacy], { isVirtual: id => id === peerId })
+  const getPeerEngine = () => ({
+    agentSessionIdentity: () => ({ nodeId: localId }),
+    agentSessionLocalFingerprint: () => localFingerprint,
+    agentSessionPeers: () => [{ nodeId: peerId, online: true, peerFingerprint }],
+  })
+  let principal
+  const { server, port } = await startClientServer(makeRow(), {
+    pool, getPeerEngine, admit: () => ({ peer: { principal } }),
+  })
+  t.after(() => closeServer(server))
+  const get = async () => JSON.parse((await request(port, { path: routes.CLIENT_SESSION_HOSTS_ROUTE })).body).value
+  assert.deepEqual((await get()).map(row => row.peerFingerprint), [undefined, undefined, undefined])
+  principal = { kind: 'owner' }
+  assert.deepEqual((await get()).map(row => [row.peerNodeId, row.peerFingerprint]), [
+    [localId, localFingerprint], [peerId, peerFingerprint], [undefined, undefined],
+  ])
+  peer.identityPending = true
+  assert.equal((await get())[1].peerNodeId, undefined)
+})
+
+test('session-host reads only the selected Host workspace baseline and closes its stream', async (t) => {
+  const peerId = 'abcd1234'
+  let closed = 0
+  const peer = makeEntry(peerId, peerId, gwUrl, 'Peer', {
+    async *openStream(namespace, method, args, signal) {
+      assert.deepEqual([namespace, method, args], ['workspace', 'follow', {}])
+      assert.equal(signal.aborted, false)
+      try {
+        yield { type: 'baseline', value: { items: [
+          { workspaceId: 'workspace-1', title: 'First', path: '/project', sessionIds: ['private'] },
+          { workspaceId: 'workspace-2', title: 'Empty', sessionIds: [] },
+          { title: 'Bad frame' },
+        ] } }
+        assert.fail('Workspace request must stop after the baseline')
+      } finally { closed++ }
+    },
+  })
+  const pool = fakePool([peer], { virtualIds: [peerId] })
+  const { server, port } = await startClientServer(makeRow(), { pool })
+  t.after(() => closeServer(server))
+  const fetch = (hostId, extra = {}) => request(port, { method: 'POST', path: routes.CLIENT_SESSION_HOST_ROUTE,
+    headers: sameOrigin(port), body: { operation: 'workspaces', hostId, ...extra } })
+  const res = await fetch(peerId)
+  assert.equal(res.status, 200)
+  assert.deepEqual(JSON.parse(res.body), { ok: true, value: [
+    { workspaceId: 'workspace-1', label: 'First', path: '/project' },
+    { workspaceId: 'workspace-2', label: 'Empty' },
+  ] })
+  assert.equal(closed, 1)
+  assert.equal((await fetch('deaddead')).status, 404)
+  assert.equal((await fetch(peerId, { sessionId: `zr~${peerId}~wrong` })).status, 400)
+  peer.client.state = 'offline'
+  assert.equal((await fetch(peerId)).status, 503)
+  assert.equal(closed, 1)
+})
+
+test('session-hosts renews a missing handshake before advertising draft support', async (t) => {
+  const entry = makeEntry('e1', 'abcd1234', gwUrl, 'A')
+  const handshake = { ...entry.client.handshakeInfo, supportsCreateDraft: true }
+  entry.client.handshakeInfo = undefined
+  let connects = 0
+  entry.client.connect = async () => { connects++ }
+  const { server, port } = await startClientServer(makeRow(), { pool: fakePool([entry]) })
+  t.after(() => closeServer(server))
+  const readHost = async () => JSON.parse((await request(port, { path: routes.CLIENT_SESSION_HOSTS_ROUTE })).body).value[1]
+  const readCatalog = () => request(port, {
+    method: 'POST', path: routes.CLIENT_SESSION_HOST_ROUTE, headers: sameOrigin(port),
+    body: { operation: 'modelCatalog', hostId: 'abcd1234' },
+  })
+  assert.deepEqual(await readHost(), { hostId: 'abcd1234', displayName: 'A', state: 'connecting' })
+  assert.equal(connects, 1)
+  const waiting = await readCatalog()
+  assert.equal(waiting.status, 503)
+  assert.equal(JSON.parse(waiting.body).error.code, 'remote-connecting')
+  entry.client.handshakeInfo = handshake
+  assert.deepEqual(await readHost(), { hostId: 'abcd1234', displayName: 'A', state: 'online', supportsCreateDraft: true })
+  entry.client.handshakeInfo = { ...handshake, serverId: 'ffffffff' }
+  assert.equal(JSON.parse((await readCatalog()).body).error.code, 'remote-mismatch')
+})
+
+test('remote compact uses the paired Host, the original id and explicit capability gating', async (t) => {
+  const calls = []
+  const old = makeEntry('a', 'abcd1234', gwUrl, 'Old', { invoke: () => assert.fail('unsupported Host must not be invoked') })
+  const target = makeEntry('b', 'ffffffff', gwUrl, 'Target', { invoke: async (namespace, method, args) => {
+    calls.push({ namespace, method, args })
+    if (args.agentId === 'unshared') throw new RelayError('not-shared', '', 403)
+    if (args.agentId === 'stale-capability') throw new RelayError('async-compact-unsupported', '', 409)
+    if (args.agentId === 'lost-reply') throw new RelayError('request-timeout', '')
+    if (args.agentId === 'changed-binding') target.identityPending = true
+    return method === 'submitCompact' ? { accepted: true, operationId: args.requestId } : { status: 'running', operationId: args.requestId }
+  } })
+  target.client.handshakeInfo.supportsAsyncCompact = true
+  const pool = fakePool([old, target])
+  const { server, port } = await startClientServer(makeRow(), { pool })
+  t.after(() => closeServer(server))
+  const requestId = '00000000-0000-4000-8000-000000000000'
+  const input = { sessionId: toVirtual('ffffffff', 'shared'), requestId }
+  const call = (body, headers = sameOrigin(port), method = 'POST', address = port) =>
+    request(address, { method, path: routes.CLIENT_COMPACT_ROUTE, headers, ...(body === undefined ? {} : { body }) })
+  const code = response => JSON.parse(response.body).error.code
+  assert.equal((await call(undefined, {}, 'GET')).status, 405)
+  assert.equal(code(await call(input, { 'sec-fetch-site': 'cross-site' })), 'origin-rejected')
+  assert.equal(code(await call(input, { 'x-zen-remote-via': 'gateway' })), 'via-gateway')
+  const blocked = await startClientServer(makeRow(), { pool, admit: () => ({ rejection: 401 }) })
+  t.after(() => closeServer(blocked.server))
+  assert.equal((await call(input, sameOrigin(blocked.port), 'POST', blocked.port)).status, 401)
+  assert.equal(code(await call({ ...input, requestId: 'invalid' })), 'bad-request')
+  assert.equal(code(await call({ ...input, agentId: 'ignored' })), 'bad-request')
+  assert.equal(code(await call({ ...input, sessionId: 'session-local' })), 'bad-request')
+  assert.equal(code(await call({ ...input, sessionId: toVirtual('abcd1234', 'shared') })), 'async-compact-unsupported')
+  assert.deepEqual(calls, [])
+
+  assert.deepEqual(JSON.parse((await call(input, {})).body), { ok: true, value: { accepted: true, operationId: requestId } })
+  for (const action of ['status', 'cancel']) {
+    assert.deepEqual(JSON.parse((await call({ ...input, action })).body), { ok: true, value: { status: 'running', operationId: requestId } })
+  }
+  assert.deepEqual(calls, ['submitCompact', 'compactStatus', 'cancelCompact'].map(method => ({
+    namespace: 'zenRemote', method, args: { agentId: 'shared', requestId },
+  })))
+  assert.equal(code(await call({ ...input, sessionId: toVirtual('ffffffff', 'unshared') })), 'not-shared')
+  assert.equal(code(await call({ ...input, sessionId: toVirtual('ffffffff', 'stale-capability') })), 'remote-unsupported')
+  assert.equal(code(await call({ ...input, sessionId: toVirtual('ffffffff', 'lost-reply') })), 'async-compact-outcome-unknown')
+  assert.equal(code(await call({ ...input, sessionId: toVirtual('ffffffff', 'changed-binding') })), 'async-compact-outcome-unknown')
+  assert.equal(code(await call(input)), 'remote-connecting')
+})
+
+test('session-host scopes reads and original-provider model selection to one paired Host', async (t) => {
+  const catalog = (model) => ({
+    default: { provider: 'magpie', model },
+    routableProviders: ['magpie'],
+    groups: [{ id: 'magpie', name: 'Magpie', models: [{ id: model, name: model }] }],
+    failures: [],
+  })
+  const calls = []
+  const relay = (id) => async (namespace, method, args) => {
+    calls.push({ id, namespace, method, args })
+    if (args.request?.sessionId === 'unshared') throw new RelayError('not-shared', '', 403)
+    if (method === 'draftAgentPresets') {
+      if (id === 'a') throw new RelayError('forbidden-method', '', 403)
+      return { presets: [{ id: 'standard', isDefault: true }] }
+    }
+    if (namespace === 'agentPresets') return { presets: [{ id: 'custom', name: 'Custom', isDefault: true, content: 'private YAML' }] }
+    return method === 'selectModel' ? { selected: { provider: args.request.provider, model: args.request.model, reasoningEffort: args.request.reasoningEffort } } : catalog(id)
+  }
+  const a = makeEntry('e1', 'abcd1234', gwUrl, 'A', { invoke: relay('a') })
+  const b = makeEntry('e2', 'ffffffff', gwUrl, 'B', { invoke: relay('b') })
+  const { server, port } = await startClientServer(makeRow(), { pool: fakePool([a, b]) })
+  t.after(() => closeServer(server))
+  const call = async (body, headers = sameOrigin(port)) => {
+    const res = await request(port, { method: 'POST', path: routes.CLIENT_SESSION_HOST_ROUTE, headers, body })
+    return JSON.parse(res.body)
+  }
+  assert.deepEqual(await call({ operation: 'modelCatalog', hostId: 'ffffffff' }), { ok: true, value: catalog('b') })
+  const sessionId = toVirtual('abcd1234', 'shared')
+  assert.deepEqual(await call({ operation: 'modelCatalog', sessionId }), { ok: true, value: catalog('a') })
+  const input = { operation: 'selectModel', sessionId, provider: 'magpie', model: 'a', reasoningEffort: 'high' }
+  const selected = { sessionId: 'shared', provider: 'magpie', model: 'a', reasoningEffort: 'high' }
+  assert.deepEqual(await call(input), { ok: true, value: { selected: { provider: 'magpie', model: 'a', reasoningEffort: 'high' } } })
+  assert.deepEqual(calls, [
+    { id: 'b', namespace: 'session', method: 'modelCatalog', args: {} },
+    { id: 'a', namespace: 'session', method: 'modelCatalogForSession', args: { request: { sessionId: 'shared' } } },
+    { id: 'a', namespace: 'session', method: 'selectModel', args: { request: selected } },
+  ])
+  assert.equal((await call({ ...input, sessionId: toVirtual('abcd1234', 'unshared') })).error.code, 'not-shared')
+  assert.deepEqual(await call({ operation: 'agentPresets', hostId: 'ffffffff' }), {
+    ok: true, value: { presets: [{ id: 'standard', isDefault: true }] },
+  })
+  assert.deepEqual(await call({ operation: 'agentPresets', hostId: 'abcd1234' }), {
+    ok: true, value: { presets: [{ id: 'custom', name: 'Custom', isDefault: true }] },
+  })
+  assert.deepEqual(calls.slice(-3), [
+    { id: 'b', namespace: 'session', method: 'draftAgentPresets', args: {} },
+    { id: 'a', namespace: 'session', method: 'draftAgentPresets', args: {} },
+    { id: 'a', namespace: 'agentPresets', method: 'list', args: {} },
+  ])
+  assert.equal((await call({ operation: 'agentPresets', sessionId })).error.code, 'bad-request')
+  const before = calls.length
+  assert.equal((await call({ ...input, hostId: 'ffffffff' })).error.code, 'bad-request')
+  assert.equal((await call({ ...input, sessionId: 'shared' })).error.code, 'not-virtual')
+  assert.equal((await call({ ...input, provider: toVirtual('abcd1234', 'magpie') })).error.code, 'bad-request')
+  assert.equal((await call({ ...input, request: { sessionId: 'decoy' } })).error.code, 'bad-request')
+  assert.equal((await call({ operation: 'settings/editConfig', hostId: 'abcd1234' })).error.code, 'bad-operation')
+  assert.equal((await call({ ...input, sessionId: toVirtual('11111111', 'shared') })).error.code, 'remote-unpaired')
+  assert.equal((await call(input, { 'sec-fetch-site': 'cross-site' })).error.code, 'origin-rejected')
+  b.client.handshakeInfo.serverId = '44444444'
+  assert.equal((await call({ operation: 'modelCatalog', hostId: 'ffffffff' })).error.code, 'remote-mismatch')
+  b.client.state = 'offline'
+  assert.equal((await call({ operation: 'modelCatalog', hostId: 'ffffffff' })).error.code, 'remote-offline')
+  assert.equal(calls.length, before)
+})
+
+test('session-host accepts a configured legacy session only through the currently authenticated peer', async (t) => {
+  const legacyHostId = '01234567'
+  const peerId = 'abcdef01'
+  const fingerprint = peerId + '0'.repeat(56)
+  const registry = createBridgeRegistry()
+  t.after(registry.register({ plugin: T3_FAVORITES_PLUGIN, version: 'test', routes: [
+    { path: T3_FAVORITES_PATH, scope: 'server', locator: { in: 'host' }, methods: ['GET'] },
+    { path: T3_FAVORITES_SET_PATH, scope: 'server', locator: { in: 'host' }, methods: ['POST'], maxBody: 4096 },
+  ] }))
+  const { version, digest } = registry.get(T3_FAVORITES_PLUGIN)
+  const catalog = { groups: [{ id: 'magpie' }] }
+  const favorites = { favorites: [{ provider: 'magpie', model: 'example' }] }
+  const calls = []
+  let shared = true
+  let consent = true
+  const entry = makeEntry(peerId, peerId, gwUrl, 'Peer', {
+    invoke: async (namespace, method, args) => {
+      calls.push({ namespace, method, args })
+      if (!shared) throw new RelayError('not-shared', '', 403)
+      return method === 'modelCatalogForSession' ? catalog : { selected: favorites.favorites[0] }
+    },
+    pluginRequest: async ({ path, method, query, body }) => {
+      calls.push({ path, method, query, body: body === undefined ? undefined : await new Response(body).json() })
+      const code = !shared ? 'not-shared' : !consent ? 'consent-off' : undefined
+      return code === undefined
+        ? Response.json({ ok: true, value: favorites })
+        : Response.json({ ok: false, error: { code } }, { status: 403 })
+    },
+  })
+  const handshake = entry.client.handshakeInfo
+  handshake.serverId = legacyHostId
+  handshake.plugins = { [T3_FAVORITES_PLUGIN]: { version, digest, serverScopeConsent: true } }
+  const authenticatedPeer = { nodeId: peerId, peerFingerprint: fingerprint, online: true }
+  const entries = [entry]
+  let mounted = true
+  const pool = fakePool(entries, { isVirtual: (entryId) => entryId === peerId && mounted })
+  let bindings
+  const row = { ...makeRow(), role: 'peer', legacySessionHostBindings: { get: () => bindings } }
+  const { server, port } = await startClientServer(row, {
+    pool,
+    bridgeRegistry: registry,
+    getPeerEngine: () => ({ agentSessionPeers: () => [authenticatedPeer], agentSessionIdentity: () => ({ nodeId: '87654321' }) }),
+  })
+  t.after(() => closeServer(server))
+  const sessionId = toVirtual(legacyHostId, 'shared')
+  const catalogRequest = { operation: 'modelCatalog', sessionId }
+  const call = async (body, headers = sameOrigin(port)) => JSON.parse((await request(port, {
+    method: 'POST', path: routes.CLIENT_SESSION_HOST_ROUTE, headers, body,
+  })).body)
+  const setBinding = (fullFingerprint) => { bindings = { [legacyHostId]: fullFingerprint } }
+  const assertUnpaired = async () => assert.equal((await call(catalogRequest)).error.code, 'remote-unpaired')
+
+  await assertUnpaired() // A matching self-reported relay ID alone is insufficient.
+  setBinding(peerId)
+  await assertUnpaired()
+  setBinding(peerId + '1'.repeat(56)) // Same short node ID, different full identity.
+  await assertUnpaired()
+  setBinding(fingerprint)
+  authenticatedPeer.online = false
+  await assertUnpaired()
+  authenticatedPeer.online = true
+  mounted = false
+  await assertUnpaired()
+  mounted = true
+  entry.identityPending = true
+  await assertUnpaired()
+  delete entry.identityPending
+  entry.client.handshakeInfo = undefined
+  await assertUnpaired()
+  entry.client.handshakeInfo = handshake
+  handshake.serverId = '12345678'
+  await assertUnpaired()
+  handshake.serverId = legacyHostId
+  assert.equal((await call(catalogRequest, { 'x-zen-remote-via': 'gateway' })).error.code, 'via-gateway')
+  for (const operation of ['modelCatalog', 'getFavorites', 'agentPresets', 'listDirectories']) {
+    assert.equal((await call({ operation, hostId: legacyHostId })).error.code, 'remote-unpaired')
+  }
+  assert.deepEqual(calls, [])
+  const hosts = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_SESSION_HOSTS_ROUTE })).body)
+  assert.deepEqual(hosts.value.map(host => host.hostId), ['local', peerId])
+
+  const model = favorites.favorites[0]
+  const select = { operation: 'selectModel', sessionId, ...model }
+  const selectSessionModel = { ...select, operation: 'selectSessionModel' }
+  const get = { operation: 'getFavorites', sessionId }
+  const set = { operation: 'setFavorite', sessionId, ...model, favorite: true }
+  assert.deepEqual(await call(catalogRequest), { ok: true, value: catalog })
+  assert.deepEqual(await call(select), { ok: true, value: { selected: model } })
+  assert.deepEqual(await call(selectSessionModel), { ok: true, value: { selected: model } })
+  assert.deepEqual(await call(get), { ok: true, value: favorites })
+  assert.deepEqual(await call(set), { ok: true, value: favorites })
+  assert.deepEqual(calls, [
+    { namespace: 'session', method: 'modelCatalogForSession', args: { request: { sessionId: 'shared' } } },
+    { namespace: 'session', method: 'selectModel', args: { request: { sessionId: 'shared', ...model } } },
+    { namespace: 'session', method: 'selectSessionModel', args: { request: { sessionId: 'shared', ...model } } },
+    { path: T3_FAVORITES_PATH, method: 'GET', query: 'sessionId=shared', body: undefined },
+    { path: T3_FAVORITES_SET_PATH, method: 'POST', query: 'sessionId=shared', body: { ...model, favorite: true } },
+  ])
+  shared = false
+  for (const request of [catalogRequest, select, selectSessionModel, get, set]) {
+    assert.equal((await call(request)).error.code, 'not-shared')
+  }
+  shared = true
+  consent = false
+  for (const request of [get, set]) assert.equal((await call(request)).error.code, 'consent-off')
+
+  const direct = makeEntry('direct', legacyHostId, gwUrl, 'Direct', { invoke: async () => ({ groups: [] }) })
+  entries.push(direct)
+  const legacyRow = async () => JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_SESSION_HOSTS_ROUTE })).body)
+    .value.find(host => host.hostId === legacyHostId)
+  assert.equal((await legacyRow()).peerNodeId, peerId)
+  setBinding(peerId + '1'.repeat(56))
+  assert.equal((await legacyRow()).peerNodeId, undefined)
+  setBinding(fingerprint)
+  assert.deepEqual(await call(catalogRequest), { ok: true, value: { groups: [] } })
+  direct.client.state = 'revoked'
+  await assertUnpaired() // Never fall through an existing entry's refusal.
+  entries.pop()
+  bindings = {}
+  await assertUnpaired()
+})
+
+test('remote model controls route keeps capabilities and writes on the selected Host', async (t) => {
+  const calls = []
+  const address = { sessionId: toVirtual('ffffffff', 'shared'), provider: toVirtual('ffffffff', 'group'), model: 'gpt-6.2-sol' }
+  const nativeAddress = { sessionId: 'shared', provider: 'group', model: address.model }
+  const value = { batch: true, revision: 'r1', reasoningEffort: 'medium',
+    speed: { value: 'fast', options: ['standard', 'fast'] },
+    contextWindow: { value: 500000, options: [272000, 500000] } }
+  let unsupported = false
+  const a = makeEntry('a', 'abcd1234', gwUrl, 'A', { invoke: () => assert.fail('wrong Host') })
+  const b = makeEntry('b', 'ffffffff', gwUrl, 'B', { invoke: async (namespace, method, args, signal) => {
+    calls.push([namespace, method, args])
+    assert.equal(signal.aborted, false)
+    if (unsupported) throw new RelayError('forbidden-method', 'unsupported on older relay', 403)
+    return { status: 200, body: JSON.stringify({ ok: true, value }) }
+  } })
+  const handler = createRemoteModelControlsRoute({ admit: () => ({ peer: {} }), getPool: () => fakePool([a, b]) })
+  const server = http.createServer((req, res) => { void handler(req, res) })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => closeServer(server))
+  const port = server.address().port
+  const read = (query = new URLSearchParams(address)) => request(port, { method: 'GET', path: `${REMOTE_MODEL_CONTROLS_ROUTE}?${query}` })
+  const change = { changes: { contextWindow: 500000, speed: 'fast', reasoningEffort: 'medium' }, expectedRevision: 'r1', allowRunning: true }
+  const write = (body, headers = sameOrigin(port)) => request(port, { method: 'POST', path: REMOTE_MODEL_CONTROLS_ROUTE, headers, body })
+  assert.deepEqual(JSON.parse((await read()).body), { ok: true, value })
+  assert.deepEqual(JSON.parse((await write({ ...address, ...change })).body), { ok: true, value })
+  assert.deepEqual(calls, [
+    ['session', 'magpieControls', { request: { method: 'GET', input: nativeAddress } }],
+    ['session', 'magpieControls', { request: { method: 'POST', input: { ...nativeAddress, ...change } } }],
+  ])
+  assert.equal((await read(new URLSearchParams({ ...address, provider: toVirtual('abcd1234', 'group') }))).status, 400)
+  assert.equal((await read(`${new URLSearchParams(address)}&sessionId=duplicate`)).status, 400)
+  assert.equal((await write({ ...address, ...change }, { 'sec-fetch-site': 'cross-site' })).status, 403)
+  assert.equal((await write({ ...address, changes: { anything: true } })).status, 400)
+  b.client.state = 'offline'
+  assert.equal(JSON.parse((await read()).body).error.code, 'remote-offline')
+  assert.equal(calls.length, 2)
+  b.client.state = 'online'
+  assert.deepEqual(JSON.parse((await read()).body), { ok: true, value })
+  unsupported = true
+  const missing = await read()
+  assert.equal(missing.status, 404)
+  assert.equal(JSON.parse(missing.body).error.code, 'remote-unsupported')
+
+  b.identityPending = true
+  assert.equal(JSON.parse((await read()).body).error.code, 'remote-connecting')
+  assert.equal(calls.length, 4)
+  delete b.identityPending
+
+  let replaceReply
+  const pending = new Promise(resolve => { replaceReply = resolve })
+  let started
+  const invoked = new Promise(resolve => { started = resolve })
+  b.client.invoke = () => { started(); return pending }
+  const oldCall = read()
+  await invoked
+  b.client = makeEntry('b', 'ffffffff', gwUrl, 'B', {}).client
+  replaceReply({ status: 200, body: JSON.stringify({ ok: true, value }) })
+  const stale = await oldCall
+  assert.equal(stale.status, 503)
+  assert.equal(JSON.parse(stale.body).error.code, 'remote-binding-changed')
+})
+
+test('session-host sends directory operations only to the selected Host', async (t) => {
+  const calls = []
+  const a = makeEntry('e1', 'abcd1234', gwUrl, 'A', {
+    invoke: () => assert.fail('the other Host must not receive the request'),
+  })
+  const b = makeEntry('e2', 'ffffffff', gwUrl, 'B', {
+    invoke: async (namespace, method, args) => { calls.push({ namespace, method, args }); return {} },
+  })
+  b.client.handshakeInfo.supportsWorkspaceAdd = true
+  const { server, port } = await startClientServer(makeRow(), { pool: fakePool([a, b]) })
+  t.after(() => closeServer(server))
+  const call = async (body, headers = sameOrigin(port)) => {
+    const res = await request(port, {
+      method: 'POST', path: routes.CLIENT_SESSION_HOST_ROUTE, headers, body: { hostId: 'ffffffff', ...body },
+    })
+    return JSON.parse(res.body)
+  }
+  const path = '/remote/test folder'
+  assert.equal((await call({ operation: 'listDirectories' })).ok, true)
+  assert.equal((await call({ operation: 'listDirectories', path })).ok, true)
+  assert.equal((await call({ operation: 'createDirectory', path, name: 'child' })).ok, true)
+  assert.equal((await call({ operation: 'createWorkspace', path })).ok, true)
+  assert.deepEqual(calls, [
+    { namespace: 'directoryPicker', method: 'list', args: {} },
+    { namespace: 'directoryPicker', method: 'list', args: { path } },
+    { namespace: 'directoryPicker', method: 'createDirectory', args: { path, name: 'child' } },
+    { namespace: 'workspace', method: 'create', args: { request: { path } } },
+  ])
+  assert.equal((await call({ operation: 'createDirectory', path, name: '../child' })).error.code, 'bad-request')
+  assert.equal((await call({ operation: 'createWorkspace', path, title: 'unexpected' })).error.code, 'bad-request')
+  assert.equal((await call({ operation: 'listDirectories', sessionId: toVirtual('ffffffff', 'session') })).error.code, 'bad-request')
+  assert.equal((await call({ operation: 'createWorkspace', path }, { 'sec-fetch-site': 'cross-site' })).error.code, 'origin-rejected')
+  assert.equal((await call({ operation: 'listDirectories', hostId: 'abcd1234' })).error.code, 'remote-unsupported')
+  assert.equal(calls.length, 4)
+})
+
+test('session-host favorites forward only the exact registered operation and keep refusals visible', async (t) => {
+  const registry = createBridgeRegistry()
+  const dispose = registry.register({ plugin: T3_FAVORITES_PLUGIN, version: 'test', routes: [
+    { path: T3_FAVORITES_PATH, scope: 'server', locator: { in: 'host' }, methods: ['GET'] },
+    { path: T3_FAVORITES_SET_PATH, scope: 'server', locator: { in: 'host' }, methods: ['POST'], maxBody: 4096 },
+  ] })
+  const { version, digest } = registry.get(T3_FAVORITES_PLUGIN)
+  const calls = []
+  const value = { favorites: [{ provider: 'magpie', model: 'test' }] }
+  let liveConsent = true
+  const entry = makeEntry('e1', 'abcd1234', gwUrl, 'A', { pluginRequest: async ({ body, ...coords }) => {
+    calls.push({ ...coords, body: body === undefined ? undefined : await new Response(body).json() })
+    if (!liveConsent) return Response.json({ ok: false, error: { code: 'consent-off' } }, { status: 403 })
+    return Response.json({ ok: true, value })
+  } })
+  const remoteDeclaration = { version, digest, serverScopeConsent: true }
+  entry.client.handshakeInfo.plugins = { [T3_FAVORITES_PLUGIN]: remoteDeclaration }
+  const { server, port } = await startClientServer(makeRow(), { pool: fakePool([entry]), bridgeRegistry: registry })
+  t.after(() => closeServer(server))
+  const call = async (body) => JSON.parse((await request(port, {
+    method: 'POST', path: routes.CLIENT_SESSION_HOST_ROUTE, headers: sameOrigin(port), body,
+  })).body)
+  const get = { operation: 'getFavorites', hostId: 'abcd1234' }
+  const favorite = { provider: 'magpie', model: 'test', favorite: true }
+  assert.deepEqual(await call(get), { ok: true, value })
+  assert.deepEqual(await call({ operation: 'setFavorite', sessionId: toVirtual('abcd1234', 'shared'), ...favorite }), { ok: true, value })
+  const coords = { plugin: T3_FAVORITES_PLUGIN, version, digest }
+  assert.deepEqual(calls, [
+    { ...coords, path: T3_FAVORITES_PATH, query: '', method: 'GET', body: undefined },
+    { ...coords, path: T3_FAVORITES_SET_PATH, query: 'sessionId=shared', method: 'POST', body: favorite, contentType: 'application/json', contentLength: Buffer.byteLength(JSON.stringify(favorite)) },
+  ])
+  assert.equal((await call({ ...get, path: '/api/settings' })).error.code, 'bad-request')
+  liveConsent = false
+  assert.equal((await call(get)).error.code, 'consent-off')
+  liveConsent = true
+  remoteDeclaration.serverScopeConsent = false
+  assert.deepEqual(await call(get), { ok: true, value }, 'stale handshake consent cannot block a retry')
+  remoteDeclaration.version = 'other'
+  assert.deepEqual(await call(get), { ok: true, value })
+  remoteDeclaration.version = version
+  remoteDeclaration.digest = '0'.repeat(16)
+  assert.deepEqual(await call(get), { ok: true, value })
+  entry.client.handshakeInfo.plugins = {}
+  assert.equal((await call(get)).error.code, 'not-on-server')
+  dispose()
+  assert.equal((await call(get)).error.code, 'plugin-not-local')
+  assert.equal(calls.length, 6)
 })

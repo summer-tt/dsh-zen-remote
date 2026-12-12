@@ -286,10 +286,17 @@ test('MS-6: parseRemoteStatusBody, resolveServerStatusView, describeRemoteStatus
   assert.deepEqual(describeRemoteStatus(mismatched, tKey, 'zr~bbbb2222~s2'), { state: 'mismatch', hoverText: '#remoteStatusMismatch' })
 
   assert.equal(bannerText(view, 'zr~aaaa1111~s1', tKey), undefined)
+  assert.equal(bannerText(view, 'zr~aaaa1111~s1', tKey, true), undefined)
   assert.equal(bannerText(view, 'zr~bbbb2222~s2', tKey), '#remoteBannerOffline')
+  assert.equal(bannerText(view, 'zr~bbbb2222~s2', tKey, true), '#remoteBannerOfflineDraft')
   const closed = parseRemoteStatusBody({ ...multiServerBody(), closed: { 'zr~bbbb2222~s2': 'idle' } }, 1)
   assert.equal(bannerText(closed, 'zr~bbbb2222~s2', tKey), '#remoteBannerClosedIdle')
+  assert.equal(bannerText(closed, 'zr~bbbb2222~s2', tKey, true), '#remoteBannerClosedIdle')
   assert.equal(bannerText(closed, 'zr~aaaa1111~s1', tKey), undefined)
+  for (const [state, key] of [['revoked', 'remoteBannerRevoked'], ['unpaired', 'remoteBannerUnpaired']]) {
+    const terminal = parseRemoteStatusBody({ state }, 1)
+    assert.equal(bannerText(terminal, 'zr~bbbb2222~s2', tKey, true), `#${key}`)
+  }
 })
 
 test('PB-14 & MS-6: bridgedPlugins parsing, shouldStampBridgeAttribute, and shouldStampBridgeForSession', async () => {

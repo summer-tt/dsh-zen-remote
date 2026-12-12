@@ -82,7 +82,11 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'session/cancel': { fields: ['request.sessionId'] },
   'session/rename': { fields: ['request.sessionId'] },
   'session/selectModel': { fields: ['request.sessionId'] },
+  'session/selectSessionModel': { fields: ['request.sessionId'] },
   'session/updateQueue': { fields: ['request.sessionId'] },
+  // Distinct relay methods keep version-2 requests away from older relays.
+  'session/updateQueueCompatible': { fields: ['request.sessionId'] },
+  'session/promptQueueEdit': { fields: ['request.sessionId'] },
   'session/attachment': { fields: ['request.sessionId'] },
   // session/* — creation and forking (T31): the route validates the workspace
   // / source session and auto-shares the NEW session from the result
@@ -119,6 +123,13 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'toolResults/watch': { fields: ['request.sessionId'], stream: true },
   'commands/list': { fields: ['agentId'] },
   'commands/execute': { fields: ['agentId'] },
+  'zenRemote/submitCompact': { fields: ['agentId'] },
+  'zenRemote/compactStatus': { fields: ['agentId'] },
+  'zenRemote/cancelCompact': { fields: ['agentId'] },
+  // Global search is prefiltered inside the worker before matching and counting.
+  'zenConversationSearch/search': { fields: [] },
+  'zenConversationSearch/sessionHits': { fields: ['sessionId'] },
+  'zenConversationSearch/message': { fields: ['sessionId'] },
   'agentPresets/select': { fields: ['agentId'] },
   // The @ resolver's answer lists EVERY server session with title, cwd and a
   // ready-made mention — it travels only through the row filter that drops
@@ -207,6 +218,8 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   // same request/response layout and failures filter; `relay-server.ts`
   // translates between both names at the host boundary when needed.
   'models/catalog': { fields: [], resultFilter: 'model-catalog' },
+  'session/modelCatalogForSession': { fields: ['request.sessionId'], resultFilter: 'model-catalog' },
+  // job/*
   'job/list': { fields: ['request.sessionId'], stream: true },
   'job/follow': { fields: ['request.sessionId'], stream: true },
   'job/kill': { fields: ['request.sessionId'] },
@@ -229,6 +242,14 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'session/search': { fields: [], resultFilter: 'session-search' },
   'agentPresets/list': { fields: [] },
   'agentPresets/read': { fields: [] },
+  // The draft catalog requires create capability and projects display fields only.
+  'session/draftAgentPresets': { fields: [] },
+  // Paired devices can browse host directories and register workspaces before
+  // a shared Session exists. The create result still filters session IDs.
+  'directoryPicker/list': { fields: [] },
+  'directoryPicker/createDirectory': { fields: [] },
+  'workspace/create': { fields: [], resultFilter: 'workspace-value' },
+  // workspace — the global follow stream
   'workspace/follow': { fields: [], stream: true, streamFilter: 'workspace' },
   'forgePanel/follow': { fields: ['sessionId'], stream: true },
   'forgePanel/branches': { fields: ['sessionId'] },

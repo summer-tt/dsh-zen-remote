@@ -9,6 +9,7 @@ const { createBridgeRegistry, normalizeDeclaration, compareBridges } = require('
 const { createPluginLoopback } = require('../lib/plugin-loopback.js')
 const { installPluginRouteIntercept } = require('../lib/plugin-route-intercept.js')
 const { normalizeAdapter } = require('../lib/plugin-adapter-core.js')
+const { ADAPTERS } = require('../lib/adapters/index.js')
 const { toVirtual } = require('../lib/virtual-id.js')
 const { request } = require('./util.cjs')
 const { makeFakeHost, createE2eHarness, waitFor } = require('./helpers/relay-e2e-harness.cjs')
@@ -127,10 +128,9 @@ test('e2e PB-2: the handshake plugins table drives every bridge verdict, and a c
 
   const serverRegistry = createBridgeRegistry()
   serverRegistry.register(BRIDGE_DECL('bridge-ok', '1.0.0', [{ path: '/ok', scope: 'session' }]))
-  // Same declaration, different version → version-mismatch.
+  // Same route, different version.
   serverRegistry.register(BRIDGE_DECL('bridge-ver', '2.0.0', [{ path: '/ver', scope: 'session' }]))
-  // Same version, one route's scope differs → the digests diverge →
-  // declaration-mismatch.
+  // Same version, different declaration digests.
   serverRegistry.register(BRIDGE_DECL('bridge-dec', '1.0.0', [{ path: '/dec', scope: 'server' }]))
   // Identical to the local one; its consent is a LIVE variable the callback
   // reads per handshake — the flip below is the acceptance case.
@@ -160,13 +160,11 @@ test('e2e PB-2: the handshake plugins table drives every bridge verdict, and a c
     assert.equal(ok.serverVersion, '1.0.0')
 
     const ver = verdicts.get('bridge-ver')
-    assert.equal(ver.bridged, false)
-    assert.equal(ver.reason, 'version-mismatch')
+    assert.equal(ver.bridged, true)
     assert.equal(ver.serverVersion, '2.0.0', 'the server version rides the status')
 
     const dec = verdicts.get('bridge-dec')
-    assert.equal(dec.bridged, false)
-    assert.equal(dec.reason, 'declaration-mismatch')
+    assert.equal(dec.bridged, true)
     assert.equal(dec.serverVersion, '1.0.0', 'the version agreed — only the digest differs')
 
     const consent = verdicts.get('bridge-consent')
@@ -880,7 +878,9 @@ test('e2e PB-11: a fake adapter forwards a JSON-body request for a remote sessio
   }
 })
 
-test('e2e PB-12: the better-sidebar adapter reads, writes and serves the html preview across the full chain; a drifted version bridges only through its wire surface', async () => {
+// ---- PB-12: the better-sidebar adapter crosses the whole chain -----------------
+
+test('e2e PB-12: the better-sidebar adapter reads, writes and serves the html preview across the full chain; an unlisted version also bridges', async () => {
   // The fake DSH: better-sidebar's real route shapes (the /sidebar/api
   // dispatcher, the file media route, the html preview with its CSP).
   const dshHits = []
@@ -1085,25 +1085,7 @@ test('e2e PB-12: the better-sidebar adapter reads, writes and serves the html pr
     assert.equal(dshHits[3].query.get('path'), 'notes.md')
     assert.equal(dshHits[3].body, 'the document text', 'the text body crossed verbatim')
 
-    // (PB-19, case 1) A version outside the table whose surface MISSES never
-    // bridges — the original drifted behavior, twice over: normalizeAdapter
-    // refuses the registration outright (nothing exists to forward with),
-    // and a two-end version disagreement still reads version-mismatch.
-    assert.throws(() => normalizeAdapter(surfaceInput, '0.27.0', { surfaceDigest: '0000000000000000' }), /not among the adapter's versions/)
-    const driftedRegistry = createBridgeRegistry()
-    driftedRegistry.registerNormalized(adapter.declaration)
-    const driftedStatus = compareBridges(
-      driftedRegistry.list(),
-      { 'dsh-better-sidebar': { version: '0.27.0', digest: adapter.digest, serverScopeConsent: true } },
-      true,
-    )
-    assert.equal(driftedStatus[0].bridged, false)
-    assert.equal(driftedStatus[0].reason, 'version-mismatch')
-
-    // (PB-19, case 2) Version outside the table, surface HIT → the full
-    // PB-12 chain bridges: both ends register the surface-admitted 0.27.0,
-    // the server's plugins table announces the same version/digest pair, and
-    // a read crosses with the id rewrite — the exact relief ADR-0003 promises.
+    // An unlisted better-sidebar version also serves the declared routes.
     handle.uninstall()
     const surfaceEnv = await boot({
       shared: ['session-a'],
@@ -1736,4 +1718,201 @@ test('e2e PB-24: a declarative v2 plugin — json-body, prefix, deny, rewriteIds
     await subStop()
     await dshStop()
   }
+})
+
+test('rewind 0.24.1 to 0.26.0: authenticated Fetch routes use the session owner and enforce the live share', async (t) => {
+  const adapter = normalizeAdapter(ADAPTERS.find(({ plugin }) => plugin === 'dsh-rewind-plugin'), '0.24.1')
+  const newerAdapter = normalizeAdapter(ADAPTERS.find(({ plugin }) => plugin === 'dsh-rewind-plugin'), '0.26.0')
+  assert.notEqual(newerAdapter.digest, adapter.digest)
+  assert.notEqual(newerAdapter.declaration.version, adapter.declaration.version)
+  const candidates = '/api/dsh-rewind/candidates'
+  const preview = '/api/dsh-rewind/v1/preview'
+  const commit = '/api/dsh-rewind/v1/commit'
+  const health = '/api/dsh-rewind/v1/health'
+  const sessionId = 'session-shared-on-both'
+  const hostHits = []
+  const localHits = []
+  const results = {
+    [candidates]: { candidates: [{ seq: 17, time: 42, preview: sessionId }] },
+    [preview]: { headSeq: 22, withdraw: { text: sessionId, attachments: [{ type: 'image', attachment: { attachmentId: 'sha256:fixture', mediaType: 'image/png', bytes: 7 } }] }, files: { available: false, reason: 'no-checkpoint' } },
+    [commit]: { conversation: { rewound: true } },
+  }
+  const registry = (registered = adapter) => {
+    const r = createBridgeRegistry()
+    r.registerNormalized(registered.declaration)
+    return r
+  }
+
+  // DSH's shared /api handler authenticates before the exact Fetch dispatch.
+  // Each fake endpoint honors that ordering, including the host's cookie exchange.
+  async function startEndpoint(side, hits, beforeCookie = () => {}) {
+    const raw = makeFakeHost()
+    const fetchRoutes = new Map()
+    let rewound = false
+    raw.prefixes.set('/api', {
+      path: '/api',
+      handler: async (req, res) => {
+        if (req.headers.cookie !== `dsh-auth=${side}`) {
+          res.writeHead(401).end()
+          return
+        }
+        const url = new URL(req.url, 'http://dsh.test')
+        const entry = fetchRoutes.get(url.pathname)
+        if (!entry?.methods.has(req.method)) {
+          res.writeHead(404).end()
+          return
+        }
+        const chunks = []
+        for await (const chunk of req) chunks.push(chunk)
+        const body = chunks.length ? Buffer.concat(chunks) : undefined
+        const response = await entry.fetch(new Request(url, { method: req.method, headers: req.headers, body }))
+        res.writeHead(response.status, Object.fromEntries(response.headers))
+        res.end(Buffer.from(await response.arrayBuffer()))
+      },
+    })
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url, 'http://dsh.test')
+      if (url.pathname === '/' && url.searchParams.get('token') === side) {
+        beforeCookie()
+        res.writeHead(303, { 'set-cookie': `dsh-auth=${side}; Path=/`, location: '/' }).end()
+        return
+      }
+      const route = raw.match(url.pathname)
+      if (route === undefined) res.writeHead(404).end()
+      else Promise.resolve(route.handler(req, res)).catch(() => res.destroy())
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve) }))
+    return {
+      raw,
+      port: server.address().port,
+      fetchRoutes,
+      registerRoutes() {
+        for (const pathname of [candidates, preview, commit]) {
+          fetchRoutes.set(pathname, {
+            methods: new Set(['POST']), requestBody: 'buffered',
+            async fetch(req) {
+              const body = await req.json().catch(() => undefined)
+              hits.push({ side, pathname, body })
+              if (side === 'client') return Response.json({ local: true }, { status: body === undefined ? 400 : 200 })
+              if (body.seq === 99) return Response.json({ ok: false, error: { code: 'target-missing', message: 'No such sequence' } }, { status: 404 })
+              if (pathname === commit) {
+                if (rewound || body.headSeq !== 22) return Response.json({ ok: false, error: { code: 'head-changed' } }, { status: 409 })
+                rewound = true
+              }
+              return Response.json({ ok: true, value: results[pathname] })
+            },
+          })
+        }
+        fetchRoutes.set(health, {
+          methods: new Set(['GET']), requestBody: 'buffered',
+          fetch: () => Response.json({ ok: true, value: { contract: 1 } }),
+        })
+      },
+    }
+  }
+
+  async function startOwner(side, bootHost, registered, beforeCookie) {
+    const endpoint = await startEndpoint(side, hostHits, beforeCookie)
+    endpoint.registerRoutes()
+    const env = await bootHost({
+      shared: [sessionId],
+      plugins: () => ({ [adapter.plugin]: { version: registered.declaration.version, digest: registered.digest, serverScopeConsent: false } }),
+      pluginBridge: {
+        registry: registry(registered), getConsent: () => ({}), adapters: [registered],
+        loopback: createPluginLoopback({
+          getTarget: () => ({ protocol: 'http:', port: endpoint.port }),
+          getTokenUrl: () => `http://127.0.0.1:${endpoint.port}/?token=${side}`,
+        }),
+      },
+    })
+    t.after(() => env.stop())
+    return env
+  }
+
+  const ownerA = await startOwner('host-a', boot, adapter)
+  let revokeDuringCookie = true
+  const ownerB = await startOwner('host-b', bootIsolated, newerAdapter, () => {
+    if (revokeDuringCookie) {
+      revokeDuringCookie = false
+      ownerB.store.unshare(sessionId, 'manual')
+    }
+  })
+  const infoA = await ownerA.client.connect()
+  const infoB = await ownerB.client.connect()
+  const da = toVirtual(infoA.serverId, sessionId)
+  const db = toVirtual(infoB.serverId, sessionId)
+  const owners = new Map([[infoA.serverId, ownerA.client], [infoB.serverId, ownerB.client]])
+  assert.notEqual(da, db)
+
+  const local = await startEndpoint('client', localHits)
+  const localRegistry = registry()
+  const handle = installPluginRouteIntercept({
+    webServer: local.raw, registry: localRegistry, adapters: [adapter],
+    getRelayForServer: (id) => owners.get(id),
+    getStatusForServer: (id) => bridgeStatusOf(localRegistry, owners.get(id)),
+  })
+  t.after(() => handle.uninstall())
+  const detach = handle.attachConnection(local)
+  assert.equal(typeof detach, 'function')
+  local.registerRoutes() // DSH plugins can register and replace routes after Zen Remote loads.
+  const post = (pathname, body, { cookie = 'dsh-auth=client', method = 'POST' } = {}) => fetch(`http://127.0.0.1:${local.port}${pathname}`, {
+    method, headers: { cookie, 'content-type': 'application/json' },
+    ...(method === 'POST' ? { body: typeof body === 'string' ? body : JSON.stringify(body) } : {}),
+  })
+
+  assert.equal((await post(commit, { sessionId: db }, { cookie: '' })).status, 401)
+  assert.equal((await post(`${commit}/extra`, { sessionId: db })).status, 404)
+  assert.equal((await post(commit, undefined, { method: 'GET' })).status, 404)
+  assert.deepEqual(await (await post(health, undefined, { method: 'GET' })).json(), { ok: true, value: { contract: 1 } })
+  assert.deepEqual(hostHits, [])
+  assert.deepEqual(localHits, [])
+
+  const write = { sessionId: db, seq: 17, headSeq: 22, mode: 'both' }
+  const assertUnshared = async (response) => {
+    assert.equal(response.status, 503)
+    assert.deepEqual(await response.json(), { ok: false, error: {
+      code: 'zr-plugin-unbridged', reason: 'not-shared', plugin: adapter.plugin,
+      message: 'Remote plugin request refused (not-shared)',
+    } })
+  }
+  // The second owner revokes as it serves the first token-to-cookie exchange.
+  // Relay validation initially passed, but the commit may never be dispatched.
+  await assertUnshared(await post(commit, write))
+  assert.equal(revokeDuringCookie, false)
+  assert.deepEqual(hostHits, [])
+  ownerB.store.share(sessionId)
+
+  for (const [pathname, body] of [
+    [candidates, { sessionId: da }],
+    [preview, { sessionId: db, seq: 17 }],
+    [commit, write],
+  ]) {
+    const response = await post(pathname, body)
+    assert.equal(response.status, 200, await response.clone().text())
+    assert.deepEqual(await response.json(), { ok: true, value: results[pathname] })
+  }
+  const retry = await post(commit, write)
+  assert.equal(retry.status, 409)
+  assert.equal((await retry.json()).error.code, 'head-changed')
+  const conflict = await post(preview, { sessionId: da, seq: 99 })
+  assert.equal(conflict.status, 404)
+  assert.deepEqual(await conflict.json(), { ok: false, error: { code: 'target-missing', message: 'No such sequence' } })
+
+  assert.equal(ownerB.store.unshare(sessionId, 'manual'), true)
+  await assertUnshared(await post(commit, write))
+  assert.deepEqual(hostHits, [
+    { side: 'host-a', pathname: candidates, body: { sessionId } },
+    { side: 'host-b', pathname: preview, body: { sessionId, seq: 17 } },
+    { side: 'host-b', pathname: commit, body: { sessionId, seq: 17, headSeq: 22, mode: 'both' } },
+    { side: 'host-b', pathname: commit, body: { sessionId, seq: 17, headSeq: 22, mode: 'both' } },
+    { side: 'host-a', pathname: preview, body: { sessionId, seq: 99 } },
+  ])
+  assert.deepEqual(localHits, [])
+
+  assert.equal((await post(commit, '{')).status, 400, 'native malformed-body response')
+  assert.deepEqual(await (await post(commit, { sessionId, seq: 17 })).json(), { local: true })
+  assert.deepEqual(localHits.map(({ body }) => body), [undefined, { sessionId, seq: 17 }])
+  detach()
+  assert.deepEqual(await (await post(preview, { sessionId: da, seq: 17 })).json(), { local: true })
 })

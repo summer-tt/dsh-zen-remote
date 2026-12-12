@@ -80,7 +80,10 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { randomUUID } from 'node:crypto'
 import { RelayError, defaultClock } from './relay-client.js'
+import { SharedReadStreams } from './shared-read-streams.js'
+import { CONVERSATION_SEARCH_NAMESPACE } from './conversation-search.js'
 import type { RelayClient, RelayClock, RelayState } from './relay-client.js'
 import type { RelayPool } from './relay-pool.js'
 import { checkGatewayShape } from './intercept-shape.js'
@@ -121,6 +124,13 @@ import {
 } from './merge-streams.js'
 export { virtualizeProjectionValues }
 import type { ControlMerger, MergerAnnotation, MergerIdentity, MergerLang, RemoteWorkspaceContribution, WorkspaceMerger } from './merge-streams.js'
+
+function workspaceAnnotation(client: RelayClient, state = client.state): MergerAnnotation {
+  if (state === 'revoked') return 'revoked'
+  if (state === 'unpaired') return 'unpaired'
+  if (state !== 'online') return 'offline'
+  return (client.compat?.different?.length ?? 0) > 0 ? 'mismatch' : 'none'
+}
 
 /** The session-locating argument fields, as registered per method. Identical
  * in name and meaning to relay-access.ts's `SessionField`; a field named
@@ -163,7 +173,9 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'session/cancel': ['request.sessionId'],
   'session/rename': ['request.sessionId'],
   'session/selectModel': ['request.sessionId'],
+  'session/selectSessionModel': ['request.sessionId'],
   'session/updateQueue': ['request.sessionId'],
+  'session/updateQueueAdvanced': ['request.sessionId'],
   'session/attachment': ['request.sessionId'],
   'session/create': ['request.workspaceId'],
   'session/fork': ['request.sessionId'],
@@ -189,6 +201,12 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'toolResults/watch': ['request.sessionId'],
   'commands/list': ['agentId'],
   'commands/execute': ['agentId'],
+  'zenRemote/submitCompact': ['agentId'],
+  'zenRemote/compactStatus': ['agentId'],
+  'zenRemote/cancelCompact': ['agentId'],
+  'zenConversationSearch/search': [],
+  'zenConversationSearch/sessionHits': ['sessionId'],
+  'zenConversationSearch/message': ['sessionId'],
   'agentPresets/select': ['agentId'],
   'sessionReferenceResolver/candidates': ['agentId'],
   'sessionFeedback/record': ['request.sessionId'],
@@ -235,6 +253,8 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'session/modelCatalog': [],
   // DSH 0.2.3-alpha.4 moved modelCatalog to `models/catalog`.
   'models/catalog': [],
+  'session/modelCatalogForSession': ['request.sessionId'],
+  // job/*
   'job/list': ['request.sessionId'],
   'job/follow': ['request.sessionId'],
   'job/kill': ['request.sessionId'],
@@ -252,6 +272,12 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'session/search': [],
   'agentPresets/list': [],
   'agentPresets/read': [],
+  // These methods use the explicit session-host route for remote drafts.
+  'session/draftAgentPresets': [],
+  'directoryPicker/list': [],
+  'directoryPicker/createDirectory': [],
+  'workspace/create': [],
+  // workspace — the global follow stream, merged like the two session/* reads
   'workspace/follow': [],
   'forgePanel/follow': ['sessionId'],
   'forgePanel/branches': ['sessionId'],
@@ -377,6 +403,7 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   'session/list',
   'session/modelCatalog',
   'models/catalog',
+  'session/modelCatalogForSession',
   'session/page',
   'session/projections',
   'session/attachment',
@@ -397,7 +424,12 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   'pluginRecommendations/describe',
   'toolResults/watch',
   'commands/list',
+  'zenRemote/compactStatus',
+  'zenConversationSearch/search',
+  'zenConversationSearch/sessionHits',
+  'zenConversationSearch/message',
   'sessionReferenceResolver/candidates',
+  'directoryPicker/list',
   'workspaceFiles/list',
   'workspaceFiles/changes',
   'workspaceFiles/read',
@@ -430,6 +462,7 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   'forgePanel/changeRequestStates',
   'sessionStatus/follow',
   'session/search',
+  'session/draftAgentPresets',
   'agentPresets/list',
   'agentPresets/read',
   'environmentOption/state',
@@ -458,6 +491,10 @@ export type InterceptLang = MergerLang
 const INTERCEPT_COPY = {
   zh: {
     writeOffline: '服务端离线，远程会话暂时只读',
+    promptRouteMismatch: '远程会话的发送路由已变化，消息尚未提交',
+    queueRouteMismatch: '远程队列的写入路由已变化，操作尚未提交',
+    queueActionsUnsupported: '服务端暂不支持队列移动和图文编辑',
+    expectedTurnUnsupported: '服务端无法验证待发送消息的目标回合',
     closed: '远程已关闭',
     notConnected: '尚未连接到服务端',
     mismatch: '此远程会话属于其他主服务端',
@@ -475,6 +512,10 @@ const INTERCEPT_COPY = {
   },
   en: {
     writeOffline: 'Server offline — remote session is temporarily read-only',
+    promptRouteMismatch: 'The remote prompt route changed before submission',
+    queueRouteMismatch: 'The remote queue route changed before submission',
+    queueActionsUnsupported: 'The server does not support moving or editing queue items with attachments',
+    expectedTurnUnsupported: 'The server cannot verify the turn for a staged prompt',
     closed: 'Remote closed',
     notConnected: 'Not connected to the server yet',
     mismatch: 'This remote session belongs to another server',
@@ -735,6 +776,11 @@ export interface InstallInterceptOptions {
   relay?: RelayClient
   getServerId?: () => string | undefined
   pool?: RelayPool
+  /** Exact Peer used by the authenticated standard Web transport. */
+  getHistoryBrowserPeer?: () => unknown
+  /** Forward a verified rewind to the private Desktop Host channel when installed. */
+  onDesktopHistoryRewind?: (id: string, scope: { serverId: string; cacheEpoch: string; cacheRevision: number }) => void
+  /** Progress logging, wired to the context logger by index.ts. */
   log?: (format: string, ...args: unknown[]) => void
   clock?: RelayClock
   getCurrentSession?: () => CurrentSessionRead
@@ -750,6 +796,10 @@ export interface PoolEventDetail {
 }
 
 export interface InterceptHandle {
+  readDesktopHistoryPage(id: string, scope: { serverId: string; cacheEpoch: string; cacheRevision: number },
+    throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string): Promise<unknown>
+  /** Remove both own properties, restoring exactly what was installed over
+   * (another wrapper's value, or nothing). Idempotent. */
   uninstall(): void
   diagnostics(): InterceptDiagnostics
   wrappedCalls(): { openWireStream: number; dispatchRpc: number }
@@ -1054,6 +1104,78 @@ function restoreRegisteredFields(fields: readonly SessionField[], args: unknown)
   })
 }
 
+/** The result-side session-id inventory, VERIFIED field by field against the
+ * 0.2.0-rc.1 generated definitions (`lib/typert.remote-client.js`, identical
+ * across 0.1.7/0.2.0 per spike §2.3):
+ *
+ * - `session/follow` frames are a 3-variant union: `snapshot` carries the
+ *   session identity in `header.id` (and `header.parentSession` for
+ *   subagent sessions); `event` and `assistant-stream` frames carry no
+ *   session id outside event bodies, which are never rewritten.
+ * - `job/list` frames are `{type:'rows', jobs:[…]}`, each job's `owner` is
+ *   its owning session id; `job/follow` frames are `opened{job}` /
+ *   `status{job}` / `output{chunks}` (0.2.0 job-controller descriptors) and
+ *   the first two carry the SAME job record — `job.owner` rewritten, the
+ *   output frame has no job and passes through.
+ * - `workspace/pin|unpinSession` return the workspace's `pinnedSessionIds`,
+ *   `archive|unarchiveSession` its `archivedSessionIds` — all server-side
+ *   session ids (the whole result comes from the server, so mapping every
+ *   entry is consistent, and a forwarded result can never contain local ids).
+ * - `messageFeedback/list|put|delete` succeed with no ids at all; only
+ *   their `{ok:false, error:{code:'session-not-found', sessionId}}` variant
+ *   carries one.
+ * - `session/create` (T31) answers `{sessionId, agentPreset?}` and
+ *   `session/fork` answers `{sessionId}` — both carry the NEW session's id,
+ *   minted server-side, and both get it virtualized (the sessions were
+ *   auto-shared by the relay, so the id is immediately usable).
+ * - `sessionReferenceResolver/candidates` (T41a) answers one row per @
+ *   candidate. The relay server keeps only rows whose session passes the
+ *   share table (relay-server.ts), and the client virtualizes what travels:
+ *   the row's `sessionId` and the `dsh-session:` URI inside its `mention`,
+ *   so a picked candidate rides back through the follow/prompt routes as a
+ *   virtual id and the prompt-text restore can decode it again.
+ * - `sessionFeedback/record` (T41a) succeeds with no ids; only its
+ *   `{ok:false, error:{code:'session-not-found', sessionId}}` variant
+ *   carries one — same shape as the messageFeedback half.
+ * - `workspaceFiles/changes` frames are `{kind:'ready'}` /
+ *   `{kind:'change', change:{absolutePath, …}}` and the terminal frames
+ *   (`terminal/follow` snapshot/output/state, `terminal/retain` retained)
+ *   carry terminal ids, attachment ids and controller ids — client-side
+ *   identity, never session ids — so all three T41a streams pass through
+ *   `rewriteFrame` untouched.
+ * - `session/updateQueueAdvanced` virtualizes reference URIs in the original
+ *   queued text returned by transferEdit. Image attachment references stay scoped
+ *   to the original Host and are read through the same session's attachment RPC.
+ * - everything else in the table (`session/prompt|cancel|rename|updateQueue|
+ *   attachment`, `job/kill`, `skills/list`, `schedule/list`, `subagents/prompt`
+ *   (`{messageId}`), `subagents/interruptByParent` / `subagents/interruptByUser` (`{accepted}`),
+ *   `fileUploads/upload` (receipt + attachment ids, not session ids),
+ *   `fileReferences/list` (`{path,kind}` rows), `goals/get|edit|pause|resume|
+ *   clear` (GoalView/GoalRef ids are GOAL ids), `commands/list|execute`
+ *   (`commandId` is a command id), `agentPresets/select` (a preset id
+ *   string), `workspaceFiles/list|read|readBytes|stat|search` (paths, versions,
+ *   text/bytes, search matches), `terminal/*` (terminal ids, attachment ids, controller ids
+ *   — client-side identity, never session ids)) has NO
+ *   session id in its result — verified. THREE of them still get a
+ *   T52 rewrite of the model-catalog PROVIDER ids their results carry (never
+ *   session ids): `session/projections` and the `session/follow` snapshot
+ *   seed a remote session's modelSelection projection, and
+ *   `session/selectModel` echoes the selection it accepted — the provider
+ *   must read as the virtual group id the catalog was merged with, or the UI
+ *   cannot resolve the display name. (The session LIST rows' projections
+ *   blocks are rewritten by mergeSessionList instead, merge-streams.ts —
+ *   T52-fix: their `sequenced` blocks poison the projection store against
+ *   the rewritten control frames if left with original providers.)
+ *   UNCONDITIONAL since T52-fix3 (reverting T52-fix2's catalog gate): the
+ *   host's projection store is FIRST-WRITE-WINS per sequence number
+ *   (dsh-api-session-controller lib/client.js:986-994), so whether a value is
+ *   rewritten may not depend on WHEN the catalog happened to arrive — an
+ *   original written pre-catalog occupies the seq and the later virtual value
+ *   is dropped, leaving the server group unchecked and the next
+ *   reasoning-effort submit refused by `session/selectModel`'s routing.
+ *   Accepted cost: a provider absent from the server's own catalog renders
+ *   the `zr~…` fallback string.
+ */
 function mapStrings(value: unknown, map: (id: string) => string): unknown {
   if (!Array.isArray(value)) return value
   return value.map((item) => (typeof item === 'string' ? map(item) : item))
@@ -1064,10 +1186,10 @@ function mapStrings(value: unknown, map: (id: string) => string): unknown {
 // (relay-server.ts), so where a reference can hide is decided in exactly
 // one place.
 import {
-  SESSION_REFERENCE_URI,
   decodeSessionReferenceUri,
   encodeSessionReferenceUri,
   mapReferenceTexts,
+  mapSessionReferenceIds,
 } from './session-reference.js'
 
 function rewriteMentionUri(mention: string, target: string): string | undefined {
@@ -1102,34 +1224,12 @@ function restoreSessionReferences(
   serverId: string,
 ): { args: unknown; ok: boolean } {
   let ok = true
-  const mapped = mapReferenceTexts(namespace, method, args, (text) => {
-    const pieces: string[] = []
-    let last = 0
-    let changed = false
-    for (const match of text.matchAll(SESSION_REFERENCE_URI)) {
-      const uri = match[1] ?? match[2]
-      const start = match.index ?? 0
-      pieces.push(text.slice(last, start))
-      const id = uri === undefined ? undefined : decodeSessionReferenceUri(uri)
-      if (uri === undefined || id === undefined) {
-        pieces.push(match[0])
-      } else {
-        const parts = fromVirtual(id)
-        if (parts === undefined || parts.serverId !== serverId) {
-          ok = false
-          pieces.push(match[0])
-        } else {
-          changed = true
-          const restored = uri === match[0] ? encodeSessionReferenceUri(parts.id) : `${match[0].slice(0, match[0].length - uri.length - 1)}${encodeSessionReferenceUri(parts.id)})`
-          pieces.push(restored)
-        }
-      }
-      last = start + match[0].length
-    }
-    if (!changed) return text
-    pieces.push(text.slice(last))
-    return pieces.join('')
-  })
+  const mapped = mapReferenceTexts(namespace, method, args, (text) => mapSessionReferenceIds(text, (id) => {
+    const parts = fromVirtual(id)
+    if (parts?.serverId === serverId) return parts.id
+    ok = false
+    return undefined
+  }))
   return { args: mapped, ok }
 }
 
@@ -1248,6 +1348,16 @@ export function rewriteResult(endpoint: string, value: unknown, serverId: string
       ? { ...value, sessionId: virtualize(value.sessionId), agentPreset }
       : { ...value, sessionId: virtualize(value.sessionId) }
   }
+  if (endpoint === 'session/updateQueueAdvanced' && isPlainObject(value) && Array.isArray(value.editContent)) {
+    return {
+      ...value,
+      editContent: value.editContent.map((part: unknown) => {
+        if (!isPlainObject(part) || part.type !== 'text' || typeof part.text !== 'string') return part
+        const text = mapSessionReferenceIds(part.text, virtualize)
+        return text === part.text ? part : { ...part, text }
+      }),
+    }
+  }
   if (endpoint === 'agentPresets/select') {
     return typeof value === 'string' && value !== '' ? virtualize(value) : value
   }
@@ -1296,7 +1406,7 @@ export function rewriteResult(endpoint: string, value: unknown, serverId: string
     }
     return { ...withKind, values: nextValues }
   }
-  if (endpoint === 'session/selectModel' || endpoint === 'subagents/selectModelByUser') {
+  if (endpoint === 'session/selectModel' || endpoint === 'session/selectSessionModel' || endpoint === 'subagents/selectModelByUser') {
     if (!isPlainObject(value) || !isPlainObject(value.selected) || typeof value.selected.provider !== 'string') {
       return value
     }
@@ -1406,6 +1516,32 @@ function catalogRefreshFrame(): Record<string, unknown> {
   return { type: 'emit', event: 'llm/adapters-updated', args: [] }
 }
 
+/** Refresh title metadata independently of the summary's running and activity state. */
+function publishSummaryTitle(
+  rowId: string,
+  row: Record<string, unknown>,
+  previous: Map<string, string>,
+  push: (frame: unknown) => void,
+  alreadyAnnounced: boolean,
+): void {
+  const exact = row.titleSnapshot
+  const block = isPlainObject(exact)
+    ? { kind: 'sequenced', asOfSeq: exact.asOfSeq, values: { title: exact.title } }
+    : row.projections
+  if (!isPlainObject(block) || (block.kind !== 'cached' && block.kind !== 'sequenced') || !isPlainObject(block.values)) return
+  const title = block.values.title
+  const asOfSeq = block.asOfSeq
+  if (title !== null && (typeof title !== 'string' || title.length === 0)) return
+  if (typeof asOfSeq !== 'number' || !Number.isSafeInteger(asOfSeq) || asOfSeq < -1) return
+  const hints = { kind: block.kind, asOfSeq, values: { title } }
+  const revision = JSON.stringify(hints)
+  if (alreadyAnnounced && previous.get(rowId) !== revision) {
+    push({ type: 'emit', event: 'api-session/title-refreshed', args: [rowId, hints] })
+  }
+  previous.set(rowId, revision)
+}
+
+/** Longest closed-session registry kept for the status surface (T34). */
 const MAX_CLOSED_SESSIONS = 200
 
 function closedReasonOf(error: RelayError): ClosedSessionRecord['reason'] {
@@ -1433,65 +1569,60 @@ function relaySnapshotOf(client: RelayClient): { identity: MergerIdentity; capab
 }
 
 function createFrameChannel(): {
-  push: (frame: unknown) => void
+  push: (frame: unknown, current?: () => boolean) => void
   end: () => void
   fail: (error: unknown) => void
-  next: () => Promise<IteratorResult<unknown>>
+  next: () => Promise<IteratorResult<unknown> & { current?: (() => boolean) | undefined }>
 } {
-  const items: unknown[] = []
-  let waiter: { resolve: (result: IteratorResult<unknown>) => void; reject: (error: unknown) => void } | undefined
+  interface Entry { frame: unknown; current: (() => boolean) | undefined }
+  const items: Entry[] = []
+  let waiter: (() => void) | undefined
   let ended = false
   let failure: { error: unknown } | undefined
+  const wake = (): void => {
+    const resolve = waiter
+    waiter = undefined
+    resolve?.()
+  }
   return {
-    push(frame: unknown): void {
+    push(frame, current): void {
       if (ended) return
-      if (waiter !== undefined) {
-        const pending = waiter
-        waiter = undefined
-        pending.resolve({ value: frame, done: false })
-        return
-      }
-      items.push(frame)
+      items.push({ frame, current })
+      wake()
     },
     end(): void {
       if (ended) return
       ended = true
-      if (waiter !== undefined) {
-        const pending = waiter
-        waiter = undefined
-        pending.resolve({ value: undefined, done: true })
-      }
+      wake()
     },
-    fail(error: unknown): void {
+    fail(error): void {
       if (ended) return
       ended = true
-      if (waiter !== undefined) {
-        const pending = waiter
-        waiter = undefined
-        pending.reject(error)
-        return
-      }
       failure = { error }
+      wake()
     },
-    next(): Promise<IteratorResult<unknown>> {
-      if (items.length > 0) return Promise.resolve({ value: items.shift() as unknown, done: false })
-      if (failure !== undefined) {
-        const stored = failure
-        failure = undefined
-        return Promise.reject(stored.error)
+    async next() {
+      for (;;) {
+        const item = items.shift()
+        if (item !== undefined) {
+          if (item.current?.() !== false) return { value: item.frame, done: false as const, current: item.current }
+          continue
+        }
+        if (failure !== undefined) {
+          const stored = failure
+          failure = undefined
+          throw stored.error
+        }
+        if (ended) return { value: undefined, done: true }
+        await new Promise<void>(resolve => { waiter = resolve })
       }
-      if (ended) return Promise.resolve({ value: undefined, done: true })
-      return new Promise((resolve, reject) => {
-        waiter = { resolve, reject }
-      })
     },
   }
 }
 
 interface MergedGlobalStreamDeps {
+  sharedReads: SharedReadStreams
   endpoint: 'workspace/follow' | 'session/control'
-  namespace: string
-  method: string
   local: AsyncIterable<unknown>
   relay: RelayClient
   signal: AbortSignal | undefined
@@ -1511,7 +1642,7 @@ interface MergedGlobalStreamDeps {
 }
 
 async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator<unknown, void, undefined> {
-  const { endpoint, namespace, method, local, relay, signal, recordFailure, log, clock } = deps
+  const { endpoint, local, relay, signal, recordFailure, log, clock } = deps
   if (signal?.aborted === true) return
   const onDiagnostic = (message: string): void => {
     log?.('client merge dropped a frame on %s: %s', endpoint, message)
@@ -1530,14 +1661,28 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
           ...(sessionSlot !== undefined ? { onKnownSessions: (ids: ReadonlySet<string>) => sessionSlot.replace(ids) } : {}),
         })
 
-  const annotationOf = (state: RelayState): MergerAnnotation => {
-    if (state === 'revoked') return 'revoked'
-    if (state === 'unpaired') return 'unpaired'
-    if (state !== 'online') return 'offline'
-    const different = relay.compat?.different
-    return different !== undefined && different.length > 0 ? 'mismatch' : 'none'
-  }
-  let currentAnnotation: MergerAnnotation = annotationOf(relay.state)
+  /**
+   * The status annotation (T34) the CURRENT relay state maps onto, applied
+   * only while the server identity is unchanged (a changed serverId is the
+   * removal path, titles do not matter). Priority: revoked / unpaired >
+   * offline > version mismatch — while the link is down the mismatch cannot
+   * even be evaluated honestly (the verdict may predate the outage), so
+   * `offline` wins; `connecting` / `incompatible` count as offline (both are
+   * "not serving, recovery pending"). Back `online` the annotation is
+   * recomputed from the live state (T34-fix), with one caveat (T41a-fix2):
+   * the compat verdict itself is re-evaluated only on the RE-HANDSHAKE path
+   * (relay-client.ts connect() compares fingerprints just before its online
+   * transition) — an online flip that did not run a handshake (a stream or
+   * ping answering 200) keeps the stored verdict as-is. So a mismatch that
+   * survives the outage keeps its annotation either way, but a stale
+   * `none`/`mismatch` is corrected only when the recovery went through a
+   * real handshake — whichever way the annotation moves, the change emits
+   * its title upserts right away, because the remote leg may NOT reopen at
+   * all (a 502/503/504 on some other call flips the state offline while the
+   * workspace/follow stream stays open; back online nothing reopens and no
+   * baseline would ever restore the titles).
+   */
+  let currentAnnotation: MergerAnnotation = workspaceAnnotation(relay)
   merger.setStatus(currentAnnotation)
   const applyAnnotation = (next: MergerAnnotation): void => {
     if (next === currentAnnotation) return
@@ -1601,14 +1746,17 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
         } else {
           informCurrentSession()
         }
-        applyAnnotation(annotationOf(state))
+        applyAnnotation(workspaceAnnotation(relay, state))
         merger.onRemoteDown()
         ensureSessionPoll()
         currentController?.abort()
         return
       }
       if (state !== 'online') {
-        applyAnnotation(annotationOf(state))
+        // Offline / connecting / incompatible (T34): the group stays, its
+        // title says 离线. No leg to cut — the pump only runs under
+        // `online` and is already parked on waitOnline().
+        applyAnnotation(workspaceAnnotation(relay, state))
         return
       }
       const next = relayIdentityOf(relay)
@@ -1621,7 +1769,17 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
         }
         return
       }
-      applyAnnotation(annotationOf(state))
+      // Same server back online (T34-fix): the annotation is RECOMPUTED from
+      // the live state — when the recovery went through a re-handshake, the
+      // relay client re-evaluated compat before this transition landed, so a
+      // surviving mismatch keeps its annotation and a cleared one loses it;
+      // an online flip WITHOUT a handshake (a stream/ping 200) keeps the
+      // stored verdict (T41a-fix2). Whatever changed emits its title upserts
+      // NOW: the remote leg may not reopen at all (the stream can survive a
+      // state flap), so the reopened baseline cannot be relied on to restore
+      // anything. When the leg DOES reopen, its baseline's upserts are a
+      // harmless refresh. A rename still rides its own path below.
+      applyAnnotation(workspaceAnnotation(relay, state))
       if (next.serverName !== merger.serverName) {
         merger.retarget(next)
         for (const frame of merger.onServerRenamed()) channel.push(frame)
@@ -1696,15 +1854,22 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
         if (identity.serverId !== merger.serverId) {
           for (const frame of merger.onRemoteGone()) channel.push(frame)
           merger.retarget(identity)
-          currentAnnotation = annotationOf(relay.state)
+          currentAnnotation = workspaceAnnotation(relay)
           merger.setStatus(currentAnnotation)
         }
         const controller = new AbortController()
         currentController = controller
         try {
-          const stream = relay.openStream(namespace, method, {}, controller.signal)
+          const stream = deps.sharedReads.open(relay, endpoint, controller.signal)
           let served = false
-          for await (const frame of stream) {
+          for await (const delivery of stream) {
+            if (!delivery.current()) continue
+            const { frame } = delivery
+            // `signal.aborted` too (T23b2-fix3): after an abort (server
+            // change, unpair/revocation, teardown) the transport may still
+            // hand over lines it had already decoded — they must not reach
+            // the merger, which the abort just declared dead for this
+            // generation.
             if (!alive || controller.signal.aborted) break
             if (!served) {
               served = true
@@ -1712,8 +1877,11 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
             }
             informCurrentSession()
             deps.onRemoteFrame?.(identity.serverId, endpoint, frame)
-            const out = merger.onRemote(frame)
-            for (const outFrame of out) channel.push(outFrame)
+            const out = merger.onRemote(frame, delivery.current)
+            // A workspace diff has already changed the merger's state at this point. Keep its
+            // output ordered across a same-pairing rollover. Control updates can be superseded.
+            const allowed = endpoint === 'workspace/follow' ? delivery.authorized : delivery.current
+            for (const outFrame of out) channel.push(outFrame, () => !controller.signal.aborted && allowed())
             noteForwardedSessions(out)
             ensureSessionPoll()
           }
@@ -1748,7 +1916,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
     while (true) {
       const result = await channel.next()
       if (result.done === true) break
-      yield result.value
+      if (result.current?.() !== false) yield result.value
     }
   } finally {
     alive = false
@@ -1827,6 +1995,120 @@ interface MergedEventsStreamDeps {
   onSessionStatus?: (serverId: string, sessionId: string, running: boolean) => void
 }
 
+/**
+ * The merged `$events` stream (T32): the UI's own subscription is the base —
+ * its frames (including its ready frame) pass untouched, its end ends
+ * everything, its error is the consumer's error — and one relay
+ * `$zr/events` leg folds the server's forwarded events in, rewritten by
+ * {@link rewriteRemoteEventFrame}. The remote leg follows the T23b-2
+ * discipline: any remote death or a merely offline relay emits NOTHING and
+ * keeps the stream open, a later `online` reopens it (the server
+ * re-delivers still-pending waterfalls to the new subscription, so a
+ * prompt that was up when the link dropped comes back), and
+ * `unpaired`/`revoked` end the leg until a re-pair. A handshake that names
+ * a DIFFERENT server cuts the in-flight leg so the next one opens against
+ * the new server's ids.
+ *
+ * T32-fix, orphan prompts: the leg records the virtual eventIds it has
+ * shown, deduplicates repeats within the leg, and — when the leg dies for
+ * ANY reason (disconnect, server change, unpair) — closes each one with a
+ * synthesized `cancel` before the wait, so no approval stays on screen
+ * with no server left to settle it. DSH re-delivers still-pending events
+ * to the reopened subscription, so a prompt closed by a mere disconnect
+ * comes back; one the SERVER already settled travels its real cancel
+ * first, which removes it from the record.
+ *
+ * T52 adds one more SYNTHESIZED frame: whenever the relay's serving
+ * identity appears or changes (first handshake, back online, rename, a
+ * different server) the leg emits an `llm/adapters-updated` frame so the
+ * UI's shared model catalog reloads and the merged server groups appear —
+ * or rename — without a page reload (the model-selection service caches
+ * its one load and only re-pulls on exactly such events). Nothing is
+ * synthesized on the way DOWN: an open remote session keeps its last
+ * merged catalog and its last projection, so the composer trigger keeps
+ * showing the server model's name while the link is down.
+ *
+ * T63 adds the summary sync (the sidebar-row fix): nothing re-pulls
+ * `session/list` while a page stays open — the pull runs once per
+ * connection generation (RT dsh-api-session-controller handleConnected),
+ * and at page load the relay may still be offline, so the merged answer
+ * carried no remote rows and the workspace group's members render without
+ * their rows (the summaries are missing). This leg therefore ANNOUNCES the
+ * rows itself: on serving-period establishment — the same gate as the
+ * catalog frame — and whenever the workspace route nudges about a
+ * forwarded frame carrying an unannounced session id, it fetches the
+ * server's `session/list` once and pushes one synthesized
+ * `api-session/added` emit per row ({@link sessionSummaryAddedFrames};
+ * the host's own add-a-row event, applied idempotently by the client
+ * face's mergeSummary). The frames obey the same discipline as the
+ * catalog frame: never before the local leg's `ready`, failures confined
+ * to the diagnostics ring, and deduped per stream. T65 moved the
+ * announced/asked sets INTO each stream (a new page's first sync is never
+ * skipped by the previous page's knowledge); T65-fix adds the ask
+ * bookkeeping — mid-flight batches run as their own follow-up round, an
+ * id the server did not return is retried on a 2s/10s backoff at most
+ * twice before it counts as asked for good (a tombstone triggers at most
+ * three syncs), and a fresh serving period clears the bookkeeping.
+ *
+ * T75 adds the serving-period STATUS sync: the UI's `session.running` for a
+ * remote session updates only on the forwarded `api-session/status` emit
+ * (RT dsh-api-session-controller lib/client.js `handleSessionStatus`) and
+ * the list summaries — so every flip inside an offline window was lost, and
+ * a session that ended (or started) while the link was down kept its stale
+ * badge until the next page load. Each serving period re-pulls the list
+ * and reconciles changes to known rows. The pull yields to newer live
+ * status, and the initial summary carries the latest available flag.
+ */
+interface RemoteRunningSnapshot {
+  readonly seq: number
+  readonly running: ReadonlyMap<string, boolean>
+  readonly complete: boolean
+}
+
+function rememberRemoteActivity(activity: Map<string, number>, id: string, updatedAt: unknown): boolean {
+  if (typeof updatedAt !== 'number' || !Number.isFinite(updatedAt) || updatedAt <= (activity.get(id) ?? 0)) return false
+  activity.set(id, updatedAt)
+  return true
+}
+
+function reconcileRemoteRunning(
+  value: unknown, serverId: string, seq: number,
+  snapshots: Map<string, RemoteRunningSnapshot>,
+  delivered: Map<string, boolean>, live: Map<string, boolean>, liveSeq: Map<string, number>,
+  announced: Map<string, number>, activity: Map<string, number>, summaryTitles: Map<string, string>, push: (frame: unknown) => void,
+): void {
+  if (!isPlainObject(value) || !Array.isArray(value.items)) return
+  const running = new Map<string, boolean>()
+  for (const row of value.items) {
+    if (!isPlainObject(row) || typeof row.sessionId !== 'string' || row.sessionId === '') continue
+    const id = toVirtual(serverId, row.sessionId)
+    running.set(id, row.running === true)
+    if (rememberRemoteActivity(activity, id, row.updatedAt) && announced.has(id)) {
+      push({ type: 'emit', event: 'api-session/activity', args: [id, row.updatedAt] })
+    }
+    if ((liveSeq.get(id) ?? 0) > seq) continue
+    const previous = delivered.get(id)
+    const next = row.running === true
+    if (previous === undefined || previous === next) continue
+    delivered.set(id, next)
+    push({ type: 'emit', event: 'api-session/status', args: [id, next] })
+  }
+  const complete = value.hasMore !== true && value.nextCursor == null && value.cursor == null
+  snapshots.set(serverId, { seq, running, complete })
+  // A partial page cannot prove a session disappeared or was unshared.
+  if (!complete) return
+  for (const id of delivered.keys()) {
+    if (fromVirtual(id)?.serverId !== serverId || running.has(id)
+      || (liveSeq.get(id) ?? 0) > seq || (announced.get(id) ?? 0) > seq) continue
+    delivered.delete(id)
+    live.delete(id)
+    liveSeq.delete(id)
+    activity.delete(id)
+    summaryTitles.delete(id)
+    if (announced.delete(id)) push({ type: 'emit', event: 'api-session/removed', args: [id] })
+  }
+}
+
 async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator<unknown, void, undefined> {
   const { local, relay, signal, recordFailure, log, clock } = deps
   if (signal?.aborted === true) return
@@ -1862,9 +2144,21 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
    * marked on success, so a kept tombstone nudges exactly once instead of
    * re-pulling the whole list on every workspace frame.
    */
+  // Track announced rows by their latest positive summary request sequence.
+  // A slower status pull must not remove a row confirmed by a newer request.
   let deferredSummarySync = false
   let summarySyncInFlight = false
-  const announced = new Set<string>()
+  let summaryServingPeriod = 0
+  let summaryFullPending = false
+  const announced = new Map<string, number>()
+  const summaryTitles = new Map<string, string>()
+  // T65-fix: the ask bookkeeping. `askAttempts` counts how many rounds have
+  // ASKED about an id; an id the server keeps NOT returning is retried on a
+  // growing backoff (2s, then 10s) up to `MAX_ASK_ATTEMPTS`, after which it
+  // lands in `askedForGood` and nudges stay quiet — a tombstone the server
+  // will never return therefore triggers at most three syncs, never an
+  // infinite re-pull (the T65 bug this bounds). A fresh serving period
+  // clears the bookkeeping, giving every id another chance.
   const askAttempts = new Map<string, number>()
   const askedForGood = new Set<string>()
   const retryAt = new Map<string, number>()
@@ -1874,7 +2168,22 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
   let retryTimer: unknown = undefined
   let midFlightBatches: string[] = []
   let askingNow: string[] = []
+  /** PB-26a: the newest REAL-TIME running flag this stream delivered per
+   * VIRTUAL session id (the leg's forwarded `api-session/status` frames
+   * only — never the synthesized status-sync frames). Read when a row is
+   * first announced: a status frame that reached the UI BEFORE its row
+   * existed was dropped by the host (handleSessionStatus only updates
+   * sessions already in its summaries), and a flip during the list pull is
+   * newer than the snapshot's `running`. The announcement carries the live
+   * value in either case. Cleared with a fresh serving period. */
   const latestLiveStatus = new Map<string, boolean>()
+  // The DSH client treats an idle status event before roster hydration as a
+  // completion. Only announce a snapshot's idle flag after known running.
+  const deliveredRunning = new Map<string, boolean>()
+  const activity = new Map<string, number>()
+  // A later status pull can finish before an older summary pull. Keep its
+  // flags for the initial added frames as well as already delivered rows.
+  const statusSnapshots = new Map<string, RemoteRunningSnapshot>()
   const scheduleRetry = (): void => {
     if (retryTimer !== undefined || retryAt.size === 0) return
     const earliest = Math.min(...retryAt.values())
@@ -1899,12 +2208,18 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
       return
     }
     if (summarySyncInFlight) {
-      midFlightBatches.push(...triggerIds)
+      // T65-fix: NOT the same round — the in-flight answer predates these
+      // ids, so marking them asked here would bury rows it could not serve.
+      // They queue and run as the next round once this one lands.
+      if (triggerIds.length === 0) summaryFullPending = true
+      else midFlightBatches.push(...triggerIds)
       return
     }
     const identity = relayIdentityOf(relay)
     if (identity === undefined || relay.state !== 'online') return
     summarySyncInFlight = true
+    const summarySeq = ++statusSeq
+    const servingPeriod = summaryServingPeriod
     askingNow = [...triggerIds]
     for (const id of askingNow) askAttempts.set(id, (askAttempts.get(id) ?? 0) + 1)
     void relay.invoke('session', 'list', { _request: {} }, undefined).then(
@@ -1913,20 +2228,42 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         if (!alive) return
         const round = askingNow
         askingNow = []
+        if (servingPeriod !== summaryServingPeriod || relay.state !== 'online' || relayIdentityOf(relay)?.serverId !== identity.serverId) {
+          if (summaryFullPending) {
+            summaryFullPending = false
+            runSummarySync()
+          }
+          return
+        }
+        const snapshot = statusSnapshots.get(identity.serverId)
         const frames = sessionSummaryAddedFrames(value, identity.serverId, deps.getRemoteDefault(identity.serverId))
         const returned = new Set<string>()
         for (const frame of frames) {
           const row = (frame as { args: unknown[] }).args[0]
           const rowId = isPlainObject(row) && typeof row.sessionId === 'string' ? row.sessionId : undefined
-          if (rowId === undefined) continue
+          // Already announced: a second sync (a new nudge, a new serving
+          // period) must not re-push the row — see the T65 note above.
+          if (rowId === undefined || !isPlainObject(row)) continue
           returned.add(rowId)
-          if (announced.has(rowId)) continue
-          announced.add(rowId)
-          channel.push(frame)
-          const liveRunning = latestLiveStatus.get(rowId)
-          if (liveRunning !== undefined && liveRunning !== (isPlainObject(row) && row.running === true)) {
-            channel.push({ type: 'emit', event: 'api-session/status', args: [rowId, liveRunning] })
-          }
+          const newerSnapshot = snapshot !== undefined && snapshot.seq > summarySeq
+            && (liveStatusSeq.get(rowId) ?? 0) <= snapshot.seq ? snapshot : undefined
+          const newerRunning = newerSnapshot?.running.get(rowId)
+          if (newerSnapshot?.complete === true && newerRunning === undefined) continue
+          const alreadyAnnounced = announced.has(rowId)
+          announced.set(rowId, summarySeq)
+          publishSummaryTitle(rowId, row, summaryTitles, channel.push, alreadyAnnounced)
+          if (alreadyAnnounced) continue
+          rememberRemoteActivity(activity, rowId, row.updatedAt)
+          const updatedAt = activity.get(rowId) ?? row.updatedAt
+          const running = newerRunning ?? latestLiveStatus.get(rowId)
+          deliveredRunning.set(rowId, running ?? row.running === true)
+          // Publish the reconciled flag in the summary itself. Announcing a
+          // stale flag and correcting it afterwards can fake a completion.
+          channel.push({ type: 'emit', event: 'api-session/added', args: [{
+            ...row,
+            ...(running === undefined ? {} : { running }),
+            ...(updatedAt === undefined ? {} : { updatedAt }),
+          }] })
         }
         for (const id of round) {
           if (returned.has(id)) {
@@ -1940,13 +2277,21 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         scheduleRetry()
         const queued = midFlightBatches
         midFlightBatches = []
-        if (queued.length > 0) runSummarySync(queued)
+        if (summaryFullPending) {
+          summaryFullPending = false
+          midFlightBatches.push(...queued)
+          runSummarySync()
+        } else if (queued.length > 0) runSummarySync(queued)
       },
       (error: unknown) => {
         summarySyncInFlight = false
         midFlightBatches = []
         askingNow = []
         recordFailure('session/list', error instanceof RelayError ? error.code : 'internal')
+        if (summaryFullPending) {
+          summaryFullPending = false
+          runSummarySync()
+        }
       },
     )
   }
@@ -1954,11 +2299,25 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
     if (!ids.some((id) => !announced.has(id) && !askedForGood.has(id) && !retryAt.has(id))) return
     runSummarySync(ids)
   }
+  // T75 status-sync bookkeeping. `statusSeq` is a monotonic counter over
+  // status facts. `liveStatusSeq` stores the latest event sequence by virtual
+  // session id so both list pulls can defer to events newer than their cut.
+  // `deferred*`/`pending*` mirror the summary sync's gates: the
+  // local `ready` must come first, and a serving period that began while a
+  // fetch ran gets its own round once that fetch lands.
   let statusSeq = 0
   const liveStatusSeq = new Map<string, number>()
   let statusSyncInFlight = false
   let pendingStatusSync = false
   let deferredStatusSync = false
+  /**
+   * T75: fetch `session/list` and publish changes to known running state.
+   * Roster hydration establishes initial running flags. On reconnect the
+   * live events missed during the outage are unavailable, and the summary
+   * sync only announces new rows. Reconcile known rows once per serving
+   * period, after the local `ready` frame. The next serving period retries
+   * a failed fetch.
+   */
   const runStatusSync = (): void => {
     if (!alive) return
     if (!localOpened) {
@@ -1972,21 +2331,17 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
     const identity = relayIdentityOf(relay)
     if (identity === undefined || relay.state !== 'online') return
     statusSyncInFlight = true
-    liveStatusSeq.clear()
+    // The race guard arms HERE: only frames arriving after this point
+    // outrank the snapshot (anything older predates the fetch and is stale
+    // relative to it).
     const startSeq = ++statusSeq
     void relay.invoke('session', 'list', { _request: {} }, undefined).then(
       (value) => {
         statusSyncInFlight = false
         if (!alive) return
-        const rows = isPlainObject(value) && Array.isArray(value.items) ? value.items : []
-        for (const row of rows) {
-          if (!isPlainObject(row) || typeof row.sessionId !== 'string' || row.sessionId === '') continue
-          if ((liveStatusSeq.get(row.sessionId) ?? 0) > startSeq) continue
-          channel.push({
-            type: 'emit',
-            event: 'api-session/status',
-            args: [toVirtual(identity.serverId, row.sessionId), row.running === true],
-          })
+        if (relay.state === 'online' && relayIdentityOf(relay)?.serverId === identity.serverId && !pendingStatusSync) {
+          reconcileRemoteRunning(value, identity.serverId, startSeq, statusSnapshots, deliveredRunning,
+            latestLiveStatus, liveStatusSeq, announced, activity, summaryTitles, channel.push)
         }
         if (pendingStatusSync) {
           pendingStatusSync = false
@@ -2018,6 +2373,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         clock.clearTimeout(retryTimer)
         retryTimer = undefined
       }
+      // Restore running changes that did not travel while the relay was offline.
       runStatusSync()
     }
     runSummarySync()
@@ -2029,10 +2385,19 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
 
   const onState = (state: RelayState): void => {
     const firstOnline = state === 'online' && stateSeen !== 'online'
+    if (state !== stateSeen) summaryServingPeriod += 1
     stateSeen = state
     try {
       if (state === 'unpaired' || state === 'revoked') {
         currentController?.abort()
+        // A new pairing must establish its own status baseline.
+        announced.clear()
+        summaryTitles.clear()
+        deliveredRunning.clear()
+        activity.clear()
+        latestLiveStatus.clear()
+        liveStatusSeq.clear()
+        statusSnapshots.clear()
         refreshKey = undefined
         return
       }
@@ -2136,17 +2501,28 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
               const rowId = Array.isArray(frame.args) ? frame.args[0] : undefined
               const rawRunning = Array.isArray(frame.args) ? frame.args[1] : undefined
               if (typeof rowId === 'string' && rowId !== '') {
-                liveStatusSeq.set(rowId, ++statusSeq)
                 if (typeof rawRunning === 'boolean') deps.onSessionStatus?.(identity.serverId, rowId, rawRunning)
               }
               const args = isPlainObject(rewritten) && Array.isArray(rewritten.args) ? rewritten.args : undefined
               const virtualId = args?.[0]
               const running = args?.[1]
               if (typeof virtualId === 'string' && typeof running === 'boolean') {
+                liveStatusSeq.set(virtualId, ++statusSeq)
                 latestLiveStatus.set(virtualId, running)
+                deliveredRunning.set(virtualId, running)
                 if (!announced.has(virtualId)) handleForwardedBatch([virtualId])
               }
             }
+            if (isPlainObject(rewritten) && rewritten.type === 'emit' && Array.isArray(rewritten.args)) {
+              const [id, updatedAt] = rewritten.args
+              if (typeof id === 'string') {
+                if (rewritten.event === 'api-session/activity') rememberRemoteActivity(activity, id, updatedAt)
+                else if (rewritten.event === 'api-session/removed') activity.delete(id)
+              }
+            }
+            // The orphan-close bookkeeping rides the two id-carrying frame
+            // types: waterfalls enter the record (once per leg — a repeat
+            // is not re-shown), cancels leave it.
             const eventId =
               isPlainObject(rewritten) && typeof rewritten.eventId === 'string' ? rewritten.eventId : undefined
             if (eventId !== undefined) {
@@ -2220,9 +2596,8 @@ interface PoolGlobalSlot {
 }
 
 interface MergedGlobalStreamMultiDeps {
+  sharedReads: SharedReadStreams
   endpoint: 'workspace/follow' | 'session/control'
-  namespace: string
-  method: string
   local: AsyncIterable<unknown>
   pool: RelayPool
   signal: AbortSignal | undefined
@@ -2251,7 +2626,7 @@ interface MergedGlobalStreamMultiDeps {
  * removes) are slot-local facts and pass as the merger produced them.
  */
 async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): AsyncGenerator<unknown, void, undefined> {
-  const { endpoint, namespace, method, local, pool, signal, recordFailure, log, clock } = deps
+  const { endpoint, local, pool, signal, recordFailure, log, clock } = deps
   if (signal?.aborted === true) return
   const isWorkspace = endpoint === 'workspace/follow'
   const onDiagnostic = (message: string): void => {
@@ -2273,20 +2648,12 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
   let localBaselineFrame: unknown = undefined
   let localLists = { orderIds: [], archivedIds: [], pinnedIds: [] } as { orderIds: string[]; archivedIds: string[]; pinnedIds: string[] }
 
-  const annotationOf = (client: RelayClient): MergerAnnotation => {
-    const state = client.state
-    if (state === 'revoked') return 'revoked'
-    if (state === 'unpaired') return 'unpaired'
-    if (state !== 'online') return 'offline'
-    const different = client.compat?.different
-    return different !== undefined && different.length > 0 ? 'mismatch' : 'none'
-  }
   const workspaceMergerOf = (slot: PoolGlobalSlot): WorkspaceMerger | undefined =>
     slot.kind === 'workspace' ? (slot.merger as WorkspaceMerger) : undefined
 
-  const pushOut = (frames: readonly unknown[]): void => {
+  const pushOut = (frames: readonly unknown[], current?: () => boolean): void => {
     if (frames.length === 0) return
-    for (const frame of frames) channel.push(frame)
+    for (const frame of frames) channel.push(frame, current)
     if (isWorkspace) {
       const ids = virtualSessionIdsInWorkspaceFrames(frames)
       if (ids.length > 0) deps.summarySync.noteForwardedSessionIds(ids)
@@ -2318,9 +2685,9 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     const parts = orderedRemoteParts()
     return composeMergedWorkspaceFrames(localLists, parts.map((part) => part.remote))
   }
-  const pushCanonicalTrio = (): void => {
+  const pushCanonicalTrio = (current?: () => boolean): void => {
     const composed = composedFrames()
-    if (composed !== undefined) pushOut([composed.order, composed.archived, composed.pinned])
+    if (composed !== undefined) pushOut([composed.order, composed.archived, composed.pinned], current)
   }
 
   let lastLang: InterceptLang = resolveInterceptLang(deps.lang)
@@ -2435,12 +2802,12 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
         scanSlots()
         if (slot.pausedOffline) return
         if (state === 'unpaired' || state === 'revoked') {
-          applySlotAnnotation(slot, annotationOf(slot.client))
+          applySlotAnnotation(slot, workspaceAnnotation(slot.client))
           slot.merger.onRemoteDown()
           slot.controller?.abort()
           return
         }
-        applySlotAnnotation(slot, annotationOf(slot.client))
+        applySlotAnnotation(slot, workspaceAnnotation(slot.client))
         if (state === 'online') refreshViewNames()
       } catch (error) {
         log?.('client multi merge slot state handler failed on %s: %s', slot.serverId, messageOf(error))
@@ -2460,23 +2827,28 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
         const controller = new AbortController()
         slot.controller = controller
         try {
-          const stream = slot.client.openStream(namespace, method, {}, controller.signal)
+          const stream = deps.sharedReads.open(slot.client, endpoint, controller.signal)
           let served = false
-          for await (const frame of stream) {
-            if (!alive || slot.removed || slot.pausedOffline || controller.signal.aborted) break
+          for await (const delivery of stream) {
+            if (!delivery.current()) continue
+            const { frame } = delivery
+            // Post-abort lines the transport already decoded must not reach
+            // the merger (same discipline as the single-server pumps).
+            if (!alive || slot.removed || controller.signal.aborted) break
             if (!served) {
               served = true
               slot.reopenDelayMs = REMOTE_REOPEN_FIRST_MS
             }
             informCurrentSession()
             deps.onRemoteFrame?.(slot.serverId, endpoint, frame)
-            const out = slot.merger.onRemote(frame)
+            const out = slot.merger.onRemote(frame, delivery.current)
             if (out.length > 0) {
               if (isWorkspace) {
-                pushOut(out.filter((outFrame) => isPlainObject(outFrame) && (outFrame.type === 'upsert' || outFrame.type === 'remove')))
-                pushCanonicalTrio()
+                const allowed = (): boolean => !controller.signal.aborted && delivery.authorized()
+                pushOut(out.filter((outFrame) => isPlainObject(outFrame) && (outFrame.type === 'upsert' || outFrame.type === 'remove')), allowed)
+                pushCanonicalTrio(allowed)
               } else {
-                pushOut(out)
+                pushOut(out, () => !controller.signal.aborted && delivery.current())
               }
             }
             ensureSessionPoll()
@@ -2518,7 +2890,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
           existing.pausedOffline = false
           existing.reopenDelayMs = REMOTE_REOPEN_FIRST_MS
           subscribeSlotState(existing)
-          applySlotAnnotation(existing, annotationOf(existing.client))
+          applySlotAnnotation(existing, workspaceAnnotation(existing.client))
           if (existing.viewName !== entry.displayName) refreshOneViewName(existing, entry.displayName)
           flushWaiters()
         } else if (existing.viewName !== entry.displayName) {
@@ -2549,7 +2921,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
         viewName: entry.displayName,
         controller: undefined,
         offState: () => {},
-        annotation: annotationOf(entry.client),
+        annotation: workspaceAnnotation(entry.client),
         reopenDelayMs: REMOTE_REOPEN_FIRST_MS,
         removed: false,
         pausedOffline: false,
@@ -2716,7 +3088,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     while (true) {
       const result = await channel.next()
       if (result.done === true) break
-      yield result.value
+      if (result.current?.() !== false) yield result.value
     }
   } finally {
     alive = false
@@ -3001,9 +3373,101 @@ async function* mergedMultiSnapshotStream(deps: MultiSnapshotStreamDeps): AsyncG
   }
 }
 
+interface HistoryCacheAuthorization {
+  readonly pairing: object
+  readonly peer: unknown
+  readonly shareEpoch: string
+  readonly cacheEpoch: string
+  readonly cacheRevision: number
+}
+
+// Retain only the counter across plugin reloads in the same Host process.
+const historyCacheRevisionKey = Symbol.for('dsh-zen-remote.historyCacheRevision')
+function nextHistoryCacheRevision(): number {
+  const host = globalThis as typeof globalThis & { [historyCacheRevisionKey]?: number }
+  const revision = (host[historyCacheRevisionKey] ?? 0) + 1
+  host[historyCacheRevisionKey] = revision
+  return revision
+}
+
+interface HistoryRoute {
+  readonly cacheAuthorization: HistoryCacheAuthorization | undefined
+  readonly cacheObservationRevision: number
+  readonly serverId: string
+  /** Per-leg in-flight request fence: a fresh randomUUID for EVERY `$zr/events` leg. */
+  readonly epoch: string
+  readonly leg: string
+  readonly client: RelayClient
+  readonly peer: unknown
+  readonly pairing: object
+  readonly controller: AbortController
+  /**
+   * The continuity identity: stable across every PROVEN-TRANSIENT loss of the
+   * leg while `(serverId, pairing, peer, shareEpoch)` all hold, so the Core may keep
+   * its authorized history across the reconnect gap instead of revoking it.
+   * A terminal loss (unshare, re-pair, peer change, share-epoch rotation) lets
+   * the next leg mint a DIFFERENT one — the Core then sees no match and revokes
+   * exactly as before. Opaque; the Host leg itself never rides the frame.
+   */
+  readonly continuityEpoch: string
+  /**
+   * The Host's share-table epoch as of this leg's `history-ready` (rotated by
+   * the Host on EVERY unshare, even with no subscriber). `undefined` only for a
+   * legacy Host that does not send it — such a route may never suspend/resume.
+   */
+  readonly shareEpoch: string | undefined
+  readonly historyPageVersion?: 4
+  /**
+   * Whether the Host behind this leg accepted strict-steer prompts
+   * (`expectedTurn`) at the handshake this route was opened under. Rides the
+   * active and suspended frames so the browser can gate staged sends; true
+   * or absent, never false.
+   */
+  readonly supportsExpectedPromptTurn?: true
+  readonly queueActionsVersion?: 2
+}
+
+/**
+ * The retained identity of a route closed on a proven transient loss. The
+ * parts that must still match at the next leg are `pairing` (a re-pair
+ * replaces it), `peer` (a Core owner change replaces it) and `shareEpoch`
+ * (the Host rotates it on EVERY unshare, with or without subscribers — the
+ * fence for an unshare that happened while this leg was detached). The Host
+ * leg is NOT part of the match: the Host mints a FRESH leg on every
+ * `$zr/events` open, so a transient reopen always carries a new leg.
+ * `routeEpoch` is the DEAD leg's epoch, re-announced on a new Web generation
+ * so the Core can line the re-announcement up with the suspend it saw.
+ */
+interface SuspendedContinuity {
+  readonly cacheAuthorization: HistoryCacheAuthorization
+  readonly continuityEpoch: string
+  readonly routeEpoch: string
+  /** Carried so the re-announcement after a Web-carrier reopen still tells the browser whether staged strict-steer sends may resume. */
+  readonly supportsExpectedPromptTurn: true | undefined
+}
+
+function historyRequest(endpoint: string, args: unknown): Record<string, unknown> | undefined {
+  if (endpoint !== 'session/follow' && endpoint !== 'session/page') return undefined
+  return isPlainObject(args) && isPlainObject(args.request) ? args.request : undefined
+}
+
+const HISTORY_ROUTE_CHANGED = 'history-route-changed'
+const HISTORY_ROUTE_CHANGED_MESSAGE = 'The authorized session history route changed'
+
 interface PoolEventSlot {
   serverId: string
   client: RelayClient
+  historyPairing?: object
+  historyEvents?: boolean
+  historyRoute?: HistoryRoute
+  /**
+   * Set by the pump's catch when the leg died of a LINK fact (`offline`,
+   * `server-restart`) and cleared on every leg open: the only cause the
+   * route close treats as a proven transient loss. Anything else — a
+   * refusal, an `unshared` frame, a clean end — leaves it false and the
+   * close stays terminal.
+   */
+  linkDownAtEnd: boolean
   controller: AbortController | undefined
   offState: () => void
   shownEvents: Set<string>
@@ -3015,6 +3479,7 @@ interface PoolEventSlot {
   statusInFlight: boolean
   statusPending: boolean
   statusDeferred: boolean
+  summaryServingPeriod: number
 }
 
 interface MergedEventsStreamMultiDeps {
@@ -3028,6 +3493,43 @@ interface MergedEventsStreamMultiDeps {
   getRemoteDefault: (serverId: string) => unknown
   watchPool(fn: () => void): () => void
   isServerTransientOffline?: (serverId: string) => boolean
+  watchUninstall(fn: () => void): () => void
+  history?: {
+    peer: unknown
+    readonly cacheAuthorizations: ReadonlyMap<string, HistoryCacheAuthorization>
+    cacheObservationRevision(pairing: object): number
+    observeCacheAuthorization(slot: PoolEventSlot, shareEpoch: string | undefined, observedRevision: number): { authorization?: HistoryCacheAuthorization; revision: number } | undefined
+    watchCacheRevocation(fn: (serverId: string, authorization: HistoryCacheAuthorization) => void): () => void
+    /**
+     * @param suspended - the route closed on a PROVEN transient loss and its
+     * continuity is retained: the Zen history cache stays warm and the Core
+     * gets `available:false, suspended:true` with the continuityEpoch.
+     */
+    change(route: HistoryRoute, available: boolean, suspended?: boolean): void
+    /**
+     * Install-scoped (NOT per merged stream): one suspended continuity per
+     * server, surviving the Web carrier's own generation change so the NEXT
+     * merged stream can re-announce and later resume it. Keyed by serverId.
+     */
+    readonly suspended: Map<string, SuspendedContinuity>
+    /**
+     * Whether the intercept is still installed AND the history browser peer
+     * is unchanged — the two facts that make the caller's `$events` abort a
+     * transient carrier loss (Core's ConnectionController reopens the next
+     * generation under the same peer) rather than a terminal teardown.
+     */
+    readonly liveOwner: () => boolean
+    /**
+     * Drop a suspended continuity for good (hard wall, identity/epoch mismatch,
+     * or a re-announcement the current pairing/peer/state no longer vouches
+     * for): the install owns the Zen history cache, so it purges the server's
+     * cache here — there is no live route whose close would do it — and the
+     * stream layer emits the terminal `available:false` on the entry's own
+     * epochs so the Core discards what it retained.
+     */
+    readonly purge: (serverId: string) => void
+    readonly rewind: (route: HistoryRoute, sessionId: string) => boolean
+  }
   onServerSessionsRemoved?: (fn: (serverId: string, virtualIds: readonly string[]) => void) => () => void
   rememberSession?: (virtualId: string) => void
   onSessionStatus?: (serverId: string, sessionId: string, running: boolean) => void
@@ -3064,7 +3566,11 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     if (key !== undefined) pushRefresh()
   }
 
-  const announced = new Set<string>()
+  // -- T63/T65/T75 bookkeeping: global maps over VIRTUAL ids (globally
+  // unique across servers), per-slot fetch rounds. Same discipline as the
+  // single-server stream — see mergedEventsStream for the full story.
+  const announced = new Map<string, number>()
+  const summaryTitles = new Map<string, string>()
   const askAttempts = new Map<string, number>()
   const askedForGood = new Set<string>()
   const retryAt = new Map<string, number>()
@@ -3075,8 +3581,16 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   let midFlightBatches: string[] = []
   let askingNow: string[] = []
   let summarySyncInFlight = false
+  let summaryFullPending = false
   let deferredSummarySync = false
   const latestLiveStatus = new Map<string, boolean>()
+  // The DSH client treats an idle status event before roster hydration as a
+  // completion. Only announce a snapshot's idle flag after known running.
+  const deliveredRunning = new Map<string, boolean>()
+  const activity = new Map<string, number>()
+  // A later status pull can finish before an older summary pull. Keep its
+  // flags for the initial added frames as well as already delivered rows.
+  const statusSnapshots = new Map<string, RemoteRunningSnapshot>()
   let statusSeq = 0
   const liveStatusSeq = new Map<string, number>()
   const pendingRemovedIds = new Set<string>()
@@ -3110,13 +3624,14 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       return
     }
     if (summarySyncInFlight) {
-      midFlightBatches.push(...triggerIds)
+      if (triggerIds.length === 0) summaryFullPending = true
+      else midFlightBatches.push(...triggerIds)
       return
     }
-    const rounds: { slot: PoolEventSlot; ids: string[] }[] = []
+    const rounds: { slot: PoolEventSlot; ids: string[]; period: number }[] = []
     if (triggerIds.length === 0) {
       for (const slot of [...slots.values()]) {
-        if (slot.client.state === 'online') rounds.push({ slot, ids: [] })
+        if (slot.client.state === 'online') rounds.push({ slot, ids: [], period: slot.summaryServingPeriod })
       }
     } else {
       for (const id of triggerIds) {
@@ -3126,7 +3641,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         if (slot === undefined || slot.client.state !== 'online') continue
         let round = rounds.find((candidate) => candidate.slot === slot)
         if (round === undefined) {
-          round = { slot, ids: [] }
+          round = { slot, ids: [], period: slot.summaryServingPeriod }
           rounds.push(round)
         }
         round.ids.push(id)
@@ -3134,6 +3649,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     }
     if (rounds.length === 0) return
     summarySyncInFlight = true
+    const summarySeq = ++statusSeq
     askingNow = [...triggerIds]
     for (const round of rounds) {
       for (const id of round.ids) askAttempts.set(id, (askAttempts.get(id) ?? 0) + 1)
@@ -3152,11 +3668,13 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       if (!alive) return
       askingNow = []
       for (const result of results) {
+        const { slot, period } = result.round
+        if (slot.removed || slots.get(slot.serverId) !== slot || slot.client.state !== 'online' || slot.summaryServingPeriod !== period) continue
         if (result.error !== undefined) {
           recordFailure('session/list', result.error instanceof RelayError ? result.error.code : 'internal')
           continue
         }
-        if (result.round.slot.removed || slots.get(result.round.slot.serverId) !== result.round.slot) continue
+        const snapshot = statusSnapshots.get(result.round.slot.serverId)
         const frames = sessionSummaryAddedFrames(
           result.value,
           result.round.slot.serverId,
@@ -3166,16 +3684,26 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         for (const frame of frames) {
           const row = (frame as { args: unknown[] }).args[0]
           const rowId = isPlainObject(row) && typeof row.sessionId === 'string' ? row.sessionId : undefined
-          if (rowId === undefined) continue
+          if (rowId === undefined || !isPlainObject(row)) continue
           noteSessionSeen(rowId)
           returned.add(rowId)
-          if (announced.has(rowId)) continue
-          announced.add(rowId)
-          channel.push(frame)
-          const liveRunning = latestLiveStatus.get(rowId)
-          if (liveRunning !== undefined && liveRunning !== (isPlainObject(row) && row.running === true)) {
-            channel.push({ type: 'emit', event: 'api-session/status', args: [rowId, liveRunning] })
-          }
+          const newerSnapshot = snapshot !== undefined && snapshot.seq > summarySeq
+            && (liveStatusSeq.get(rowId) ?? 0) <= snapshot.seq ? snapshot : undefined
+          const newerRunning = newerSnapshot?.running.get(rowId)
+          if (newerSnapshot?.complete === true && newerRunning === undefined) continue
+          const alreadyAnnounced = announced.has(rowId)
+          announced.set(rowId, summarySeq)
+          publishSummaryTitle(rowId, row, summaryTitles, channel.push, alreadyAnnounced)
+          if (alreadyAnnounced) continue
+          rememberRemoteActivity(activity, rowId, row.updatedAt)
+          const updatedAt = activity.get(rowId) ?? row.updatedAt
+          const running = newerRunning ?? latestLiveStatus.get(rowId)
+          deliveredRunning.set(rowId, running ?? row.running === true)
+          channel.push({ type: 'emit', event: 'api-session/added', args: [{
+            ...row,
+            ...(running === undefined ? {} : { running }),
+            ...(updatedAt === undefined ? {} : { updatedAt }),
+          }] })
         }
         for (const id of result.round.ids) {
           if (returned.has(id)) {
@@ -3190,13 +3718,18 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       scheduleRetry()
       const queued = midFlightBatches
       midFlightBatches = []
-      if (queued.length > 0) runSummarySync(queued)
+      if (summaryFullPending) {
+        summaryFullPending = false
+        midFlightBatches.push(...queued)
+        runSummarySync()
+      } else if (queued.length > 0) runSummarySync(queued)
     })
   }
   const handleForwardedBatch = (ids: readonly string[]): void => {
     if (!ids.some((id) => !announced.has(id) && !askedForGood.has(id) && !retryAt.has(id))) return
     runSummarySync(ids)
   }
+  /** T75 per slot: reconcile this server's running flags on reconnect. */
   const runStatusSync = (slot: PoolEventSlot): void => {
     if (!alive) return
     if (!localOpened) {
@@ -3214,17 +3747,10 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       (value) => {
         slot.statusInFlight = false
         if (!alive || slot.removed || slots.get(slot.serverId) !== slot) return
-        const rows = isPlainObject(value) && Array.isArray(value.items) ? value.items : []
-        for (const row of rows) {
-          if (!isPlainObject(row) || typeof row.sessionId !== 'string' || row.sessionId === '') continue
-          if ((liveStatusSeq.get(row.sessionId) ?? 0) > startSeq) continue
-          const virtualId = toVirtual(slot.serverId, row.sessionId)
-          noteSessionSeen(virtualId)
-          channel.push({
-            type: 'emit',
-            event: 'api-session/status',
-            args: [virtualId, row.running === true],
-          })
+        if (slot.client.state === 'online' && !slot.statusPending) {
+          reconcileRemoteRunning(value, slot.serverId, startSeq, statusSnapshots, deliveredRunning,
+            latestLiveStatus, liveStatusSeq, announced, activity, summaryTitles, channel.push)
+          for (const id of statusSnapshots.get(slot.serverId)?.running.keys() ?? []) noteSessionSeen(id)
         }
         if (slot.statusPending) {
           slot.statusPending = false
@@ -3246,13 +3772,271 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     askedForGood.clear()
     askAttempts.clear()
     retryAt.clear()
-    latestLiveStatus.clear()
+    for (const id of latestLiveStatus.keys()) {
+      if (fromVirtual(id)?.serverId === slot.serverId) latestLiveStatus.delete(id)
+    }
     if (retryTimer !== undefined) {
       clock.clearTimeout(retryTimer)
       retryTimer = undefined
     }
     runStatusSync(slot)
     runSummarySync()
+  }
+
+  const historySignals = new WeakSet<object>()
+  /**
+   * Install-scoped via `deps.history.suspended` (see the deps doc): the ONE
+   * suspended continuity per server survives this merged stream's own
+   * teardown, so a Web-carrier generation change neither loses it nor
+   * resumes it by accident. Absent when history is not wired (no peer).
+   */
+  const suspendedContinuity = deps.history?.suspended
+  /**
+   * Emit the TERMINAL close of a suspended entry (no `suspended`, its own
+   * dead routeEpoch and continuityEpoch): the one frame that tells the Core
+   * to discard what it retained. Never a resume.
+   */
+  const emitTerminalFor = (serverId: string, suspended: SuspendedContinuity): void => {
+    if (!localOpened) return
+    channel.push({ type: 'emit', event: 'api-session/history-route', args: [{
+      serverId, routeEpoch: suspended.routeEpoch, available: false, continuityEpoch: suspended.continuityEpoch,
+    }] })
+  }
+  /**
+   * Drop a suspended continuity for good and make the loss visible on BOTH
+   * sides: the install purges the server's Zen cache (there is no live route
+   * whose close would), and the Core gets the terminal frame. Safe to call
+   * with no entry (a no-op). `exceptRouteEpoch` suppresses the frame when
+   * the caller is about to close THAT very route itself (same dead epoch).
+   */
+  const dropSuspendedContinuity = (serverId: string, exceptRouteEpoch?: string): void => {
+    const suspended = suspendedContinuity?.get(serverId)
+    if (suspended === undefined) return
+    suspendedContinuity?.delete(serverId)
+    deps.history?.purge(serverId)
+    if (suspended.routeEpoch !== exceptRouteEpoch) emitTerminalFor(serverId, suspended)
+  }
+  /**
+   * Re-announce every suspended continuity to a fresh Web generation that
+   * still finds its Zen leg offline: the Core sees `available:false,
+   * suspended:true` again, with the SAME continuityEpoch and the dead leg's
+   * routeEpoch, and may keep holding the authorized history.
+   *
+   * Every entry is RE-VALIDATED against the live facts before it is
+   * replayed — the subscription delivers no initial state, so a pairing that
+   * was replaced, a peer that changed, or a client that went `unpaired` /
+   * `revoked` while the Web carrier was dormant has NOT been seen here yet.
+   * A failed entry is purged (terminal frame + cache wipe), never replayed.
+   */
+  const announceSuspended = (): void => {
+    if (suspendedContinuity === undefined) return
+    for (const [serverId, suspended] of [...suspendedContinuity]) {
+      const slot = slots.get(serverId)
+      // A slot that already reopened its leg has its live route; the pump
+      // emits the resume itself and the entry was consumed on resume.
+      if (slot !== undefined && slot.historyRoute !== undefined) continue
+      const authorization = suspended.cacheAuthorization
+      const stillVouched = deps.history?.liveOwner() === true && authorization.peer === deps.history.peer &&
+        slot !== undefined && authorization.pairing === slot.historyPairing &&
+        authorization === deps.history.cacheAuthorizations.get(serverId) &&
+        slot.client.state !== 'unpaired' && slot.client.state !== 'revoked'
+      if (!stillVouched) {
+        dropSuspendedContinuity(serverId)
+        continue
+      }
+      channel.push({ type: 'emit', event: 'api-session/history-route', args: [{
+        serverId, routeEpoch: suspended.routeEpoch, available: false,
+        continuityEpoch: suspended.continuityEpoch, suspended: true,
+        ...(suspended.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
+      }] })
+    }
+  }
+  /**
+   * The per-Web-generation history-route replay: suspended continuities
+   * FIRST, then every live route's `available:true`. Runs once the Core's
+   * `api-session/history-owner` has been seen on this generation (so a new
+   * owner epoch is already known), with a short fallback for a Host that
+   * never emits one. Idempotent per generation.
+   */
+  let historyOwnerSeen = false
+  let historyReplayTimer: unknown
+  const replayHistoryRoutes = (): void => {
+    if (historyReplayTimer !== undefined) {
+      clock.clearTimeout(historyReplayTimer)
+      historyReplayTimer = undefined
+    }
+    if (!alive || !localOpened || historyRoutesReplayed) return
+    historyRoutesReplayed = true
+    for (const frame of pendingCacheRevocations.splice(0)) channel.push(frame)
+    announceSuspended()
+    for (const slot of [...slots.values()]) {
+      if (slot.historyRoute !== undefined) historyRouteFrame(slot.historyRoute, true)
+    }
+  }
+  const HISTORY_OWNER_FALLBACK_MS = 250
+  const scheduleHistoryReplay = (): void => {
+    if (historyOwnerSeen || historyReplayTimer !== undefined) return
+    historyReplayTimer = clock.setTimeout(() => {
+      historyReplayTimer = undefined
+      replayHistoryRoutes()
+    }, HISTORY_OWNER_FALLBACK_MS)
+  }
+  let historyRoutesReplayed = false
+  const pendingCacheRevocations: unknown[] = []
+  const offCacheRevocation = deps.history?.watchCacheRevocation((serverId, authorization) => {
+    const frame = { type: 'emit', event: 'api-session/history-route', args: [{
+      serverId, routeEpoch: randomUUID(), available: false,
+      revokedCacheEpoch: authorization.cacheEpoch, cacheRevision: authorization.cacheRevision,
+    }] }
+    if (historyRoutesReplayed) channel.push(frame)
+    else pendingCacheRevocations.push(frame)
+  })
+  const historyRouteFrame = (route: HistoryRoute, available: boolean, suspended = false): void => {
+    // Before this generation's owner notice, the Core would drop the frame;
+    // the live route is already in `historyRoutes` (reads work), and the
+    // replay below announces it once the owner is known.
+    if (!historyRoutesReplayed) return
+    // LEGACY Host (no verified shareEpoch): the frame carries NO continuity
+    // and NO staged-send capability — exactly the pre-continuity wire. A
+    // Core that saw a continuityEpoch here would park the route on a later
+    // physical disconnect, with nothing that could ever resume it.
+    const continuous = route.shareEpoch !== undefined
+    const entry: Record<string, unknown> = {
+      serverId: route.serverId, routeEpoch: route.epoch, available,
+      ...(continuous ? { continuityEpoch: route.continuityEpoch } : {}),
+      ...(available && route.cacheAuthorization !== undefined ? {
+        cacheEpoch: route.cacheAuthorization.cacheEpoch, cacheRevision: route.cacheAuthorization.cacheRevision,
+      } : {}),
+      ...(suspended && continuous ? { suspended: true } : {}),
+      ...(continuous && route.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
+      ...(available && route.queueActionsVersion === 2 ? { queueActionsVersion: 2 } : {}),
+      ...(available && route.historyPageVersion === 4 ? { historyPageVersion: 4 } : {}),
+    }
+    const frame = { type: 'emit', event: 'api-session/history-route', args: [entry] }
+    if (available) historySignals.add(frame)
+    channel.push(frame)
+  }
+  /**
+   * Close the slot's history route. `transient` is the ONLY path that keeps
+   * the continuity: the route's in-flight requests are still fenced off (the
+   * epoch is gone from `historyRoutes` and the controller aborted) and the
+   * Core still receives `available:false` — but with `suspended:true` and
+   * the continuityEpoch, so it may retain authorized history and resume on
+   * the matching `available:true`. A terminal close drops the entry, wipes
+   * the Zen history cache for the server, and sends the bare `available:false`
+   * exactly as before. `preserveSuspended` (the stream's own final teardown
+   * after a local-leg death) leaves an already-suspended entry in place for
+   * the next merged stream instead of dropping it.
+   */
+  const closeHistoryRoute = (slot: PoolEventSlot, transient = false, preserveSuspended = false): void => {
+    const route = slot.historyRoute
+    if (route === undefined) {
+      if (!transient && !preserveSuspended) dropSuspendedContinuity(slot.serverId)
+      return
+    }
+    delete slot.historyRoute
+    // A legacy Host (no share epoch on the ready) can never suspend: without
+    // the epoch the client cannot prove no unshare happened while detached.
+    const authorization = route.cacheAuthorization
+    const keep = transient && alive && !slot.removed && suspendedContinuity !== undefined &&
+      authorization !== undefined && authorization === deps.history?.cacheAuthorizations.get(slot.serverId) &&
+      deps.history?.liveOwner() === true && route.client.state !== 'unpaired' && route.client.state !== 'revoked'
+    if (keep) {
+      suspendedContinuity.set(slot.serverId, {
+        cacheAuthorization: authorization,
+        continuityEpoch: route.continuityEpoch, routeEpoch: route.epoch,
+        supportsExpectedPromptTurn: route.supportsExpectedPromptTurn,
+      })
+    } else if (!preserveSuspended && suspendedContinuity?.get(slot.serverId)?.cacheAuthorization === authorization) {
+      dropSuspendedContinuity(slot.serverId, route.epoch)
+    }
+    deps.history?.change(route, false, keep)
+    route.controller.abort()
+    if (localOpened) historyRouteFrame(route, false, keep)
+  }
+  /**
+   * The continuityEpoch for a NEW leg on `slot` authorized under `shareEpoch`:
+   * the suspended one when the identity that can survive a gap — `pairing`,
+   * `peer`, `shareEpoch` — still matches (the entry is CONSUMED, one resume
+   * per suspend), else a fresh opaque UUID with the stale entry dropped. A
+   * legacy Host (no share epoch) never matches. The Host leg is deliberately
+   * NOT compared: it rotates on every stream open by Host design.
+   */
+  const continuityEpochFor = (serverId: string, authorization: HistoryCacheAuthorization | undefined): string => {
+    const suspended = suspendedContinuity?.get(serverId)
+    if (suspended !== undefined && suspended.cacheAuthorization === authorization) {
+      suspendedContinuity?.delete(serverId)
+      return suspended.continuityEpoch
+    }
+    dropSuspendedContinuity(serverId)
+    return randomUUID()
+  }
+  const acceptHistoryEvent = (slot: PoolEventSlot, frame: unknown, openingRevision: number): boolean => {
+    if (!isPlainObject(frame)) return false
+    if (frame.type === 'history-rewound') {
+      const route = slot.historyRoute
+      if (route !== undefined && route.shareEpoch !== undefined && route.shareEpoch === frame.shareEpoch
+        && route.leg === frame.leg && typeof frame.sessionId === 'string' && frame.sessionId !== ''
+        && deps.history?.rewind(route, frame.sessionId) === true) {
+        if (localOpened) channel.push({ type: 'emit', event: 'api-session/history-rewound', args: [{
+          serverId: slot.serverId, routeEpoch: route.epoch, sessionId: toVirtual(slot.serverId, frame.sessionId),
+        }] })
+      }
+      return true
+    }
+    if (frame.type !== 'history-ready' && frame.type !== 'history-unshared') return false
+    if (deps.history === undefined || !deps.history.liveOwner() || slot.historyPairing === undefined ||
+      slot.client.handshakeInfo?.supportsVerifiedHistoryWindow !== true ||
+      typeof frame.leg !== 'string' || !/^[a-f0-9]{32}$/u.test(frame.leg)) return true
+    const previous = slot.historyRoute
+    if (frame.type === 'history-unshared') {
+      if (previous === undefined || previous.leg === frame.leg || typeof frame.sessionId !== 'string' || frame.sessionId === '') return true
+    } else if (previous !== undefined) return true
+    // The share epoch this leg is authorized under. Both frame types carry
+    // it on a current Host (`history-ready` at open, `history-unshared`
+    // after the post-unshare leg rotation — the sub-client opens its new
+    // route from THAT frame, so it must not read as legacy). A legacy Host
+    // sends none on either: the route still serves reads, but can never
+    // suspend/resume (`shareEpoch` undefined fails the keep-guard and match).
+    const shareEpoch = typeof frame.shareEpoch === 'string' && /^[a-f0-9]{32}$/u.test(frame.shareEpoch)
+      ? frame.shareEpoch
+      : undefined
+    const observedRevision = previous?.cacheObservationRevision ?? openingRevision
+    const observation = deps.history.observeCacheAuthorization(slot, shareEpoch, observedRevision)
+    if (observation === undefined) {
+      // The Host's opaque epochs cannot order delayed frames across legs.
+      // Reopen from the latest observation instead of reinstating the old one.
+      slot.controller?.abort()
+      return true
+    }
+    const { authorization: cacheAuthorization } = observation
+    if (previous !== undefined && localOpened && typeof frame.sessionId === 'string') {
+      channel.push({ type: 'emit', event: 'api-session/history-unshared', args: [{
+        serverId: slot.serverId, routeEpoch: previous.epoch, sessionId: toVirtual(slot.serverId, frame.sessionId),
+      }] })
+    }
+    // Resolve the continuity BEFORE the terminal close below (which drops
+    // the suspended entry): a resume needs the identity match first. On the
+    // `history-unshared` path the Host has rotated `shareEpoch`, so a
+    // suspended entry from before the unshare never matches — it is purged
+    // here (terminal frame + cache wipe) and the new route starts fresh.
+    const continuityEpoch = continuityEpochFor(slot.serverId, cacheAuthorization)
+    closeHistoryRoute(slot)
+    const route = {
+      serverId: slot.serverId, epoch: randomUUID(), leg: frame.leg, client: slot.client,
+      peer: deps.history.peer, pairing: slot.historyPairing, controller: new AbortController(),
+      continuityEpoch, shareEpoch, cacheAuthorization, cacheObservationRevision: observation.revision,
+      ...(shareEpoch !== undefined && frame.historyPageVersion === 4 ? { historyPageVersion: 4 as const } : {}),
+      // Staged sends need a Host-proven share epoch; a legacy Host has none,
+      // so its route must not advertise the capability even if some other
+      // handshake field says yes (no false positive for the composer gate).
+      ...(shareEpoch !== undefined && slot.client.handshakeInfo?.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true as const } : {}),
+      ...(shareEpoch !== undefined && slot.client.handshakeInfo?.queueActionsVersion === 2 ? { queueActionsVersion: 2 as const } : {}),
+    }
+    slot.historyRoute = route
+    deps.history.change(route, true)
+    if (localOpened) historyRouteFrame(route, true)
+    return true
   }
 
   const pumpSlot = async (slot: PoolEventSlot): Promise<void> => {
@@ -3264,8 +4048,16 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         }
         const controller = new AbortController()
         slot.controller = controller
+        // Cleared per leg: only a LINK-fact death of THIS leg (the catch
+        // below) may turn the route close into a suspend.
+        slot.linkDownAtEnd = false
         try {
-          const stream = slot.client.openStream('$zr', 'events', {}, controller.signal)
+          slot.historyEvents = deps.history !== undefined && slot.historyPairing !== undefined &&
+            slot.client.handshakeInfo?.supportsVerifiedHistoryWindow === true
+          const openingRevision = slot.historyPairing === undefined ? 0 : deps.history?.cacheObservationRevision(slot.historyPairing) ?? 0
+          const stream = slot.historyEvents
+            ? slot.client.openStream('$zr', 'events', {}, controller.signal, { historyEvents: true })
+            : slot.client.openStream('$zr', 'events', {}, controller.signal)
           let served = false
           for await (const frame of stream) {
             if (!alive || slot.removed || controller.signal.aborted) break
@@ -3273,6 +4065,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
               served = true
               slot.reopenDelayMs = REMOTE_REOPEN_FIRST_MS
             }
+            if (acceptHistoryEvent(slot, frame, openingRevision)) continue
             const rewritten = rewriteRemoteEventFrame(frame, slot.serverId)
             if (rewritten === null) continue
             if (
@@ -3296,15 +4089,23 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
               const rowId = Array.isArray(frame.args) ? frame.args[0] : undefined
               const rawRunning = Array.isArray(frame.args) ? frame.args[1] : undefined
               if (typeof rowId === 'string' && rowId !== '') {
-                liveStatusSeq.set(rowId, ++statusSeq)
                 if (typeof rawRunning === 'boolean') deps.onSessionStatus?.(slot.serverId, rowId, rawRunning)
               }
               const args = isPlainObject(rewritten) && Array.isArray(rewritten.args) ? rewritten.args : undefined
               const virtualId = args?.[0]
               const running = args?.[1]
               if (typeof virtualId === 'string' && typeof running === 'boolean') {
+                liveStatusSeq.set(virtualId, ++statusSeq)
                 latestLiveStatus.set(virtualId, running)
+                deliveredRunning.set(virtualId, running)
                 if (!announced.has(virtualId)) handleForwardedBatch([virtualId])
+              }
+            }
+            if (isPlainObject(rewritten) && rewritten.type === 'emit' && Array.isArray(rewritten.args)) {
+              const [id, updatedAt] = rewritten.args
+              if (typeof id === 'string') {
+                if (rewritten.event === 'api-session/activity') rememberRemoteActivity(activity, id, updatedAt)
+                else if (rewritten.event === 'api-session/removed') activity.delete(id)
               }
             }
             const eventId =
@@ -3320,10 +4121,34 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
             channel.push(rewritten)
           }
         } catch (error) {
+          // The classification the route close needs: a RelayError whose code
+          // is a LINK fact (`offline`, `server-restart`) and NOT our own
+          // abort — the one proven-transient cause. A refusal (`unshared`,
+          // `not-shared`, a wall), a clean end, or a controller abort (state
+          // handler / retire / uninstall) stays terminal.
+          // The error's CODE is the link fact; `controller.signal.aborted` is
+          // NOT part of the test — the client's own state flip to `offline`
+          // runs the slot's state handler, which aborts this controller as a
+          // CONSEQUENCE of the same death and may win the race to this catch.
+          // A genuine terminal abort (retire, uninstall, a capability flip)
+          // surfaces as a plain AbortError, never as a RelayError link code.
+          slot.linkDownAtEnd = error instanceof RelayError && LINK_DOWN_CODES.has(error.code) &&
+            alive && !slot.removed
           if (alive && !slot.removed && !controller.signal.aborted && signal?.aborted !== true) {
             recordFailure('$zr/events', error instanceof RelayError ? error.code : 'internal')
           }
         } finally {
+          // `linkDownAtEnd` classifies a death THIS catch saw as a link
+          // fact. When it is false the route may STILL be a suspend the
+          // caller already classified (the caller abort / slot state handler
+          // ran first and aborted this controller; the catch then saw a bare
+          // AbortError with `alive` already false): that path removed
+          // `slot.historyRoute` and stored the entry, so a terminal close
+          // here would drop what was just retained. Hence preserve: any
+          // genuine terminal teardown (retire, uninstall, wall) has already
+          // dropped the entry itself, so there is nothing left to protect.
+          closeHistoryRoute(slot, slot.linkDownAtEnd, true)
+          slot.linkDownAtEnd = false
           if (slot.controller === controller) slot.controller = undefined
         }
         for (const eventId of slot.shownEvents) channel.push({ type: 'cancel', eventId })
@@ -3345,20 +4170,23 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     slots.delete(serverId)
     slot.removed = true
     slot.offState()
+    closeHistoryRoute(slot)
     slot.controller?.abort()
     for (const eventId of slot.shownEvents) channel.push({ type: 'cancel', eventId })
     slot.shownEvents.clear()
   }
   const retireServerSessions = (serverId: string, extraVirtualIds: readonly string[]): void => {
+    statusSnapshots.delete(serverId)
     const belongsHere = (id: string): boolean => fromVirtual(id)?.serverId === serverId
     const toRemove = new Set<string>()
     for (const id of extraVirtualIds) {
       if (belongsHere(id)) toRemove.add(id)
     }
-    for (const id of [...announced]) {
+    for (const id of announced.keys()) {
       if (belongsHere(id)) {
         toRemove.add(id)
         announced.delete(id)
+        summaryTitles.delete(id)
       }
     }
     for (const id of [...askAttempts.keys()]) {
@@ -3375,6 +4203,15 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         toRemove.add(id)
         latestLiveStatus.delete(id)
       }
+    }
+    for (const id of deliveredRunning.keys()) {
+      if (belongsHere(id)) deliveredRunning.delete(id)
+    }
+    for (const id of activity.keys()) {
+      if (belongsHere(id)) activity.delete(id)
+    }
+    for (const id of liveStatusSeq.keys()) {
+      if (belongsHere(id)) liveStatusSeq.delete(id)
     }
     midFlightBatches = midFlightBatches.filter((id) => !belongsHere(id))
     askingNow = askingNow.filter((id) => !belongsHere(id))
@@ -3395,21 +4232,27 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       if (serverId === undefined) continue
       seen.add(serverId)
       const existing = slots.get(serverId)
-      if (existing !== undefined) {
-        if (existing.client !== entry.client) {
-          retireSlot(serverId, existing)
-        } else {
-          if (existing.displayName !== entry.displayName) {
-            existing.displayName = entry.displayName
-            noteSlotIdentity(existing)
-          }
-          continue
+      if (deps.history !== undefined && entry.historyPairingReplacing === true) {
+        if (existing !== undefined) retireSlot(serverId, existing)
+        continue
+      }
+      const historyPairing = deps.history !== undefined && entry.client.handshakeInfo?.supportsVerifiedHistoryWindow === true
+        ? entry.historyPairing : undefined
+      if (existing !== undefined && (existing.client !== entry.client || existing.historyPairing !== historyPairing)) {
+        retireSlot(serverId, existing)
+      } else if (existing !== undefined) {
+        if (existing.displayName !== entry.displayName) {
+          existing.displayName = entry.displayName
+          noteSlotIdentity(existing)
         }
+        continue
       }
       const slot: PoolEventSlot = {
         serverId,
         client: entry.client,
+        ...(historyPairing !== undefined ? { historyPairing } : {}),
         controller: undefined,
+        linkDownAtEnd: false,
         offState: () => {},
         shownEvents: new Set(),
         reopenDelayMs: REMOTE_REOPEN_FIRST_MS,
@@ -3420,15 +4263,42 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         statusInFlight: false,
         statusPending: false,
         statusDeferred: false,
+        summaryServingPeriod: 0,
       }
       slot.offState = slot.client.subscribe((state) => {
         try {
           const firstOnline = state === 'online' && slot.stateSeen !== 'online'
+          if (state !== slot.stateSeen) slot.summaryServingPeriod += 1
           slot.stateSeen = state
           if (state === 'unpaired' || state === 'revoked') {
+            // A hard wall: the credentials are gone or refused. Any
+            // continuity waiting for a resume on this server is dead even
+            // with no route open right now — a later re-pair must never
+            // resume onto it (the re-pair replaces `pairing` anyway).
+            if (slot.controller !== undefined) {
+              closeHistoryRoute(slot)
+              slot.controller.abort()
+            }
+            dropSuspendedContinuity(serverId)
             slot.controller?.abort()
             noteSlotIdentity(slot)
             return
+          }
+          // Leaving `online` for any OTHER reason (offline, connecting,
+          // incompatible) is the transport death itself: RelayClient flips
+          // state SYNCHRONOUSLY before it throws the typed `offline` the
+          // pump's catch would see, so THIS handler runs first and must
+          // classify the close as a suspend here — a terminal close would
+          // drop the route (and its retained continuity) before the pump
+          // could keep it. Back `online`, a capability flip stays terminal.
+          const historyEvents = slot.historyPairing !== undefined && state === 'online' &&
+            slot.client.handshakeInfo?.supportsVerifiedHistoryWindow === true
+          const historyRoute = slot.historyRoute
+          const queueCapabilityChanged = historyRoute?.shareEpoch !== undefined &&
+            historyRoute.queueActionsVersion !== slot.client.handshakeInfo?.queueActionsVersion
+          if (slot.controller !== undefined && (historyEvents !== slot.historyEvents || queueCapabilityChanged)) {
+            closeHistoryRoute(slot, state !== 'online')
+            slot.controller.abort()
           }
           noteSlotIdentity(slot)
           if (state === 'online' && firstOnline) noteFirstOnline(slot)
@@ -3480,15 +4350,42 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     flushWaiters()
   }) ?? (() => {})
 
-  const onExternalAbort = (): void => {
+  /**
+   * Tear the merged stream down. `transient` marks the ONE non-terminal
+   * entry: the local `$events` leg ended (pumpLocal below) — Core's own
+   * RemoteStream reopens it on a new generation with the SAME browserPeer,
+   * so every `(serverId, pairing, peer, leg)` survives and the routes may
+   * suspend. The caller's abort and the plugin uninstall are terminal.
+   */
+  const onExternalAbort = (transient: boolean): void => {
+    // The routes close while `alive` still reads true: closeHistoryRoute's
+    // keep-guard checks it, and the transient entry IS a live-stream event.
+    for (const slot of [...slots.values()]) {
+      closeHistoryRoute(slot, transient)
+      slot.controller?.abort()
+    }
     alive = false
-    for (const slot of [...slots.values()]) slot.controller?.abort()
+    if (!transient) suspendedContinuity?.clear()
     flushWaiters()
     channel.end()
   }
-  if (signal !== undefined) signal.addEventListener('abort', onExternalAbort)
+  // The two listeners must be zero-arg closures: an AbortSignal listener
+  // receives its Event as argument 1, which would otherwise read as `true`.
+  //
+  // The CALLER's abort is Core's own ConnectionController ending a
+  // generation (manual reconnect, browser offline/online, a generation
+  // death): it loops and reopens `$events` under the SAME browserPeer, so
+  // while the install is live and the owner unchanged this is a TRANSIENT
+  // loss and the routes suspend. Only the plugin uninstall (which flips
+  // `installed` first) and an owner change are terminal.
+  const onCallerAbort = (): void => {
+    onExternalAbort(deps.history?.liveOwner() === true)
+  }
+  const onLocalLegEnded = (): void => onExternalAbort(true)
+  if (signal !== undefined) signal.addEventListener('abort', onCallerAbort)
+  const offUninstall = deps.history === undefined ? () => {} : deps.watchUninstall(onCallerAbort)
 
-  scanSlots()
+  if (alive) scanSlots()
 
   const localIterator = local[Symbol.asyncIterator]()
   const pumpLocal = async (): Promise<void> => {
@@ -3514,6 +4411,13 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
             deferredSummarySync = false
             runSummarySync(pendingBatch)
           }
+          // The history-route replay waits for the Core's own
+          // `api-session/history-owner` frame (next local frame after `ready`,
+          // see the observation below): a new Web generation may carry a
+          // DIFFERENT owner epoch, and the Core only accepts history
+          // authorization once it knows whose it is. Fallback if the Core
+          // never sends one (older Host): the short timer below.
+          scheduleHistoryReplay()
           for (const slot of [...slots.values()]) {
             if (slot.statusDeferred) {
               slot.statusDeferred = false
@@ -3521,16 +4425,23 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
             }
           }
         }
+        // Core's Host emits `ready` then `api-session/history-owner` as the
+        // first two frames of its `$events` stream (gateway index.ts). That
+        // owner notice is the gate for every history-route frame Zen
+        // replays on this generation.
+        if (!historyOwnerSeen && isPlainObject(result.value) && result.value.type === 'emit' &&
+          result.value.event === 'api-session/history-owner') {
+          historyOwnerSeen = true
+          replayHistoryRoutes()
+        }
       }
     } catch (error) {
       if (alive) channel.fail(error)
-      return
     }
-    if (!alive) return
-    alive = false
-    for (const slot of [...slots.values()]) slot.controller?.abort()
-    flushWaiters()
-    channel.end()
+    // The local `$events` leg ended: the ONE transient teardown. Core's
+    // RemoteStream reopens `$events` on a new generation under the SAME
+    // browserPeer, and the new merged stream resumes the routes.
+    if (alive) onLocalLegEnded()
   }
 
   void pumpLocal()
@@ -3538,18 +4449,40 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     while (true) {
       const result = await channel.next()
       if (result.done === true) break
+      if (isPlainObject(result.value) && historySignals.has(result.value)) {
+        const args = result.value.args as { serverId: string; routeEpoch: string }[]
+        const route = slots.get(args[0].serverId)?.historyRoute
+        if (route?.epoch !== args[0].routeEpoch || deps.history?.liveOwner() !== true ||
+          (route.cacheAuthorization !== undefined && route.cacheAuthorization !== deps.history.cacheAuthorizations.get(route.serverId))) continue
+      }
       yield result.value
     }
   } finally {
     alive = false
     if (retryTimer !== undefined) clock.clearTimeout(retryTimer)
+    // The owner-notice fallback must not outlive the stream: a teardown
+    // before the notice leaves it armed, and its callback would push into a
+    // dead channel.
+    if (historyReplayTimer !== undefined) {
+      clock.clearTimeout(historyReplayTimer)
+      historyReplayTimer = undefined
+    }
     offSyncRequest()
     offPool()
+    offCacheRevocation?.()
+    offUninstall()
     offServerRemoved()
-    if (signal !== undefined) signal.removeEventListener('abort', onExternalAbort)
+    if (signal !== undefined) signal.removeEventListener('abort', onCallerAbort)
+    // A consumer-close right after a local-leg death is the normal reopen
+    // handoff: the suspended continuities belong to the NEXT merged stream
+    // (same install, same `historyRoutes` map) and must survive it. Any
+    // other consumer-close (caller abort, uninstall, a thrown error) is
+    // terminal — those already cleared the map in their own teardown, so
+    // `preserveSuspended` has nothing to preserve there.
     for (const slot of [...slots.values()]) {
       slot.removed = true
       slot.offState()
+      closeHistoryRoute(slot, false, true)
       slot.controller?.abort()
     }
     slots.clear()
@@ -3602,6 +4535,59 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   }
   const singleRelay = relay as RelayClient
   const singleGetServerId = getServerId as () => string | undefined
+  const historyRoutes = new Map<string, HistoryRoute>()
+  /**
+   * Install-scoped suspended continuities (one per serverId), surviving
+   * each merged `$events` stream's own teardown so a Web-carrier generation
+   * change neither loses nor accidentally resumes one. Cleared on uninstall.
+   */
+  const suspendedContinuities = new Map<string, SuspendedContinuity>()
+  const isHistoryBrowser = (peer: unknown): boolean => peer !== undefined && peer === options.getHistoryBrowserPeer?.()
+  const cacheAuthorizations = new Map<string, HistoryCacheAuthorization>()
+  // Fence pending opens even if an intervening observation removed the grant.
+  const cacheObservationRevisions = new WeakMap<object, number>()
+  const cacheObservationRevision = (pairing: object): number => cacheObservationRevisions.get(pairing) ?? 0
+  const cacheRevocationListeners = new Set<(serverId: string, authorization: HistoryCacheAuthorization) => void>()
+  const revokeCacheAuthorization = (serverId: string): void => {
+    const previous = cacheAuthorizations.get(serverId)
+    if (previous === undefined) return
+    cacheAuthorizations.delete(serverId)
+    cacheObservationRevisions.set(previous.pairing, nextHistoryCacheRevision())
+    for (const route of historyRoutes.values()) {
+      if (route.cacheAuthorization === previous) route.controller.abort()
+    }
+    historyCache?.deleteServer(serverId)
+    for (const notify of cacheRevocationListeners) notify(serverId, previous)
+  }
+  const checkCacheAuthorizations = (): void => {
+    for (const [serverId, authorization] of cacheAuthorizations) {
+      const target = pool?.getByServerId(serverId)
+      if (!isHistoryBrowser(authorization.peer) || target?.historyPairing !== authorization.pairing ||
+        target.client.state === 'unpaired' || target.client.state === 'revoked' ||
+        (target.client.state === 'online' && target.client.handshakeInfo?.supportsVerifiedHistoryWindow !== true)) {
+        revokeCacheAuthorization(serverId)
+      }
+    }
+  }
+  const isCurrentHistoryRoute = (route: HistoryRoute): boolean => {
+    const target = pool?.getByServerId(route.serverId)
+    return installed && isHistoryBrowser(route.peer) && !route.controller.signal.aborted &&
+      (route.cacheAuthorization === undefined || route.cacheAuthorization === cacheAuthorizations.get(route.serverId)) &&
+      historyRoutes.get(route.epoch) === route && target?.historyPairing === route.pairing &&
+      target.client === route.client && route.client.state === 'online' &&
+      route.client.handshakeInfo?.supportsVerifiedHistoryWindow === true
+  }
+  function requireHistoryRoute(serverId: string, client: RelayClient, peer: unknown, epoch: unknown): HistoryRoute {
+    const route = typeof epoch === 'string' ? historyRoutes.get(epoch) : undefined
+    if (route === undefined || route.peer !== peer || route.serverId !== serverId || route.client !== client || !isCurrentHistoryRoute(route)) {
+      throw new RelayError(HISTORY_ROUTE_CHANGED, HISTORY_ROUTE_CHANGED_MESSAGE)
+    }
+    return route
+  }
+  // T63: the summary-sync hub shared by the merged streams — the workspace
+  // route nudges, the events leg fetches-and-announces. One per install: it
+  // outlives individual stream generations so a nudge from a workspace leg
+  // reaches whichever $events generation is open.
   const summarySync = createSessionSummarySync()
   const historyCache: SessionHistoryCache | undefined =
     options.historyCache === false
@@ -3862,6 +4848,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     foregroundBusyListeners.add((sid, busy) => prewarmScheduler.notifyForegroundBusy(sid, busy))
   }
   const purgeRemovedServer = (oldServerId: string): void => {
+    revokeCacheAuthorization(oldServerId)
     const drained = new Set<string>()
     const known = knownVirtualSessionsByServer.get(oldServerId)
     if (known !== undefined) {
@@ -3921,7 +4908,6 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         }
         if (state === 'offline') {
           if (sid !== undefined) {
-            historyCache?.markServerOffline(sid)
             prewarmScheduler?.onServerOffline(sid)
           }
           return
@@ -3929,7 +4915,6 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         if (state !== 'online') return
         if (sid !== undefined) {
           lastSingleServerId = sid
-          historyCache?.markServerOnline(sid)
           prewarmScheduler?.onServerOnline(sid)
         }
         const snap = relaySnapshotOf(singleRelay)
@@ -3985,12 +4970,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             return
           }
           if (state === 'offline') {
-            historyCache?.markServerOffline(serverId)
             prewarmScheduler?.onServerOffline(serverId)
             return
           }
           if (state !== 'online') return
-          historyCache?.markServerOnline(serverId)
           prewarmScheduler?.onServerOnline(serverId)
           const current = live ?? entry
           if (current.serverId !== undefined) {
@@ -4083,6 +5066,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     if (incompatible.length >= MAX_INCOMPATIBLE_CALLS) incompatible.shift()
     incompatible.push({ time: Date.now(), endpoint, code })
   }
+  const sharedReads = new SharedReadStreams(clock, recordFailure)
 
   const failEnvelope = (
     endpoint: string,
@@ -4197,10 +5181,26 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     args: unknown,
     virtuals: VirtualParts[],
     signal: AbortSignal | undefined,
+    peer?: unknown,
   ): Promise<DispatchEnvelope> {
+    const verified = historyRequest(endpoint, args)?.verifiedHistoryWindow === true
+    const promptRequest = endpoint === 'session/prompt' && isPlainObject(args) && isPlainObject(args.request) ? args.request : undefined
+    const expectedRouteEpoch = promptRequest?.expectedRouteEpoch
+    const queueEditDelivery = promptRequest?.queueEditDelivery !== undefined
+    const stagedPrompt = promptRequest?.expectedTurn !== undefined || (!queueEditDelivery && expectedRouteEpoch !== undefined)
+    const advancedQueue = endpoint === 'session/updateQueueAdvanced'
     const verdict = validate(endpoint, virtuals)
-    if (!verdict.ok) return failEnvelope(endpoint, verdict.code, verdict.message)
-    if (isRemoteWrite(endpoint) && verdict.client.state !== 'online') {
+    if (!verdict.ok) {
+      if (stagedPrompt) return failEnvelope(endpoint, 'prompt-route-mismatch', copy().promptRouteMismatch)
+      if (verified) return failEnvelope(endpoint, HISTORY_ROUTE_CHANGED, HISTORY_ROUTE_CHANGED_MESSAGE)
+      return failEnvelope(endpoint, verdict.code, verdict.message)
+    }
+    // A WRITE while the relay is not serving (T34, whitelist rule per
+    // T34-fix): refused here, never sent — the call could only fail out
+    // there, and the read paths answer for themselves (forwarded as today,
+    // failing with their own transport error). Pool mode (MS-3): the verdict
+    // names the TARGET leg — its state is the one that counts.
+    if (!stagedPrompt && isRemoteWrite(endpoint) && verdict.client.state !== 'online') {
       return failEnvelope(endpoint, 'remote-offline', copy().writeOffline)
     }
     const serverId = verdict.serverId
@@ -4208,6 +5208,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     const slash = endpoint.indexOf('/')
     const namespace = slash === -1 ? endpoint : endpoint.slice(0, slash)
     const method = slash === -1 ? '' : endpoint.slice(slash + 1)
+    const relayMethod = advancedQueue ? 'updateQueueCompatible' : queueEditDelivery ? 'promptQueueEdit' : method
+    let historyRoute: HistoryRoute | undefined
+    let queueRoute: HistoryRoute | undefined
     try {
       let clone: unknown = structuredClone(args)
       const fields = allClientFields(endpoint)
@@ -4219,6 +5222,22 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (endpoint === 'session/create') {
         const request = isPlainObject(clone) ? clone.request : undefined
         if (isPlainObject(request)) delete request.sessionId
+      }
+      if (advancedQueue || queueEditDelivery) {
+        const request = isPlainObject(clone) && isPlainObject(clone.request) ? clone.request : undefined
+        try {
+          queueRoute = requireHistoryRoute(serverId, client, peer, advancedQueue ? request?.queueRouteEpoch : expectedRouteEpoch)
+        } catch (error) {
+          if (!(error instanceof RelayError) || error.code !== HISTORY_ROUTE_CHANGED) throw error
+          return failEnvelope(endpoint, 'queue-route-mismatch', copy().queueRouteMismatch)
+        }
+        if (queueRoute.queueActionsVersion !== 2 || client.handshakeInfo?.queueActionsVersion !== 2) {
+          return failEnvelope(endpoint, 'queue-actions-unsupported', copy().queueActionsUnsupported)
+        }
+        if (request !== undefined) {
+          if (advancedQueue) delete request.queueRouteEpoch
+          else delete request.expectedRouteEpoch
+        }
       }
       // T41a-fix2: wherever an injectable text can carry canonical
       // `dsh-session:` addresses — prompt content, a queue EDIT's
@@ -4233,14 +5252,28 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (!references.ok) {
         return failEnvelope(endpoint, 'remote-unsupported', copy().referenceNotOnServer)
       }
-      const pageRequest = endpoint === 'session/page' && isPlainObject(clone) && isPlainObject(clone.request) ? clone.request : undefined
+      const pageRequest = historyRequest(endpoint, clone)
+      if (verified && pageRequest !== undefined) {
+        historyRoute = requireHistoryRoute(serverId, client, peer, pageRequest.historyRouteEpoch)
+        delete pageRequest.verifiedHistoryWindow
+        delete pageRequest.historyRouteEpoch
+      }
+      const attestedPage = endpoint === 'session/page' && pageRequest?.remoteHistoryPageVersion === 4
+      if (attestedPage && historyRoute?.historyPageVersion !== 4) {
+        return failEnvelope(endpoint, 'history-version-unsupported', 'The current relay route does not support attested history pages')
+      }
+      if (pageRequest !== undefined) {
+        delete pageRequest.localHistoryVersion
+        delete pageRequest.remoteHistoryPageVersion
+        delete pageRequest.ifRemoteHistoryVersion
+      }
       const pageBeforeSeq = pageRequest?.beforeSeq
       const pageThroughSeq = pageRequest?.throughSeq
       const pageTurnWindow = isPlainObject(pageRequest?.turnWindow) ? pageRequest.turnWindow : undefined
       const pageAddress = pageRequest?.address
       const pageCacheable =
-        historyCache !== undefined &&
-        pageRequest !== undefined &&
+        !verified && historyCache !== undefined &&
+        endpoint === 'session/page' && pageRequest !== undefined &&
         pageAddress !== undefined &&
         typeof pageBeforeSeq === 'number' &&
         Number.isSafeInteger(pageBeforeSeq) &&
@@ -4276,10 +5309,40 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       const leaveFg = enterForeground(serverId)
       let value: unknown
       try {
-        value = await client.invoke(namespace, method, clone, signal)
+        if (stagedPrompt) {
+          let promptRoute: HistoryRoute
+          try {
+            promptRoute = queueRoute ?? requireHistoryRoute(serverId, client, peer, expectedRouteEpoch)
+          } catch (error) {
+            if (!(error instanceof RelayError) || error.code !== HISTORY_ROUTE_CHANGED) throw error
+            return failEnvelope(endpoint, 'prompt-route-mismatch', copy().promptRouteMismatch)
+          }
+          if (promptRoute.shareEpoch === undefined) {
+            return failEnvelope(endpoint, 'prompt-route-mismatch', copy().promptRouteMismatch)
+          }
+          if (promptRoute.supportsExpectedPromptTurn !== true || client.handshakeInfo?.supportsExpectedPromptTurn !== true) {
+            return failEnvelope(endpoint, 'expected-turn-unsupported', copy().expectedTurnUnsupported)
+          }
+          if (isPlainObject(clone) && isPlainObject(clone.request)) delete clone.request.expectedRouteEpoch
+          // The write's outcome belongs to the invoke even after its event leg ends.
+          value = await client.invoke(namespace, relayMethod, clone, signal, promptRoute.leg)
+        } else if (queueRoute !== undefined) {
+          // A later route close must not erase an acknowledgement of a queue mutation.
+          value = await client.invoke(namespace, relayMethod, clone, signal, queueRoute.leg)
+        } else {
+          value = historyRoute === undefined
+            ? await client.invoke(namespace, method, clone, signal)
+            : await client.invoke(namespace, method, clone, historyRouteSignal(historyRoute, signal), historyRoute.leg,
+              attestedPage ? historyRoute.shareEpoch : undefined)
+        }
       } finally {
         leaveFg()
       }
+      if (historyRoute !== undefined && !isCurrentHistoryRoute(historyRoute)) {
+        return failEnvelope(endpoint, HISTORY_ROUTE_CHANGED, HISTORY_ROUTE_CHANGED_MESSAGE)
+      }
+      // The session answered: any closed-session entry for it is stale
+      // (re-shared and served again) — the banner may go.
       clearClosed(virtuals)
       const restored = INVOKE_BINARY_RESULT_METHODS.has(endpoint) ? restoreInvokeBinary(value) : value
       if (INVOKE_BINARY_RESULT_METHODS.has(endpoint)) {
@@ -4294,7 +5357,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         const ws = virtualizeWorkspace(
           restored.workspace,
           { serverId, serverName: serverDisplayNameOf(serverId) ?? serverId },
-          'none',
+          workspaceAnnotation(client),
           resolveInterceptLang(options.lang),
           workspaceEpochs.get(serverId) ?? 0,
         )
@@ -4309,8 +5372,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
       return { ok: true, value: rewrittenValue }
     } catch (error) {
+      if (historyRoute !== undefined && !isCurrentHistoryRoute(historyRoute)) {
+        return failEnvelope(endpoint, HISTORY_ROUTE_CHANGED, HISTORY_ROUTE_CHANGED_MESSAGE)
+      }
       const code = error instanceof RelayError ? error.code : 'internal'
-      if (error instanceof RelayError && (code === 'unshared' || code === 'not-shared')) {
+      if (code === 'unshared' || code === 'not-shared' || (endpoint === 'session/page' && code === 'history-version-changed')) {
         for (const parts of virtuals) historyCache?.deleteSessionFamily(parts.serverId, parts.id)
       }
       recordFailure(endpoint, code)
@@ -4457,6 +5523,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   }
 
   function delayWait(signal: AbortSignal | undefined, ms: number): Promise<void> {
+    if (signal?.aborted === true) return Promise.resolve()
     return new Promise<void>((resolve) => {
       const done = (): void => {
         clock.clearTimeout(timer)
@@ -4571,6 +5638,103 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
   }
 
+  /** Retry only a refused admission. Once a frame escaped, the current stream owns continuity. */
+  async function* openHistoryWithAdmissionRetry(
+    serverId: string,
+    client: RelayClient,
+    signal: AbortSignal | undefined,
+    open: () => AsyncIterable<unknown>,
+    checkRoute?: () => void,
+  ): AsyncGenerator<unknown> {
+    const identity = client.historyAdmissionIdentity
+    let emitted = false
+    for (let attempt = 0; ; attempt++) {
+      if (signal?.aborted) return
+      try {
+        checkRoute?.()
+        for await (const frame of open()) {
+          emitted = true
+          yield frame
+        }
+        return
+      } catch (error) {
+        if (signal?.aborted) return
+        if (emitted || identity === undefined || attempt >= 3 || !(error instanceof RelayError)
+          || error.status !== 429 || error.code !== 'too-many-streams') throw error
+        const stillAdmitted = (): boolean => installed && client.state === 'online'
+          && relayIdentityOf(client)?.serverId === serverId && client.historyAdmissionIdentity === identity
+          && (pool === undefined || pool.getByServerId(serverId)?.client === client)
+        if (!stillAdmitted()) throw error
+        const changed = new AbortController()
+        const unsubscribe = client.subscribe(() => { if (!stillAdmitted()) changed.abort() })
+        const waitSignal = signal === undefined ? changed.signal : AbortSignal.any([signal, changed.signal])
+        const base = 250 * 2 ** attempt
+        try {
+          await delayWait(waitSignal, base + Math.floor(clock.random() * base))
+        } finally {
+          unsubscribe()
+        }
+        if (signal?.aborted) return
+        checkRoute?.()
+        if (changed.signal.aborted || !stillAdmitted()) throw error
+      }
+    }
+  }
+
+  function historyRouteSignal(route: HistoryRoute, signal: AbortSignal | undefined): AbortSignal {
+    const routeSignal = route.controller.signal
+    return signal === undefined ? routeSignal : AbortSignal.any([signal, routeSignal])
+  }
+
+  async function* forwardVerifiedFollow(
+    route: HistoryRoute,
+    args: unknown,
+    claimed: VirtualParts[],
+    signal: AbortSignal | undefined,
+  ): AsyncGenerator<unknown> {
+    const endpoint = 'session/follow'
+    const checkRoute = () => {
+      if (!isCurrentHistoryRoute(route)) throw new RelayError(HISTORY_ROUTE_CHANGED, HISTORY_ROUTE_CHANGED_MESSAGE)
+    }
+    const callerAborted = () => signal?.aborted === true
+    let leaveForeground: (() => void) | undefined
+    try {
+      checkRoute()
+      leaveForeground = enterForeground(route.serverId)
+      const routeSignal = historyRouteSignal(route, signal)
+      const stream = openHistoryWithAdmissionRetry(route.serverId, route.client, routeSignal,
+        () => route.client.openStream('session', 'follow', args, routeSignal, { historyEventLeg: route.leg }), checkRoute)
+      for await (const frame of stream) {
+        if (callerAborted()) return
+        checkRoute()
+        if (leaveForeground !== undefined) {
+          leaveForeground()
+          leaveForeground = undefined
+          clearClosed(claimed)
+        }
+        if (isPlainObject(frame) && frame.type === 'snapshot' && isPlainObject(frame.header)) {
+          recordRemoteSessionCwd(route.serverId, frame.header.id, frame.header.cwd)
+        }
+        yield rewriteFrame(endpoint, frame, route.serverId, remoteDefaultOf(route.serverId))
+      }
+      if (!callerAborted()) checkRoute()
+    } catch (error) {
+      if (callerAborted()) return
+      if (!isCurrentHistoryRoute(route)) throwRecorded(endpoint, HISTORY_ROUTE_CHANGED, HISTORY_ROUTE_CHANGED_MESSAGE)
+      const code = error instanceof RelayError ? error.code : 'internal'
+      if (error instanceof RelayError && (code === 'unshared' || code === 'not-shared')) {
+        for (const parts of claimed) {
+          registerClosed(toVirtual(parts.serverId, parts.id), closedReasonOf(error))
+          historyCache?.deleteSessionFamily(parts.serverId, parts.id)
+        }
+        throwRecorded(endpoint, code, copy().closed)
+      }
+      throwRecorded(endpoint, code, messageOf(error))
+    } finally {
+      leaveForeground?.()
+    }
+  }
+
   async function* rewriteUpstream(
     endpoint: string,
     initialClient: RelayClient,
@@ -4590,7 +5754,16 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     try {
       while (true) {
         try {
-          for await (const frame of current) {
+          const opening = current
+          const openingClient = client
+          let unusedOpening = true
+          const frames = endpoint === 'session/follow' && first
+            ? openHistoryWithAdmissionRetry(serverId, openingClient, signal, () => {
+                if (!unusedOpening) return reopen(openingClient)
+                unusedOpening = false
+                return opening
+              }) : current
+          for await (const frame of frames) {
             if (first) {
               first = false
               reopenDelayMs = REMOTE_REOPEN_FIRST_MS
@@ -4735,13 +5908,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     const kickOffBg = (): Promise<IteratorResult<unknown>> => {
       leaveFg = enterForeground(serverId)
       try {
-        const upstream = client.openStream(
-          'session',
-          'follow',
-          clone,
-          upstreamAbort.signal,
-          cachedInitial.stale ? undefined : { knownCursor: cachedInitial.cursor },
-        )
+        const openingClient = client
+        const openingSignal = upstreamAbort.signal
+        const upstream = openHistoryWithAdmissionRetry(serverId, openingClient, openingSignal,
+          () => openingClient.openStream('session', 'follow', clone, openingSignal,
+            cachedInitial.stale ? undefined : { knownCursor: cachedInitial.cursor }))
         iter = upstream[Symbol.asyncIterator]()
         return iter.next()
       } catch (err) {
@@ -5435,8 +6606,13 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
     counters.dispatchRpc += 1
     if (endpoint === '$events/result') return forwardEventResult(payload, signal, peer)
+    // These relay methods are reached through the owner-only HTTP route, which
+    // binds the chosen Host and virtualizes all three DTOs before returning them.
+    if (endpoint.startsWith(`${CONVERSATION_SEARCH_NAMESPACE}/`)) {
+      return failEnvelope(endpoint, 'remote-unsupported', copy().unsupported)
+    }
     let args = argsOf(payload)
-    if (endpoint === 'session/selectModel' || endpoint === 'subagents/selectModelByUser') {
+    if (endpoint === 'session/selectModel' || endpoint === 'session/selectSessionModel' || endpoint === 'subagents/selectModelByUser') {
       const idField = endpoint === 'subagents/selectModelByUser' ? 'childSessionId' : 'sessionId'
       const routed = routeSelectModel(args, idField)
       if (routed !== undefined) {
@@ -5490,7 +6666,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
       return (chainTarget.dispatchRpc as (...callArgs: unknown[]) => unknown).call(raw, endpoint, payload, signal, peer)
     }
-    return forwardInvoke(endpoint, args, virtuals, signal)
+    return forwardInvoke(endpoint, args, virtuals, signal, peer)
   }
 
   const wrappedOpen = function wrappedOpenWireStream(
@@ -5524,6 +6700,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         const local = await open.call(raw, endpoint, payload, uplink, peer, signal, control, uplinkWindow)
         if (!isAsyncIterable(local)) return local
         if (pool !== undefined) {
+          checkCacheAuthorizations()
           return mergedEventsStreamMulti({
             local,
             pool,
@@ -5535,6 +6712,67 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             getRemoteDefault: remoteDefaultOf,
             watchPool,
             isServerTransientOffline: (sid) => transientOfflineServers.has(sid),
+            watchUninstall,
+            ...(isHistoryBrowser(peer) ? { history: {
+              peer,
+              cacheAuthorizations,
+              cacheObservationRevision,
+              observeCacheAuthorization(slot, shareEpoch, observedRevision) {
+                checkCacheAuthorizations()
+                const { serverId, historyPairing } = slot
+                const target = pool.getByServerId(serverId)
+                if (historyPairing === undefined || target?.historyPairing !== historyPairing ||
+                  target.client !== slot.client || target.client.state !== 'online' || !isHistoryBrowser(peer)) return undefined
+                const current = cacheAuthorizations.get(serverId)
+                const revision = cacheObservationRevision(historyPairing)
+                if (current !== undefined && current.shareEpoch === shareEpoch) return { authorization: current, revision }
+                // Two outstanding opens may report different opaque Host epochs.
+                // Only a leg started against the still-current observation can
+                // replace it. A stale leg must round-trip to the Host again.
+                if (revision !== observedRevision) return undefined
+                revokeCacheAuthorization(serverId)
+                if (shareEpoch === undefined) return { revision: cacheObservationRevision(historyPairing) }
+                const cacheRevision = nextHistoryCacheRevision()
+                const authorization = { pairing: historyPairing, peer, shareEpoch, cacheEpoch: randomUUID(), cacheRevision }
+                cacheObservationRevisions.set(historyPairing, cacheRevision)
+                cacheAuthorizations.set(serverId, authorization)
+                return { authorization, revision: cacheRevision }
+              },
+              watchCacheRevocation(notify) {
+                cacheRevocationListeners.add(notify)
+                return () => { cacheRevocationListeners.delete(notify) }
+              },
+              // Install-scoped: survives each merged stream's own teardown
+              // (a Web-carrier generation change) and is cleared on uninstall.
+              suspended: suspendedContinuities,
+              // Live, not captured: the uninstall flips `installed` and an
+              // owner change swaps the peer BEFORE the abort reaches us.
+              liveOwner: () => installed && isHistoryBrowser(peer),
+              // No live route to close: the entry's own epochs already went
+              // out (or were never announced on this generation), so this
+              // is where the Zen cache for a dropped suspended server dies.
+              purge: (serverId) => historyCache?.deleteServer(serverId),
+              rewind: (route, sessionId) => {
+                if (!isCurrentHistoryRoute(route)) return false
+                historyCache?.deleteSessionFamily(route.serverId, sessionId)
+                if (route.historyPageVersion === 4 && route.cacheAuthorization !== undefined) {
+                  const { cacheEpoch, cacheRevision } = route.cacheAuthorization
+                  options.onDesktopHistoryRewind?.(toVirtual(route.serverId, sessionId), { serverId: route.serverId, cacheEpoch, cacheRevision })
+                }
+                return true
+              },
+              change(route, available, suspended) {
+                if (available && installed) historyRoutes.set(route.epoch, route)
+                else {
+                  historyRoutes.delete(route.epoch)
+                  // A suspend keeps the Zen cache warm through the gap: the
+                  // Core holds its authorized history and the next leg on the
+                  // same continuity resumes. Every other close wipes the
+                  // server exactly as before (unshare, re-pair, revoke…).
+                  if (suspended !== true) historyCache?.deleteServer(route.serverId)
+                }
+              },
+            } } : {}),
             onServerSessionsRemoved: (fn) => {
               eventRemovalSinks.add(fn)
               return () => {
@@ -5623,18 +6861,18 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             uplinkWindow,
           )
         }
-        const slash = endpoint.indexOf('/')
-        const namespace = slash === -1 ? endpoint : endpoint.slice(0, slash)
-        const method = slash === -1 ? '' : endpoint.slice(slash + 1)
+        // The T23b-2 global merge. The 0.2.0 openWireStream is an ASYNC
+        // method — the host's mux awaits the result and then for-awaits it —
+        // so this route awaits the local original too and hands back a
+        // promise of the merged iterable, the shape the real method returns.
         const open = chainTarget.openWireStream as (this: unknown, ...callArgs: unknown[]) => unknown
         return (async (): Promise<unknown> => {
           const local = await open.call(raw, endpoint, payload, uplink, peer, signal, control, uplinkWindow)
           if (!isAsyncIterable(local)) return local
           if (pool !== undefined) {
             return mergedGlobalStreamMulti({
+              sharedReads,
               endpoint,
-              namespace,
-              method,
               local,
               pool,
               signal,
@@ -5657,9 +6895,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             })
           }
           return mergedGlobalStream({
+            sharedReads,
             endpoint,
-            namespace,
-            method,
             local,
             relay: singleRelay,
             signal,
@@ -5692,6 +6929,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         uplinkWindow,
       )
     }
+    const verified = historyRequest(endpoint, args)?.verifiedHistoryWindow === true
     const verdict = validate(endpoint, virtuals)
     if (!verdict.ok) {
       const offlineFollowServerId = virtuals[0].serverId
@@ -5766,6 +7004,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         }
       }
       releaseUplink(uplink)
+      if (verified) throwRecorded(endpoint, HISTORY_ROUTE_CHANGED, HISTORY_ROUTE_CHANGED_MESSAGE)
       throwRecorded(endpoint, verdict.code, verdict.message)
     }
     if (isRemoteWrite(endpoint) && verdict.client.state !== 'online') {
@@ -5788,13 +7027,16 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       const fields = allClientFields(endpoint)
       if (fields !== undefined) restoreRegisteredFields(fields, clone)
 
-      const rawFollowAddress =
-        endpoint === 'session/follow' && isPlainObject(clone) && isPlainObject(clone.request)
-          ? (clone.request.address as SessionAddressInput | undefined)
-          : undefined
+      const followRequest = historyRequest(endpoint, clone)
+      const rawFollowAddress = followRequest?.address as SessionAddressInput | undefined
       const followAddressValid = rawFollowAddress !== undefined && normalizeSessionAddress(rawFollowAddress) !== undefined
 
-      if (endpoint === 'session/follow' && historyCache !== undefined && followAddressValid) {
+      if (verified && followRequest !== undefined) {
+        const route = requireHistoryRoute(serverId, client, peer, followRequest.historyRouteEpoch)
+        delete followRequest.verifiedHistoryWindow
+        delete followRequest.historyRouteEpoch
+        held = forwardVerifiedFollow(route, clone, virtuals, signal)
+      } else if (endpoint === 'session/follow' && historyCache !== undefined && followAddressValid) {
         const handoff = historyCache.takeHandoff(serverId, rawFollowAddress)
         const cached = handoff === undefined ? historyCache.getSnapshot(serverId, rawFollowAddress, { promoteToVisited: true }) : undefined
         if (handoff !== undefined || cached !== undefined) {
@@ -5865,9 +7107,43 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   log?.('intercept installed (shape notes: %s)', shape.ok ? shape.notes.join('; ') || 'none' : 'n/a')
 
   return {
+    async readDesktopHistoryPage(id, scope, throughSeq, beforeSeq, signal, ifVersion) {
+      signal.throwIfAborted()
+      const target = fromVirtual(id)
+      if (target?.serverId !== scope.serverId) return undefined
+      const route = [...historyRoutes.values()].find(candidate => candidate.serverId === scope.serverId
+        && candidate.historyPageVersion === 4 && candidate.cacheAuthorization?.cacheEpoch === scope.cacheEpoch
+        && candidate.cacheAuthorization.cacheRevision === scope.cacheRevision && isCurrentHistoryRoute(candidate))
+      if (route?.shareEpoch === undefined) return undefined
+      try {
+        const page = await route.client.invoke('session', 'page', { request: {
+          address: { kind: 'session', sessionId: target.id }, throughSeq, beforeSeq,
+          ...(ifVersion === undefined ? {} : { ifRemoteHistoryVersion: ifVersion }),
+        } }, historyRouteSignal(route, signal), route.leg, route.shareEpoch)
+        signal.throwIfAborted()
+        if (!isCurrentHistoryRoute(route)) return undefined
+        if (isPlainObject(page) && isPlainObject(page.header)) {
+          if (page.header.id !== target.id) return undefined
+          return { ...page, header: { ...page.header, id } }
+        }
+        return page
+      } catch (error) {
+        if (!signal.aborted && isCurrentHistoryRoute(route)
+          && error instanceof RelayError && error.code === 'history-version-changed') throw error
+        return undefined
+      }
+    },
     uninstall() {
       if (!installed) return
       installed = false
+      for (const serverId of cacheAuthorizations.keys()) revokeCacheAuthorization(serverId)
+      for (const route of historyRoutes.values()) route.controller.abort()
+      historyRoutes.clear()
+      suspendedContinuities.clear()
+      // P55-2: the attribution state dies with the wrap — the fetch-route
+      // half reads the wiring's live `interceptHandle` slot, which the
+      // uninstall clears, so this is hygiene; a stale map must never
+      // outlive the interception that fed it.
       offRememberSummary()
       remoteSessionCwds.clear()
       knownVirtualSessionsByServer.clear()
@@ -5934,6 +7210,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (wasPreviouslyTransient && detail?.removedServerId !== undefined) {
         purgeRemovedServer(detail.removedServerId)
       }
+      checkCacheAuthorizations()
       for (const listener of [...poolListeners]) listener()
     },
     resolveRemoteFileScope,

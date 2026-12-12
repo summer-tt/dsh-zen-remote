@@ -33,7 +33,10 @@ export interface WorkspaceMerger {
     readonly serverId: string;
     readonly serverName: string;
     onLocal(frame: unknown): unknown[];
-    onRemote(frame: unknown): unknown[];
+    /** Feed one server-filtered frame of the REMOTE stream; returns the frames
+     * the UI should see (possibly none — state-only while the local baseline
+     * has not passed). A later baseline is DIFFED against what was shown. */
+    onRemote(frame: unknown, current?: () => boolean): unknown[];
     /** The remote stream died or the relay went offline (the same server is
      * expected back): emits NOTHING and keeps the shown state — the UI keeps
      * the last projection visible across carrier loss, and a `remove` here
@@ -90,7 +93,9 @@ export interface ControlMerger {
      * arriving before the local baseline are buffered (the host's snapshot
      * stream treats an update before the opening snapshot as a protocol
      * violation and kills the stream). */
-    onRemote(frame: unknown): unknown[];
+    onRemote(frame: unknown, current?: () => boolean): unknown[];
+    /** Always [] — a control stream has nothing to remove on a temporary
+     * remote end (the workspace merger owns the group). */
     onRemoteDown(): unknown[];
     onRemoteGone(): unknown[];
     onServerRenamed(): unknown[];
@@ -256,6 +261,7 @@ export declare function composeMergedWorkspaceFrames(local: LocalWorkspaceLists,
     workspaces: Record<string, unknown>[];
 };
 export declare function mergeSessionSearch(localResult: unknown, remoteResult: unknown, serverId: string): unknown;
+/** Disambiguate a remote preset in a multi-Host picker or management view. */
 export declare function resolveRemotePresetName(presetId: string, rawName: unknown, serverName: string, lang?: MergerLang): string;
 export declare function mergeAgentPresetRosters(localResult: unknown, remoteResult: unknown, identity: MergerIdentity, lang?: MergerLang): unknown;
 export interface SessionReadRecord extends Record<string, unknown> {

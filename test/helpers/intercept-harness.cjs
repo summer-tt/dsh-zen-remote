@@ -93,8 +93,8 @@ function createFakeRelay() {
     streamFrames: [],
     streamThrow: undefined,
     state: 'online',
-    // Absent `capabilities` models a legacy relay; tests exercising new
-    // capability-routed behavior set `handshakeInfo.capabilities` explicitly.
+    authenticatedCredentialsIdentity: {},
+    historyAdmissionIdentity: {},
     handshakeInfo: { relayProtocol: 1, serverId: SERVER_ID, serverName: '测试服务器', dshVersion: '0.0.0', fingerprints: {} },
     subscribe(listener) {
       listeners.add(listener)
@@ -265,7 +265,9 @@ function createControllableRelay(overrides = {}) {
   const listeners = new Set()
   const relay = {
     state: 'online',
-    handshakeInfo: { relayProtocol: 1, serverId: SERVER_ID, serverName: '主服务器', dshVersion: '0.0.0', fingerprints: {} }, // absent capabilities models a legacy relay
+    authenticatedCredentialsIdentity: {},
+    historyAdmissionIdentity: {},
+    handshakeInfo: { relayProtocol: 1, serverId: SERVER_ID, serverName: '主服务器', dshVersion: '0.0.0', fingerprints: {} },
     invokes: [],
     streams: [],
     results: [],

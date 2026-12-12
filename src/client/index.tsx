@@ -1,5 +1,6 @@
 import type { ClientContext, JobsLike, SessionId, WorkspaceId } from './compat/types.ts'
-import { isDesktopShell } from './compat/desktop.ts'
+import { mountNewConversation } from './new-conversation-wiring.tsx'
+import { isDesktopShell, usesNativeDesktopUi } from './compat/desktop.ts'
 import { MobileNavToggle } from './MobileNavToggle.tsx'
 import { MobileNavOverlay } from './MobileNavOverlay.tsx'
 import { MobileDrawerFooter } from './MobileDrawerFooter.tsx'
@@ -10,6 +11,7 @@ import { MobileAttachButton } from './MobileAttachButton.tsx'
 import { MobileAttachChips } from './MobileAttachChips.tsx'
 import { createNavStore } from './nav-store.ts'
 import { MOBILE_CSS } from './styles/index.ts'
+import { TURN_FOLD_CSS } from './styles/turn-fold.css.ts'
 import { installDebugBadge } from './debug.ts'
 import { installPhoneChrome, installSunkInset, installViewportHeal } from './effects/phone-chrome.ts'
 import { installAionuiCompat } from './effects/aionui-compat.ts'
@@ -29,6 +31,8 @@ import { NS } from './locales.ts'
 import type { MobileNavKey } from './locales.ts'
 import { SettingsSection } from './settings/SettingsSection.tsx'
 import { registerSettingsPage } from './settings/register-settings.ts'
+import { createHostAppearanceStore } from '../client-data/session-host-appearance.ts'
+import { registerSessionHostIcons } from './session-host-register.ts'
 import { GatewayWizard } from './wizard/GatewayWizard.tsx'
 import { registerGatewayWizard } from './wizard/register-wizard.ts'
 import { RemoteHeaderIcon } from './RemoteHeaderIcon.tsx'
@@ -36,6 +40,7 @@ import { RemoteShareMenuItem } from './RemoteShareMenu.tsx'
 import { getSharesStore } from '../client-data/shares.ts'
 import { probeClientConfigRole, registerRemoteShareUi } from './remote-share-register.ts'
 import { RemoteStatusIcon } from './RemoteStatusIcon.tsx'
+import { SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover, WorkspaceHostIdentity } from './SessionHostIcon.tsx'
 import { RemoteComposerBanner } from './RemoteComposerBanner.tsx'
 import { registerRemoteStatusUi } from './remote-status-register.ts'
 import { mountCurrentSessionReporter } from './current-session-report.ts'
@@ -49,6 +54,7 @@ import { installRemoteWorkspaceVisibility } from './effects/remote-workspace-vis
 import { mountLegacyGatewayUpgradePrompt } from './effects/legacy-gateway-prompt.ts'
 import { DeliverableDownload, DocumentDownload } from './RemoteFileDownload.tsx'
 import { createSaveRemoteFile } from './remote-file-save.ts'
+import { registerAsyncCompact } from './async-compact.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -111,18 +117,27 @@ function activityInject(ctx: ClientContext) {
  * @param ctx - client root context.
  */
 export function apply(ctx: ClientContext): void {
+  const nativeDesktopUi = usesNativeDesktopUi()
+  let openNewConversation: ReturnType<typeof mountNewConversation>
+  ctx.inject(['uiWorkspace', 'remote', 'remote.session', 'remote.agentPresets'], (scope: ClientContext) => {
+    openNewConversation = mountNewConversation(scope, nativeDesktopUi)
+    scope.effect(() => () => { openNewConversation = undefined })
+  })
   // 2.0.0 设置页：必须在桌面门之前注册——桌面端 App 里手机外壳整体不生效，
   // 但设置页必须生效（主服务端就是桌面端）。字典、设置页样式与设置表单服务
   // 的按需注入都在 registerSettingsPage 里（那个服务名绝不进顶层的 inject
   // 数组，否则没有该服务的环境整个界面半边都加载不了）。
-  registerSettingsPage(ctx, SettingsSection)
+  const hostAppearance = createHostAppearanceStore()
+  registerSettingsPage(ctx, SettingsSection, hostAppearance)
+  registerAsyncCompact(ctx)
+  registerSessionHostIcons(ctx, hostAppearance, SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover, WorkspaceHostIdentity)
 
   // GW-10 网关配置引导「让手机连上来」：同样在桌面门之前注册——桌面端 App
   // 正是主服务端，wizard 恰好是它最有用的入口。部件自身三重门控：subject
   // 过滤（kind === 'row' && pkg.name === 'dsh-zen-remote'）、保存角色检查
   // （client 角色不渲染）、viaGateway 时全部操作禁用。样式全部作用在组件
   // 自身的 data 属性下，≥1024px 的其他页面逐像素不受影响。
-  registerGatewayWizard(ctx, GatewayWizard)
+  registerGatewayWizard(ctx, GatewayWizard, hostAppearance)
 
   // T33b 会话共享的三个入口里前两个（标题行远程图标、会话右键菜单项）：
   // 同样必须在桌面门之前注册——桌面端 App 就是主服务端，图标和菜单恰好
@@ -235,26 +250,24 @@ export function apply(ctx: ClientContext): void {
     ),
   )
 
-  // Desktop gate (DSH 0.1.7): the official Electron shell can be dragged
-  // down to ~520px wide, where every width-based gate would flip the phone
-  // shell on inside the desktop app. Inside that shell this plugin is a
-  // complete no-op — no stylesheet, no effects, no slot entries, which is
-  // bit-for-bit "not installed" and also retires the desktop-fold knobs
-  // there (they exist for narrow desktop *browsers*, which never carry the
-  // dshDesktop bridge). See compat/desktop.ts for the marker's provenance.
   if (isDesktopShell()) return
+  // Desktop browsers keep DSH chrome and can still opt into turn folding.
+  installTurnFold(ctx, nativeDesktopUi)
 
   ctx.effect(() => {
     const tag = document.createElement('style')
     tag.dataset.plugin = 'dsh-zen-remote'
     tag.dataset.pluginCss = 'dsh-zen-remote/mobile.css'
-    tag.textContent = MOBILE_CSS
+    tag.textContent = nativeDesktopUi ? TURN_FOLD_CSS : MOBILE_CSS
     document.head.appendChild(tag)
     return () => {
       tag.remove()
     }
   }, 'dsh-mobile-nav: styles')
 
+  if (nativeDesktopUi) return
+
+  // Diagnostic overlay for phone-side repros (?mobile-nav-debug=1).
   installDebugBadge(ctx)
 
   installPhoneChrome(ctx)
@@ -282,11 +295,6 @@ export function apply(ctx: ClientContext): void {
   // S6: content-area swipe (Chat/Trajectory) + sheet drag-to-close.
   installGestures(ctx)
 
-  // S8: fold a turn's process (tool calls, injected context, slash commands,
-  // Think rows) behind one summary chip. Chat view only, phone only — see
-  // effects/turn-fold.ts for why the keyed conversation.chat.node seat could
-  // not carry this.
-  installTurnFold(ctx)
   installModalBack(ctx)
   installNativeTriggerOverlay(ctx)
   // Third-party composer entries (speed chip, vision toggle) move into the
@@ -452,6 +460,7 @@ export function apply(ctx: ClientContext): void {
       // uiWorkspace 懒查：回调是用户点击才跑，服务那时必已注册（inject 不含
       // uiWorkspace，启动时可能先于它注册，不能启动查一次就用）。
       startSession: (workspaceId?: WorkspaceId) => {
+        if (openNewConversation?.(workspaceId) === true) return
         const ui = ctx.get('uiWorkspace') as UiWorkspaceLike | undefined
         if (ui === undefined) console.warn('[dsh-zen-remote] uiWorkspace service unavailable; cannot start a session')
         else ui.startSession(workspaceId)

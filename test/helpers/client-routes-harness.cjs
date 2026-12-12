@@ -122,9 +122,11 @@ function createClientRoutesHarness() {
     const handler = routes.createClientHandler({
       admit: overrides.admit || (() => ({ peer: {} })),
       getRowConfig: overrides.getRowConfig || (() => row),
+      ...(overrides.getLocalServerIcon !== undefined ? { getLocalServerIcon: overrides.getLocalServerIcon } : {}),
       ...(overrides.fetchImpl !== undefined ? { fetchImpl: overrides.fetchImpl } : {}),
       ...(overrides.getRelayClient !== undefined ? { getRelayClient: overrides.getRelayClient } : {}),
       ...(overrides.pool !== undefined ? { pool: overrides.pool } : {}),
+      ...(overrides.bridgeRegistry !== undefined ? { bridgeRegistry: overrides.bridgeRegistry } : {}),
       ...(overrides.probeTimeoutMs !== undefined ? { probeTimeoutMs: overrides.probeTimeoutMs } : {}),
       ...(overrides.getPluginBridgeStatusForServer !== undefined ? { getPluginBridgeStatusForServer: overrides.getPluginBridgeStatusForServer } : {}),
       ...(overrides.getIntercept !== undefined ? { getIntercept: overrides.getIntercept } : {}),
@@ -137,6 +139,7 @@ function createClientRoutesHarness() {
       ...(overrides.getPluginVersion !== undefined ? { getPluginVersion: overrides.getPluginVersion } : {}),
       ...(overrides.getMaxServers !== undefined ? { getMaxServers: overrides.getMaxServers } : {}),
       ...(overrides.getPeerEngine !== undefined ? { getPeerEngine: overrides.getPeerEngine } : {}),
+      ...(overrides.includePeerFingerprints !== undefined ? { includePeerFingerprints: overrides.includePeerFingerprints } : {}),
       ...(overrides.getPeerIdentityError !== undefined ? { getPeerIdentityError: overrides.getPeerIdentityError } : {}),
       ...(overrides.getPeerNetworkOrigin !== undefined ? { getPeerNetworkOrigin: overrides.getPeerNetworkOrigin } : {}),
     })

@@ -30,6 +30,8 @@ export interface BridgeAdapter {
      * means "not adapted" — unless its wire surface is whitelisted in
      * {@link BridgeAdapter.surfaces}. */
     versions: readonly string[];
+    /** Shared wire version for the explicitly listed, protocol-compatible releases. */
+    bridgeVersion?: string;
     routes: readonly AdapterRoute[];
     /** The wire-surface whitelist (PB-19, ADR-0003): digest16 of the
      * adapter's surface-extractor reduction of the installed `lib/index.js`

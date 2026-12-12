@@ -77,7 +77,7 @@ const targets = ['README.md', 'README.zh-CN.md'].flatMap((file) => [
   {
     file,
     label: 'profile dependency example',
-    pattern: /"dsh-zen-remote": "\^\d+\.\d+\.\d+"/,
+    pattern: /"dsh-zen-remote": "\^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"/,
     replace: `"dsh-zen-remote": "^${version}"`,
   },
 ])

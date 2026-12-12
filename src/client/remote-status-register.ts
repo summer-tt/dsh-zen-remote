@@ -12,14 +12,10 @@
  * `conversation.input.dock` (order 15, between the official todo panel at 0
  * and the queue dock at 20), plus the one stylesheet both surfaces need.
  *
- * The banner's disable rides the HOST's composer-block contract (T34-fix):
- * the inject face hands the component a per-session `setComposerBlock`
- * binding over `ctx.conversation.blocks` (dsh-client-ui-conversation's
- * `ComposerBlocks`, resolved lazily at call time — the row context may still
- * be assembling when this registration runs, and the composer that consumes
- * the block is the conversation plugin's own UI, so the service is there by
- * the time a banner can stand). A composition without the service degrades
- * to a no-op binding: the banner still renders, the disable is simply absent.
+ * The dock component observes remote status and holds a session-scoped block
+ * through `ctx.conversation.blocks`. Core renders the reason inside the card
+ * when the registry advertises that capability. Older compositions keep the
+ * dock banner, including those without a composer-block registry.
  *
  * No role wiring here, unlike the T33b parts: the store only polls while a
  * part is SUBSCRIBED, and both parts gate the subscription itself on the
@@ -46,8 +42,15 @@ export type RemoteComposerBannerComponent = (props: RemoteComposerBannerProps) =
  * lazily through `ctx.get` — the mirror keeps this module honest without
  * hard-depending on the host's type layout.
  */
+interface ComposerBlockLike {
+  readonly reason: string
+  readonly allowOfflineStaging?: true
+  readonly presentation?: 'banner'
+}
+
 interface ComposerBlocksLike {
-  set(sessionId: SessionId, block: { readonly reason: string } | undefined): void
+  readonly supportsBanner?: true
+  set(sessionId: SessionId, block: ComposerBlockLike | undefined): void
 }
 
 function composerBlocksOf(ctx: ClientContext): ComposerBlocksLike | undefined {
@@ -84,6 +87,7 @@ export function registerRemoteStatusUi(
     inject: () => ({ status: getRemoteStatusStore() }),
   }, icon))
 
+  const blockHolders = new WeakMap<ComposerBlocksLike, Map<SessionId, number>>()
   ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
     name: 'conversation.input.dock',
     id: 'remote-status-banner',
@@ -91,8 +95,34 @@ export function registerRemoteStatusUi(
     locale: NS,
     inject: (sessionId: SessionId) => ({
       status: getRemoteStatusStore(),
-      setComposerBlock: (reason: string | undefined) => {
-        composerBlocksOf(ctx)?.set(sessionId, reason === undefined ? undefined : { reason })
+      supportsComposerBanner: () => composerBlocksOf(ctx)?.supportsBanner === true,
+      holdComposerBlock: (reason: string, allowOfflineStaging?: true) => {
+        const registry = composerBlocksOf(ctx)
+        if (registry === undefined) return
+        registry.set(sessionId, {
+          reason,
+          ...(allowOfflineStaging === true ? { allowOfflineStaging } : {}),
+          ...(registry.supportsBanner === true ? { presentation: 'banner' } : {}),
+        })
+
+        // Several mounted composers can observe the same session. Clear its
+        // shared block only after the last occurrence releases it.
+        let holders = blockHolders.get(registry)
+        if (holders === undefined) {
+          holders = new Map()
+          blockHolders.set(registry, holders)
+        }
+        const sessions = holders
+        sessions.set(sessionId, (sessions.get(sessionId) ?? 0) + 1)
+        return () => {
+          const count = sessions.get(sessionId) ?? 0
+          if (count > 1) {
+            sessions.set(sessionId, count - 1)
+          } else {
+            sessions.delete(sessionId)
+            registry.set(sessionId, undefined)
+          }
+        }
       },
     }),
   }, banner))

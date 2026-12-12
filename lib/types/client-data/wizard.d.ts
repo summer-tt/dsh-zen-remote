@@ -274,6 +274,14 @@ export interface PeerWizardLights {
     admission: LightState;
     discovery: LightState;
 }
+/**
+ * Derive the peer node's three lights off the peer status facts: identity is
+ * green once the engine reports a node id (red on `identity-error`, amber
+ * otherwise while the engine is not wired); admission maps the gateway state
+ * (green `authorized`, amber `pending-approval` / `connecting` / `offline` /
+ * unconfigured, red `mismatch` / `revoked` / `paused` / `replaced` / `identity-error`);
+ * discovery follows {@link derivePeerDiscoveryLight}.
+ */
 export declare function derivePeerWizardLights(input: {
     identityReady: boolean;
     gatewayState: string;

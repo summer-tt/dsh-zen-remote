@@ -76,15 +76,27 @@ const sameOrigin = (port) => ({ origin: `http://127.0.0.1:${port}` })
 
 let wizardServer
 let wizardPort
+let wizardHome
+const savedHome = process.env.DSH_HOME
 
 before(async () => {
+  wizardHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-wizard-test-'))
+  process.env.DSH_HOME = wizardHome
   wizard = await import(WIZARD_URL)
   admin = await import(ADMIN_URL)
   index = await import(INDEX_URL)
   ;({ server: wizardServer, port: wizardPort } = await serve(wizard.createWizardHandler(wizardOptions())))
 })
 
-after(() => new Promise((resolve) => wizardServer.close(resolve)))
+after(async () => {
+  try {
+    if (wizardServer !== undefined) await new Promise(resolve => wizardServer.close(resolve))
+  } finally {
+    if (savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = savedHome
+    if (wizardHome !== undefined) fs.rmSync(wizardHome, { recursive: true, force: true })
+  }
+})
 
 test('GET status answers the sanitized projection from live config + runtime', async () => {
   const readsBefore = configReads

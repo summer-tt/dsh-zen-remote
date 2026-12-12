@@ -366,17 +366,23 @@ sudo cloudflared service install      # 通了再装成常驻服务
 | `/v1/upload` | POST | 远程会话的**非图片附件**上传：请求体是原始字节流（不是 JSON）；查询串按允许清单规范化重建——只保留 `sessionId`（恰好一次、过共享表，未共享 403）与 `name`（至多一次）；上限 500 MiB，`Content-Length` 预检加流式计数双保险，超限 413（先回拒绝再排空尾部字节）；每设备并发 8（超出 429）；随后与 `/v1/http` 一样**进程内**交给宿主 `/api` 共享 handler——上传回执落进的会话与之后 `session/prompt` 解析附件引用的会话是同一个 |
 | `/v1/unshare` | POST | 子客户端主动关闭某会话的远程（只认共享表内的会话） |
 
+每台 Host 从本机 `serverIcon` 配置读取图标，缺省时使用 `server`。已配对客户端和 virtual peer 都通过认证后的 `/v1/handshake` 读取 `serverIcon`，在线连接通过 `/v1/stream` 心跳和定期握手刷新图标。客户端从 `/_dsh/zen-remote/client/remote-status` 获得本机的 `localServerIcon` 和各远端的 `servers[hostId].serverIcon`。对于旧版 Host，远端状态可以省略 `serverIcon`。
+
 **协商式传输压缩、纯内存会话缓存与自动预热**：
 
 - **协商式 gzip 压缩**：客户端在 `/v1/invoke`、`/v1/session-snapshot` 与 `/v1/stream` 附带 `x-zr-accept-encoding: gzip`（不使用标准 `Content-Encoding: gzip`，以兼容自建节点虚端口流式直读并避免反代重压缩缓冲）。服务端对状态 `200` 且原始 UTF-8 ≥ 1024 字节的 JSON 响应在压缩体积严格更小时改写头 `x-zr-content-encoding: gzip`（配 `application/octet-stream` 与 `nosniff`）；在 `/v1/stream` 的串行 `writeChain` 队列内部对非尾单帧大 JSON（≥ 1024 字节且压缩更小）封装为 `{"type":"gz","b64":"…"}` 单行写出以严格保证 FIFO 顺序。客户端解压强制施加 `64 MiB` 单帧/单响应输出上限（`gunzip` `maxOutputLength` 与 `streamLines` 单行上限一致），超限或损坏立即拒绝。
 - **纯内存缓存与双层 LRU**：子客户端与节点端在内存中维护受四级预算约束的会话历史缓存（不落盘）——全进程总上限 **`64 MiB`**（其中 `session/page` 不可变历史页独立上限 **`16 MiB` / `128` 页**）、单设备快照上限 **`24 MiB` / `32` 会话**、单会话快照准入上限 **`8 MiB`**（超出直接旁路）、单会话流式追加保留上限 `600` 条并按 `turn/start`（兼顾 `sourceEventSeqs`）整轮裁头。淘汰时先逐最久未使用的 `prewarmed` 条目，再逐 `visited`（用户打开过）条目；切换命中缓存的远程会话时先以缓存首帧秒开，后台携带 `knownCursor` 按 `unchanged`、`delta` 或一次性 `2,000 ms` 原子交接槽无感追平并平移 `assistantStream.revision`。
-- **冷安全后台预热与即时清存**：在线设备在无前台请求时按 `updatedAt` 降序、每设备 `concurrency = 1` 后台冷安全预热最近 **Top `16`** 个根会话（跳过 `subagent`）；任意前台 RPC 或未首帧流到达立即 `abort()` 在途预热，全部前台请求完成后等待 `300 ms` 空闲防抖窗再恢复；`session/control` 水印推进或 `api-session/status` `running: true → false` 触发低优先级增量刷新。收到 `unshared`/`not-shared`、`workspace/follow` 会话消失、`unpaired`/`revoked`、节点移除或插件卸载时即时清除对应内存缓存；设备离线超过 `30 分钟` 自动回收。
+- **冷安全后台预热与即时清存**：在线设备在无前台请求时按 `updatedAt` 降序、每设备 `concurrency = 1` 后台冷安全预热最近 **Top `16`** 个根会话（跳过 `subagent`）；任意前台 RPC 或未首帧流到达立即 `abort()` 在途预热，全部前台请求完成后等待 `300 ms` 空闲防抖窗再恢复；`session/control` 水印推进或 `api-session/status` `running: true → false` 触发低优先级增量刷新。收到 `unshared`/`not-shared`、`workspace/follow` 会话消失、`unpaired`/`revoked`、节点移除或插件卸载时即时清除对应内存缓存。设备断线期间，历史缓存继续受容量预算约束。
 
-**允许清单里的方法**（其余一律 `forbidden-method`）：会话读写（`session/follow`、`session/page`、`session/prompt`、`session/cancel`、`session/rename`、`session/selectModel`、`session/updateQueue`、`session/attachment`、`session/projections`）、已读/未读状态同步（`sessionStatus/mark`，以及全局流 `sessionStatus/follow`）、新建与分叉（`session/create`、`session/fork`，结果自动共享）、子智能体（`subagents/prompt`、`subagents/selectModelByUser`、`subagents/interruptByParent`（0.2.2-rc.1，按父+子会话判定）、`subagents/interruptByUser`（0.2.2-rc.2 起，仅按子会话判定））、附件与 @ 引用（`fileUploads/upload`、`fileReferences/list`、`sessionReferenceResolver/candidates`）、面板长尾（`goals/*` 七个、`commands/list|execute`、`agentPresets/list|read|select`、`sessionFeedback/record`、`agentTeams/setEnabled`、`userQuestions/answer|attachWait`、`actionCards/act`、`pluginRecommendations/describe`、`toolResults/watch`）、Forge 面板（`forgePanel/*` 37 个会话级方法，含 `forgePanel/follow|changesLens` 流与 `forgePanel/branches|diffBases|worktreeBases|localWrite|setAutoMerge|revisit|reviewStage|…` 读写；全局工作台 `forgePanel/review*` 与 `forgePanel/extensions` 保持不中转）、文件树与预览（`workspaceFiles/list|changes|read|readBytes|stat|search`，以及 `officeToPdf/render` 与 0.2.2-rc.2 的 `officeKit/render`）、终端（`terminal/*`，含 0.2.2-rc.2 的 `terminal/attach|watch`）、任务（`job/list|follow|kill`）、`skills/list`、消息反馈（`messageFeedback/*`）、`schedule/list`、工作区会话操作（`workspace/pinSession|unpinSession|archiveSession|unarchiveSession|insertSessionBefore`）、以及七个全局读：`session/control` 流、`session/list`、`workspace/follow` 流、`forgePanel/changeRequestStates` 流、`sessionStatus/follow` 流、`session/search`、`session/modelCatalog` 与受零共享隐私门禁约束的 `agentPresets/list|read`。`session/control`、`session/list`、`workspace/follow`、`session/search`、`forgePanel/changeRequestStates` 与 `sessionStatus/follow` 不带会话参数，安全靠**输出过滤**：每一帧/每一行/每张 PR 状态/每条已读记录只按共享表（`forgePanel/changeRequestStates` 按已共享会话的未忽略 `forgeChangeRequests` PR URL 绑定）放行，未共享会话的内容到不了客户端；`session/list` 结果行里指向不可访问会话的 `parentSessionId` 字段也会被删掉（行的其余部分照常透传）。`session/modelCatalog` 同样无参数、全局只读——服务端会把结果里的 `failures` 数组清空。`agentPresets/list|read` 在主服务端没有任何已共享会话时受零共享隐私门禁保护（`list` 返回空预设数组、`read` 返回 `403 not-shared`）；**一旦共享任意一个会话**，这道门即完全打开：已配对设备可以读取全机预设名册（自定义预设的名称、描述与失效原因），并按预设 id 读取任意预设的完整 YAML 文档（内容含系统提示词与子插件清单）——不存在逐预设或按共享会话归属的过滤，共享会话即视为同意开放全部预设资料。`sessionReferenceResolver/candidates`（@ 引用候选）同样走行级输出过滤，只放行已共享会话的行。审批/提问事件经 `$zr/events` 订阅转发，逐事件按 `agentId` 判定可达性；已共享会话（含其子会话）的 5 条会话级 emit（`api-session/status`、`api-session/activity`、`api-session/error`、`agent-preset/selected`、`goal/activation-changed`）也经同一条订阅按会话可达性过滤并转发，其余全局 emit 一律丢弃。
+**允许清单里的方法**（其余一律 `forbidden-method`）：会话读写（`session/follow`、`session/page`、`session/prompt`、`session/cancel`、`session/rename`、`session/selectModel`、`session/updateQueue`、`session/updateQueueCompatible`、`session/promptQueueEdit`、`session/attachment`、`session/projections`；后两个是队列兼容协议的私有 relay 方法，仅在握手协商到 `queueActionsVersion: 2` 时可用，服务端分别映射到宿主的 `updateQueueAdvanced` / `prompt`，旧版 relay 方法白名单会拒绝新版请求）、已读/未读状态同步（`sessionStatus/mark`，以及全局流 `sessionStatus/follow`）、新建与分叉（`session/create`、`session/fork`，结果自动共享）、子智能体（`subagents/prompt`、`subagents/interruptByParent`（0.2.2-rc.1，按父+子会话判定）、`subagents/interruptByUser`（0.2.2-rc.2 起，仅按子会话判定））、附件与 @ 引用（`fileUploads/upload`、`fileReferences/list`、`sessionReferenceResolver/candidates`）、面板长尾（`goals/*` 七个、`commands/list|execute`、异步压缩（`zenRemote/submitCompact|compactStatus|cancelCompact`，按 `agentId` 过共享表，仅在 Host 报告 `supportsAsyncCompact` 时受理）、`agentPresets/list|read|select`、`sessionFeedback/record`、`agentTeams/setEnabled`、`userQuestions/answer|attachWait`、`actionCards/act`、`pluginRecommendations/describe`、`toolResults/watch`）、Forge 面板（`forgePanel/*` 35 个会话级方法，含 `forgePanel/follow|changesLens` 流与 `forgePanel/branches|diffBases|worktreeBases|localWrite|setAutoMerge|revisit|reviewStage|…` 读写；全局工作台 `forgePanel/review*` 与 `forgePanel/extensions` 保持不中转）、文件树与预览（`workspaceFiles/list|changes|read|readBytes|stat|search`，以及 `officeToPdf/render` 与 0.2.2-rc.2 的 `officeKit/render`）、终端（`terminal/*`，含 0.2.2-rc.2 的 `terminal/attach|watch`）、任务（`job/list|follow|kill`）、`skills/list`、消息反馈（`messageFeedback/*`）、`schedule/list`、工作区会话操作（`workspace/pinSession|unpinSession|archiveSession|unarchiveSession|insertSessionBefore`）、以及七个全局读：`session/control` 流、`session/list`、`workspace/follow` 流、`forgePanel/changeRequestStates` 流、`sessionStatus/follow` 流、`session/search`、`session/modelCatalog` 与受零共享隐私门禁约束的 `agentPresets/list|read`。`session/control`、`session/list`、`workspace/follow`、`session/search`、`forgePanel/changeRequestStates` 与 `sessionStatus/follow` 不带会话参数，安全靠**输出过滤**：每一帧/每一行/每张 PR 状态/每条已读记录只按共享表（`forgePanel/changeRequestStates` 按已共享会话的未忽略 `forgeChangeRequests` PR URL 绑定）放行，未共享会话的内容到不了客户端；`session/list` 结果行里指向不可访问会话的 `parentSessionId` 字段也会被删掉（行的其余部分照常透传）。`session/modelCatalog` 同样无参数、全局只读——服务端会把结果里的 `failures` 数组清空。`agentPresets/list|read` 在主服务端没有任何已共享会话时受零共享隐私门禁保护（`list` 返回空预设数组、`read` 返回 `403 not-shared`）；**一旦共享任意一个会话**，这道门即完全打开：已配对设备可以读取全机预设名册（自定义预设的名称、描述与失效原因），并按预设 id 读取任意预设的完整 YAML 文档（内容含系统提示词与子插件清单）——不存在逐预设或按共享会话归属的过滤，共享会话即视为同意开放全部预设资料。`sessionReferenceResolver/candidates`（@ 引用候选）同样走行级输出过滤，只放行已共享会话的行。审批/提问事件经 `$zr/events` 订阅转发，逐事件按 `agentId` 判定可达性；已共享会话（含其子会话）的 5 条会话级 emit（`api-session/status`、`api-session/activity`、`api-session/error`、`agent-preset/selected`、`goal/activation-changed`）也经同一条订阅按会话可达性过滤并转发，其余全局 emit 一律丢弃。
+
+子会话切换模型使用 `subagents/selectModelByUser`，校验目标子会话的共享权限。
 
 `/v1/http` 那条路由是另一张按**路由名**登记的允许清单（不是方法表的一部分），纪律相同：表外路由一律 404，登记的路由只按声明的会话参数判定；子客户端一侧的对应入口是 `GET /_dsh/zen-remote/client/http/<route>`——浏览器 fetch 包装拦下的 `/api/changes.*` 虚拟 id 请求改道到这里，还原原始 id 后经中继转发，上游 Content-Type 只认 JSON，其余一律降级为 `text/plain` + `nosniff`。
 
 `/v1/upload` 这条路由的起点在**子客户端本机**：DSH 的非图片附件上传走 Web Worker 里发出的请求，`window.fetch` 包装与 typert 拦截都够不到它，所以插件在子客户端本机后台包装宿主连接服务 `fetchRoutes` 表里的上传路由（`/api/session/uploadFileBinary`）把请求接住——带虚拟会话 id 的上传经中继流式转到服务端（本机 id 的上传原样放行、请求体一个字节不碰），超上限在子客户端本地直接拒，慢链路受客户端侧 300 秒超时约束且上传的超时与传输失败不改连接状态。本地失败也按宿主自己的「200 + 失败信封」格式回给界面，中文错误文案直接落在附件卡片上。导出（`/api/session.export`）是同一次包装的另一项：虚拟 id 的导出请求后台直接 403 `remote-unsupported`（界面里菜单项也已隐藏）。
+
+支持新建远程会话的 Host 允许已认证的配对设备通过 `session/draftAgentPresets` 获取可选 Agent 预设，即使当前没有共享会话。接口只返回可用预设的 ID、显示名称、描述和默认标记。预设 YAML 仍由 `agentPresets/read` 提供，并遵循既有会话共享规则。
 
 **安全边界**：
 
@@ -485,6 +491,12 @@ zr-net://<host>[:port]/<networkId>[?tls=0|1][#<joinKey>]
 - 链接在网关 Web 控制台生成；解析实现见 `src/peer/crypto.ts` 的 `parseInviteUri`。
 - CLI 入网：`npx dsh-zen-remote setup`（未显式传 `--lang` / `ZEN_REMOTE_LANG` 时先交互选语言，TTY 下支持方向键操作；`--role peer` 默认提供 OAuth 浏览器 / SSH 设备码 + 终端二维码登录、选网/建网与边缘节点延迟探测，或切换 `zr-net://` 邀请链接），或 `dsh-zen-remote peer join --oauth` / `--oauth-browser` / `--oauth-device`（支持 `--network <id>` 与 `--relay <id|auto>`） / `<uri>`；`peer status` 查看本机 nodeId、准入状态与网内设备的连接路径；`peer trust <nodeId>` 在身份变更拦截后显式信任新身份；`peer leave` 退网。
 
+### 同一节点的连接替换
+
+同一虚拟网络内，网关只保留同一 `nodeId` 的一条连接。新连接接替后，旧实例进入 `replaced` 状态，卸载远端设备并停止自动重连。入网凭据和本地已信任的对端公钥仍保存在磁盘上，下一次启动可以直接使用保存的配置。若管理员随后移除该成员，网关会拒绝凭旧配置重新接入，收到撤销的实例会清除入网凭据。
+
+节点端识别既有网关发送的 `denied` 原因 `replaced by a new connection`，也识别带同一原因的 WebSocket 关闭码 `1008`。修复可随节点端升级生效。
+
 ### 连接路径优先级
 
 每对网内节点之间按此优先级选路：
@@ -523,6 +535,14 @@ zr-net://<host>[:port]/<networkId>[?tls=0|1][#<joinKey>]
 - 缓冲预算限制的是在途/排队数据，不是文件总大小，大响应和上传以分段流水线传输。持续有进展的长传输以及没有未确认数据的安静会话不按总时长关闭；有未确认数据且连续无进展达到传输期限（默认 30 秒）时，流明确失败并释放资源。
 - 极端的非连续流 ID 会消耗永久终止记录的区间预算。若保护预算耗尽，节点保留既有活跃流、明确拒绝创建新流，需要重新入网建立新会话；不会丢弃防重放记录来强行恢复。正常连续 ID 会合并记录，不会每完成一个请求就消耗一个永久区间。
 - 网关账户禁用的修复需要同时更新独立的 `gateway-server` 服务；仅更新桌面插件不会替换已部署网关的认证逻辑。
+
+### 宿主插件的会话 RPC
+
+`ctx.zenRemote.agentSessions` 提供 `register(handler)`、`invoke(peerNodeId, operation, payload, signal?)`、`peers()` 和 `identity()`。两台主机通过 `peer` 模式传输 `create`、`send`、`delivery` 和 `list` 请求。`register` 返回注销函数，`invoke` 直接返回接收端 handler 的 JSON 对象。连接不可用、取消和其他传输失败通过带 `code` 的 `Error` 返回。
+
+接收端 handler 获得 `peerNodeId`、`peerFingerprint`、`operation` 和 `payload`。身份来自已通过密码学认证的 mux 会话。`peerFingerprint` 是 Ed25519 原始公钥的完整 SHA-256，采用 64 个小写十六进制字符表示。业务插件负责操作授权，应绑定完整指纹。`peers()` 提供已完成认证的节点及其可用状态。普通网关 HTTP 和桌面中继请求无法调用该 handler。会话 RPC 的请求和响应各限 1 MiB，单次调用限 30 秒。
+
+在节点本机运行 `dsh-zen-remote peer status --json`，从 `peers[].peerFingerprint` 读取已认证对端的完整指纹。节点仅在公告中出现或身份校验失败时，状态行没有该字段。
 
 ### 安全模型与零知识边界
 

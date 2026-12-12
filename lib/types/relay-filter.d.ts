@@ -23,6 +23,15 @@
  * `projection`) come back unchanged.
  */
 export type Accessibility = (sessionId: string) => boolean;
+/** Project the Host's selectable presets to the fields used by a new-session draft. */
+export declare function filterDraftAgentPresets(value: unknown): {
+    presets: {
+        description?: string | undefined;
+        name?: string | undefined;
+        id: string;
+        isDefault: boolean;
+    }[];
+};
 export declare function filterWorkspaceFrame(frame: unknown, isAccessible: Accessibility): Record<string, unknown> | null;
 /**
  * Filter one `session/control` frame. Exactly two frame types exist:
@@ -85,6 +94,8 @@ export interface ForgeStatesState {
     onShareChange(isAccessible: Accessibility): Record<string, unknown>[];
 }
 export declare function createForgeStatesState(): ForgeStatesState;
+/** Filter mutation results containing a `WorkspaceValue` (`{ workspace }`)
+ * so `workspace.sessionIds` never reveals unshared session ids on the wire. */
 export declare function filterWorkspaceValueResult(value: unknown, isAccessible: Accessibility): unknown;
 export declare function filterSessionSearchResult(value: unknown, isAccessible: Accessibility): unknown;
 export interface SessionReadState extends Record<string, unknown> {

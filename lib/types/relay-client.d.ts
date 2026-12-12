@@ -45,6 +45,7 @@
  * notification channel the state changes use.
  */
 import type { RelayCompatVerdict } from './fingerprint.js';
+import { type SelectableHostIcon } from './host-icons.js';
 import type { ServerPluginEntry } from './plugin-bridge.js';
 /**
  * The budget one upload round-trip gets (PC-05): the size-backed budget
@@ -92,8 +93,20 @@ export interface RelayHandshake {
     relayProtocol: number;
     serverId: string;
     serverName: string;
+    serverIcon?: SelectableHostIcon;
     dshVersion: string;
     fingerprints: Record<string, string>;
+    /** The target can create a Session and accept the initial message in one operation. */
+    supportsCreateDraft?: true;
+    supportsCreateDraftImages?: true;
+    supportsDraftSessionReferences?: true;
+    supportsDraftModelControls?: true;
+    supportsDraftPermissions?: true;
+    supportsWorkspaceAdd?: true;
+    supportsVerifiedHistoryWindow?: true;
+    supportsExpectedPromptTurn?: true;
+    queueActionsVersion?: 2;
+    supportsAsyncCompact?: true;
     /**
      * The SERVER's record of THIS device's name (T59) — what the pairing
      * registered and renames have since made of it. `undefined` from an older
@@ -184,6 +197,10 @@ export interface RelayClient {
      * cached "online" verdict from outliving the credentials it was earned
      * with. */
     readonly lastHandshakeDigest: string | undefined;
+    /** Opaque identity of the current credentials after an authenticated handshake, including during reconnect. */
+    readonly authenticatedCredentialsIdentity: object | undefined;
+    /** Identity usable for an online history admission attempt. */
+    readonly historyAdmissionIdentity: object | undefined;
     /** Epoch ms of the next automatic reconnect, or null while none is
      * scheduled (connected, attempting, or in a state that never reconnects).
      * Rendered by the settings page as "离线，将于 N 秒后重试". */
@@ -220,6 +237,10 @@ export interface RelayClient {
      * ladder (the settings page's 立即重连). Answers whether an attempt was
      * started — the reconnect route turns a false into a 409. */
     reconnect(): boolean;
+    /** Park an authorized peer until the engine confirms a new path. */
+    disconnect(): void;
+    /** Handshake again after the engine authenticates the returning peer. */
+    resume(): void;
     /** ONE lightweight authenticated health probe
      * (`GET /ping`). Never changes `state`; de-duplicated while in flight;
      * resolves false on any refusal. NOT a poller — call it on a real signal. */
@@ -240,7 +261,7 @@ export interface RelayClient {
     stop(): void;
     /** One invoke round-trip; resolves with the unwrapped `value`, throws
      * RelayError otherwise. A caller abort surfaces as `RelayError('aborted')`. */
-    invoke(namespace: string, method: string, args: unknown, signal?: AbortSignal): Promise<unknown>;
+    invoke(namespace: string, method: string, args: unknown, signal?: AbortSignal, historyEventLeg?: string, historyShareEpoch?: string): Promise<unknown>;
     /** Close one session's remote access on the SERVER (T34): the original
      * (non-virtual) session id rides `POST relay/v1/unshare`, the server
      * unshares it with reason `'client'`. Resolves on the success envelope;
@@ -384,6 +405,11 @@ export interface RelayStreamOptions {
         frameOverheadBytes: number;
     };
     knownCursor?: number;
+    /** Server-issued identifier for the authenticated history event stream. */
+    historyEventLeg?: string;
+    /** Opt in to relay-internal readiness and share revocations on `$zr/events`. */
+    historyEvents?: true;
+    /** Optional per-stream override for the pre-first-frame timeout (used in tests). */
     firstFrameTimeoutMs?: number;
 }
 export interface SessionSnapshotRequest {

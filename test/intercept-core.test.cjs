@@ -185,6 +185,30 @@ test('a shape refusal installs nothing (wiring)', async () => {
   assert.ok(status.intercept.shape.reasons.length > 0)
 })
 
+test('client activation reconnects existing browser streams after the interceptor passes its probe', async (t) => {
+  const { apply } = await import(INDEX_URL)
+  const gateway = new Alpha3TypertGateway()
+  const peer = { principal: { kind: 'owner' }, interactions: 'answer', signal: new AbortController().signal }
+  const reconnected = []
+  gateway.reconnectBrowserStreams = function () {
+    assert.equal(this, gateway)
+    reconnected.push(this.streamCalls.at(-1)?.endpoint)
+  }
+  const wired = makeWiringCtx({
+    connection: { createPeer: () => peer },
+    typertGateway: { [symbols.original]: gateway },
+  })
+  t.after(() => { for (const dispose of wired.effects) dispose() })
+  apply(wired.ctx, { role: 'client' })
+  assert.deepEqual(reconnected, [], 'the browser stays connected while the probe is pending')
+  const deadline = Date.now() + 2_000
+  while (!wired.infos.some((args) => String(args[0]).includes('self-check passed'))) {
+    if (Date.now() > deadline) assert.fail('the interceptor did not pass self-check')
+    await flushAsync()
+  }
+  assert.deepEqual(reconnected, ['workspace/follow'])
+})
+
 test('issue #53: the intercept waits for the connection service — absent means no install, present means install + self-check pass', async () => {
   const { apply } = await import(INDEX_URL)
   const gateway = new Alpha3TypertGateway()
@@ -239,6 +263,20 @@ test('a call without virtual ids reaches the original method untouched', async (
   assert.deepEqual(envelope, { ok: true, value: { endpoint: 'session/rename' } })
   assert.equal(handle.wrappedCalls().dispatchRpc, 1, 'the wrap was entered')
   handle.uninstall()
+})
+
+test('advanced queue for a native session uses the local gateway without a relay epoch', async (t) => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const { handle } = install(gateway, relay)
+  t.after(() => handle.uninstall())
+  const endpoint = 'session/updateQueueAdvanced'
+  const action = { kind: 'transferEdit', transferId: '2ca2b35d-3da5-49d2-a2b6-1a337a17cb06', expectedQueueRevision: 1 }
+  const payload = { args: { request: { sessionId: LOCAL_ID, itemId: 'item', action } } }
+  const result = await gateway.rpcBridge(endpoint, payload, undefined, gateway.operatorPeer())
+  assert.deepEqual(result, { ok: true, value: { endpoint } })
+  assert.equal(gateway.rpcCalls[0].payload, payload)
+  assert.deepEqual(relay.invokes, [])
 })
 
 test('a non-global stream without virtual ids passes through verbatim, uplink included', async () => {
@@ -565,7 +603,9 @@ test('CLIENT_METHOD_FIELDS and OPTIONAL_CLIENT_METHOD_FIELDS match RELAY_METHODS
     }
   }
   assert.ok(Object.keys(serverTable).length >= 20, `the regex still finds the server table (${Object.keys(serverTable).length} entries)`)
-  assert.deepEqual(CLIENT_METHOD_FIELDS, serverTable)
+  const { 'session/promptQueueEdit': queueEditPrompt, 'session/updateQueueCompatible': compatibleQueue, ...ordinaryEndpoints } = serverTable
+  assert.deepEqual(queueEditPrompt, CLIENT_METHOD_FIELDS['session/prompt'])
+  assert.deepEqual(CLIENT_METHOD_FIELDS, { ...ordinaryEndpoints, 'session/updateQueueAdvanced': compatibleQueue })
   assert.deepEqual(OPTIONAL_CLIENT_METHOD_FIELDS, serverOptionalTable)
   assert.deepEqual(serverOptionalTable['subagents/prompt'], ['request.parentSessionId'])
   assert.deepEqual(serverOptionalTable['workspace/insertSessionBefore'], ['request.beforeSessionId'])
@@ -2131,7 +2171,20 @@ test('API-6: workspace/insertSessionBefore rejects mixed local/remote ids and vi
   })
   assert.equal(ok.value.workspace.workspaceId, wsVirtual)
   assert.equal(ok.value.workspace.title, '测试服务器 · 工作区')
+  assert.equal(ok.value.workspace.originalTitle, '工作区')
+  assert.equal(ok.value.workspace.statusLabel, undefined)
   assert.deepEqual(ok.value.workspace.sessionIds, [toVirtual(SERVER_ID, 's-1'), beforeVirtual])
+
+  relay.compat = { different: ['workspace'] }
+  const mismatched = await gateway.rpcBridge(
+    'workspace/insertSessionBefore',
+    { args: { request: { workspaceId: wsVirtual, sessionId: VIRTUAL_ID, beforeSessionId: beforeVirtual } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(mismatched.ok, true)
+  assert.equal(mismatched.value.workspace.title, '测试服务器 · 工作区（版本有差异）')
+  assert.equal(mismatched.value.workspace.statusLabel, '版本有差异')
   handle.uninstall()
 })
 
@@ -2236,8 +2289,8 @@ test('API-6: session/search & agentPresets/* merge across local and remote, prot
     value: {
       presets: [
         { id: 'standard', isDefault: true },
-        { id: toVirtual(SERVER_ID, 'ptc'), name: '[测试服务器] PTC 模式', isDefault: false },
-        { id: toVirtual(SERVER_ID, 'custom'), name: '[测试服务器] 代码审查', isDefault: false },
+        { id: toVirtual(SERVER_ID, 'ptc'), name: '[测试服务器] PTC 模式', currentSessionName: 'PTC 模式', isDefault: false },
+        { id: toVirtual(SERVER_ID, 'custom'), name: '[测试服务器] 代码审查', currentSessionName: '代码审查', isDefault: false },
       ],
     },
   })

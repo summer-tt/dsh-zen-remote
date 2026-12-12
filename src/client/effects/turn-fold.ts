@@ -179,9 +179,33 @@ function groupsOf(flow: Element): readonly Group[] {
   return groups
 }
 
-export function installTurnFold(ctx: ClientContext): void {
+/**
+ * S8 — collapse a turn's process into one summary row (< 768px by default;
+ * every width when the plugin row sets `config.turnFoldDesktop` or a browser
+ * opts itself in via `?mobile-nav-turn-fold=1`).
+ *
+ * Route taken: DOM marking, not the `conversation.chat.node` keyed slot.
+ * That slot dispatches on node kind and a second registration at a key
+ * SHADOWS the official renderer (dsh-client-ui-slots index.d.ts:542 — the
+ * cell's lowest-priority live entry renders, there is no wrapping form and
+ * no `children` handle to the shadowed component). Taking `tool-call` would
+ * mean re-implementing every tool's presentation, its `t` seat comes from
+ * the entry's own declared locale namespace and its services from the
+ * registrant's own inject face — neither is reachable from here — and the
+ * registration is global, so the desktop no-op would be gone too.
+ *
+ * The DOM route needs no class names: ChatNodeSeat stamps every row with
+ * `data-chat-flow-kind` / `data-chat-flow-key` (lib/client.js:5228) and
+ * ReasoningRow stamps `data-variant="think"` — turn grouping is pure
+ * structure (the run of rows following one `user` row), never text.
+ *
+ * ponytail: one rAF-coalesced full rescan per DOM mutation batch, O(rows).
+ * If a very long session ever makes streaming feel heavy, narrow the
+ * observer to the flow column's own childList and diff instead.
+ */
+export function installTurnFold(ctx: ClientContext, desktopOnly = false): void {
   ctx.effect(() => {
-    const narrow = window.matchMedia(PHONE_QUERY)
+    const narrow = desktopOnly ? undefined : window.matchMedia(PHONE_QUERY)
     const t = ctx.locale.bind(NS)
     const expanded = new Set<string>()
     let observer: MutationObserver | null = null
@@ -342,12 +366,15 @@ export function installTurnFold(ctx: ClientContext): void {
       if (desktop || disposed) return
       desktop = true
       document.documentElement.setAttribute(DESKTOP_ATTR, '')
-      narrow.removeEventListener('change', onChange)
+      narrow?.removeEventListener('change', onChange)
       attach()
     }
 
-    if (narrow.matches) attach()
-    narrow.addEventListener('change', onChange)
+    if (narrow?.matches) attach()
+    narrow?.addEventListener('change', onChange)
+    // Both switches are synchronous reads, so a returning reader folds before
+    // first paint. Not awaited before phone attach either — folding must not
+    // wait on a round-trip.
     if (desktopOptIn() || localStorage.getItem(DESKTOP_CACHE_KEY) === '1') enableDesktop()
     void desktopConfigured().then((on) => {
       if (on) { localStorage.setItem(DESKTOP_CACHE_KEY, '1'); enableDesktop() }
@@ -357,7 +384,7 @@ export function installTurnFold(ctx: ClientContext): void {
     return () => {
       disposed = true
       document.documentElement.removeAttribute(DESKTOP_ATTR)
-      narrow.removeEventListener('change', onChange)
+      narrow?.removeEventListener('change', onChange)
       stopLocale()
       detach()
     }

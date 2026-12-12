@@ -75,8 +75,8 @@ test('workspace/follow merges the two legs: local first, remote upserts + merged
   relay.streams[0].gate.push(REMOTE_BASELINE)
   const mergedRemote = await readSome(iterator, 5)
   assert.deepEqual(mergedRemote, [
-    { type: 'upsert', workspace: { ...REMOTE_BASELINE.value.items[0], workspaceId: toVirtual(SERVER_ID, 'w-1'), title: `主服务器 · 远端一`, sessionIds: [toVirtual(SERVER_ID, 'session-a'), toVirtual(SERVER_ID, 'session-b')] } },
-    { type: 'upsert', workspace: { ...REMOTE_BASELINE.value.items[1], workspaceId: toVirtual(SERVER_ID, 'w-2'), title: `主服务器 · 远端二`, sessionIds: [toVirtual(SERVER_ID, 'session-c')] } },
+    { type: 'upsert', workspace: { ...REMOTE_BASELINE.value.items[0], workspaceId: toVirtual(SERVER_ID, 'w-1'), title: `主服务器 · 远端一`, originalTitle: '远端一', sessionIds: [toVirtual(SERVER_ID, 'session-a'), toVirtual(SERVER_ID, 'session-b')] } },
+    { type: 'upsert', workspace: { ...REMOTE_BASELINE.value.items[1], workspaceId: toVirtual(SERVER_ID, 'w-2'), title: `主服务器 · 远端二`, originalTitle: '远端二', sessionIds: [toVirtual(SERVER_ID, 'session-c')] } },
     { type: 'order', workspaceIds: ['ws-local', toVirtual(SERVER_ID, 'w-1'), toVirtual(SERVER_ID, 'w-2')] },
     { type: 'archived', archivedSessionIds: [toVirtual(SERVER_ID, 'session-b')] },
     { type: 'pinned', pinnedSessionIds: [] },
@@ -337,8 +337,8 @@ test('a server RENAME (same serverId) re-upserts under the new title without reo
   relay.transition('online')
   const renamed = await readSome(iterator, 2)
   assert.deepEqual(renamed, [
-    { type: 'upsert', workspace: { ...REMOTE_BASELINE.value.items[0], workspaceId: toVirtual(SERVER_ID, 'w-1'), title: '改名的服务器 · 远端一', sessionIds: [toVirtual(SERVER_ID, 'session-a'), toVirtual(SERVER_ID, 'session-b')] } },
-    { type: 'upsert', workspace: { ...REMOTE_BASELINE.value.items[1], workspaceId: toVirtual(SERVER_ID, 'w-2'), title: '改名的服务器 · 远端二', sessionIds: [toVirtual(SERVER_ID, 'session-c')] } },
+    { type: 'upsert', workspace: { ...REMOTE_BASELINE.value.items[0], workspaceId: toVirtual(SERVER_ID, 'w-1'), title: '改名的服务器 · 远端一', originalTitle: '远端一', sessionIds: [toVirtual(SERVER_ID, 'session-a'), toVirtual(SERVER_ID, 'session-b')] } },
+    { type: 'upsert', workspace: { ...REMOTE_BASELINE.value.items[1], workspaceId: toVirtual(SERVER_ID, 'w-2'), title: '改名的服务器 · 远端二', originalTitle: '远端二', sessionIds: [toVirtual(SERVER_ID, 'session-c')] } },
   ])
   assert.equal(relay.streams.length, 1, 'no reopen for a rename')
   await flushAsync()
@@ -897,19 +897,11 @@ test('T63-fix: session/list answered offline at page load, then the relay serves
 
   // The relay comes up: the serving period opens, the sync fetches the list
   // and announces the row the UI is missing (after the catalog refresh the
-  // same transition emits). T75: the serving period runs a SECOND list pull
-  // — the status re-sync — ahead of the announce, so one status frame per
-  // row precedes the added frames (the row carries no `running`, so the
-  // snapshot reads false).
+  // same transition emits). Hydration must not emit an idle status event.
   relay.transition('online')
   await waitForStream(relay, 1)
-  const [refresh, status, added] = await readSome(iterator, 3)
+  const [refresh, added] = await readSome(iterator, 2)
   assert.deepEqual(refresh, { type: 'emit', event: 'llm/adapters-updated', args: [] })
-  assert.deepEqual(status, {
-    type: 'emit',
-    event: 'api-session/status',
-    args: [toVirtual(SERVER_ID, 'session-shared'), false],
-  })
   assert.deepEqual(added, {
     type: 'emit',
     event: 'api-session/added',
@@ -1460,10 +1452,6 @@ const T75_ROWS = [
   { sessionId: 'session-shared', updatedAt: 5, running: true },
   { sessionId: 'session-idle', updatedAt: 4, running: false },
 ]
-const T75_STATUS_FRAMES = [
-  { type: 'emit', event: 'api-session/status', args: [toVirtual(SERVER_ID, 'session-shared'), true] },
-  { type: 'emit', event: 'api-session/status', args: [toVirtual(SERVER_ID, 'session-idle'), false] },
-]
 
 function offlineRelayWithRows() {
   const relay = createControllableRelay()
@@ -1479,37 +1467,198 @@ function offlineRelayWithRows() {
   return relay
 }
 
-test('T75: a new serving period pushes one status frame per row, and every new period pushes again', async () => {
+test('T75: first serving period hydrates rows silently, reconnect delivers real changes', async () => {
   const relay = offlineRelayWithRows()
   const { iterator, localGate } = await openMergedEvents(relay)
   localGate.push(READY)
   await readSome(iterator, 1)
 
-  // The relay starts serving: the T52 catalog refresh leads, then the two
-  // syncs' synthesized emits — one status frame per row, value from the
-  // snapshot.
   relay.transition('online')
   await waitForStream(relay, 1)
-  const frames = await readSome(iterator, 5)
-  assert.deepEqual(frames[0], { type: 'emit', event: 'llm/adapters-updated', args: [] })
-  assert.deepEqual(
-    frames.filter((frame) => frame.event === 'api-session/status'),
-    T75_STATUS_FRAMES,
-  )
-  assert.equal(frames.filter((frame) => frame.event === 'api-session/added').length, 2, 'the T63 announce still runs beside the status sync')
+  const frames = await readSome(iterator, 3)
+  assert.deepEqual(frames.map(frame => frame.event), ['llm/adapters-updated', 'api-session/added', 'api-session/added'])
+  assert.deepEqual(frames.slice(1).map(frame => frame.args[0].running), [true, false])
 
-  // A SECOND serving period: the status frames are pushed again — the
-  // `announced` dedup gates only the row announcements, never the running
-  // flags — while the announced rows stay quiet.
+  // Only the running session completes during the outage. The idle row
+  // must stay quiet and the completed session must still reach the client.
+  relay.transition('offline')
+  relay.invokeValues['session/list'] = { items: T75_ROWS.map(row => ({ ...row, running: false })) }
+  relay.transition('online')
+  assert.deepEqual(await readSome(iterator, 2), [
+    { type: 'emit', event: 'llm/adapters-updated', args: [] },
+    { type: 'emit', event: 'api-session/status', args: [toVirtual(SERVER_ID, 'session-shared'), false] },
+  ])
+  localGate.push({ type: 'emit', event: 'test/sentinel', args: [] })
+  assert.equal((await readSome(iterator, 1))[0].event, 'test/sentinel')
+  await iterator.return?.(undefined)
+})
+
+test('T75: reconnect repairs missed activity and leaves unchanged or older timestamps alone', async () => {
+  const relay = offlineRelayWithRows()
+  const { iterator, localGate } = await openMergedEvents(relay)
+  localGate.push(READY)
+  await readSome(iterator, 1)
+  relay.transition('online')
+  await readSome(iterator, 3)
+
+  const id = toVirtual(SERVER_ID, 'session-shared')
+  const reconnect = async (updatedAt, count) => {
+    relay.transition('offline')
+    relay.invokeValues['session/list'] = { items: [{ ...T75_ROWS[0], updatedAt }, T75_ROWS[1]] }
+    relay.transition('online')
+    return readSome(iterator, count)
+  }
+  assert.deepEqual(await reconnect(20, 2), [
+    { type: 'emit', event: 'llm/adapters-updated', args: [] },
+    { type: 'emit', event: 'api-session/activity', args: [id, 20] },
+  ])
+  for (const time of [20, 5]) {
+    const [refresh] = await reconnect(time, 1)
+    assert.equal(refresh.event, 'llm/adapters-updated')
+    await new Promise(resolve => setImmediate(resolve))
+    localGate.push({ type: 'emit', event: 'test/sentinel', args: [] })
+    assert.equal((await readSome(iterator, 1))[0].event, 'test/sentinel')
+  }
+  await iterator.return?.(undefined)
+})
+
+test('reconnect refreshes the renamed session by ID without replaying the roster or running flags', async () => {
+  const relay = offlineRelayWithRows()
+  const hint = (title, seq) => ({ kind: 'cached', asOfSeq: seq, values: { title } })
+  const sharedTitle = hint('same name', 10)
+  relay.invokeValues['session/list'] = { items: T75_ROWS.map(row => ({ ...row, projections: sharedTitle })) }
+  const { iterator, localGate } = await openMergedEvents(relay)
+  localGate.push(READY)
+  await readSome(iterator, 1)
+  relay.transition('online')
+  await readSome(iterator, 3)
+
+  relay.transition('offline')
+  relay.invokeValues['session/list'] = { items: [
+    { ...T75_ROWS[0], projections: hint('BDF', 12) },
+    { ...T75_ROWS[1], projections: sharedTitle },
+  ] }
+  relay.transition('online')
+  const [refresh, changed] = await readSome(iterator, 2)
+  assert.equal(refresh.event, 'llm/adapters-updated')
+  assert.deepEqual(changed, { type: 'emit', event: 'api-session/title-refreshed', args: [
+    toVirtual(SERVER_ID, T75_ROWS[0].sessionId), hint('BDF', 12),
+  ] })
+  localGate.push({ type: 'emit', event: 'test/sentinel', args: [] })
+  assert.equal((await readSome(iterator, 1))[0].event, 'test/sentinel')
+  await iterator.return?.(undefined)
+})
+
+test('pooled reconnect refreshes a title only for the owning Host and session ID', async () => {
+  const first = offlineRelayWithRows()
+  const second = offlineRelayWithRows()
+  const entries = [
+    { serverId: SERVER_ID, displayName: 'First', client: first },
+    { serverId: '22222222', displayName: 'Second', client: second },
+  ]
+  second.handshakeInfo = { ...first.handshakeInfo, serverId: entries[1].serverId }
+  const oldTitle = { kind: 'sequenced', asOfSeq: 10, values: { title: 'Same name' } }
+  const newTitle = { kind: 'sequenced', asOfSeq: 12, values: { title: 'BDF' } }
+  for (const relay of [first, second]) relay.invokeValues['session/list'] = { items: [{ ...T75_ROWS[0], projections: oldTitle }] }
+  const pool = {
+    entries: () => entries,
+    getByServerId: id => entries.find(entry => entry.serverId === id),
+  }
+  const controller = new AbortController()
+  const { gateway, localGate } = createMergeGateway(controller.signal)
+  const handle = installIntercept({ raw: gateway, pool, getServerId: () => undefined })
+  const events = await gateway.wireTap('$events', { args: {} }, undefined, gateway.operatorPeer(), controller.signal, { signal: controller.signal })
+  const iterator = events[Symbol.asyncIterator]()
+  try {
+    localGate.push(READY)
+    await readSome(iterator, 1)
+    first.transition('online')
+    await readSome(iterator, 2)
+    second.transition('online')
+    await readSome(iterator, 2)
+    first.transition('offline')
+    first.invokeValues['session/list'] = { items: [{
+      ...T75_ROWS[0],
+      projections: { ...oldTitle, kind: 'cached' },
+      titleSnapshot: { title: 'BDF', asOfSeq: 12 },
+    }] }
+    first.transition('online')
+    const [refresh, changed] = await readSome(iterator, 2)
+    assert.equal(refresh.event, 'llm/adapters-updated')
+    assert.deepEqual(changed, { type: 'emit', event: 'api-session/title-refreshed', args: [
+      toVirtual(SERVER_ID, T75_ROWS[0].sessionId), newTitle,
+    ] })
+    localGate.push({ type: 'emit', event: 'test/sentinel', args: [] })
+    assert.equal((await readSome(iterator, 1))[0].event, 'test/sentinel')
+  } finally {
+    controller.abort()
+    await iterator.return?.(undefined)
+    handle.uninstall()
+  }
+})
+
+test('T75: a session absent from a complete reconnect list gets a fresh baseline when shared again', async () => {
+  const relay = offlineRelayWithRows()
+  const { iterator, localGate } = await openMergedEvents(relay)
+  localGate.push(READY)
+  await readSome(iterator, 1)
+  relay.transition('online')
+  await readSome(iterator, 3)
+
+  relay.transition('offline')
+  relay.invokeValues['session/list'] = { items: [T75_ROWS[1]] }
+  relay.transition('online')
+  const [removedRefresh, removed] = await readSome(iterator, 2)
+  assert.equal(removedRefresh.event, 'llm/adapters-updated')
+  assert.deepEqual(removed, { type: 'emit', event: 'api-session/removed', args: [toVirtual(SERVER_ID, 'session-shared')] })
+
+  relay.transition('offline')
+  relay.invokeValues['session/list'] = { items: T75_ROWS.map(row => ({ ...row, running: false })) }
+  relay.transition('online')
+  const [refresh, added] = await readSome(iterator, 2)
+  assert.equal(refresh.event, 'llm/adapters-updated')
+  assert.equal(added.event, 'api-session/added')
+  assert.equal(added.args[0].sessionId, toVirtual(SERVER_ID, 'session-shared'))
+  assert.equal(added.args[0].running, false)
+  await iterator.return?.(undefined)
+})
+
+test('T75: a reconnect snapshot corrects an older first summary without fabricating a completion', async () => {
+  const relay = offlineRelayWithRows()
+  const pending = []
+  const invoke = relay.invoke
+  relay.invoke = function (namespace, method, ...args) {
+    if (namespace === 'session' && method === 'list') {
+      return new Promise(resolve => { pending.push(resolve) })
+    }
+    return invoke.call(this, namespace, method, ...args)
+  }
+  const { iterator, localGate } = await openMergedEvents(relay)
+  localGate.push(READY)
+  await readSome(iterator, 1)
+  relay.transition('online')
+  await readSome(iterator, 1)
+  await waitUntil(() => pending.length === 2)
+  pending[0]({ items: T75_ROWS })
   relay.transition('offline')
   relay.transition('online')
-  const frames2 = await readSome(iterator, 3)
-  assert.deepEqual(frames2[0], { type: 'emit', event: 'llm/adapters-updated', args: [] })
-  assert.deepEqual(
-    frames2.filter((frame) => frame.event === 'api-session/status'),
-    T75_STATUS_FRAMES,
-  )
-  assert.equal(frames2.some((frame) => frame.event === 'api-session/added'), false, 'announced rows are not re-announced')
+  await readSome(iterator, 1)
+  await waitUntil(() => pending.length === 3)
+
+  // Discard the delayed first summary across reconnect. The new serving
+  // period pulls a new summary and still respects status arriving mid-pull.
+  pending[2]({ items: T75_ROWS.map(row => ({ ...row, running: true, updatedAt: 20 })) })
+  await flushAsync()
+  pending[1]({ items: T75_ROWS })
+  await waitUntil(() => pending.length === 4)
+  await waitForStream(relay, 1)
+  for (const row of T75_ROWS) relay.streams.at(-1).gate.push({ type: 'emit', event: 'api-session/status', args: [row.sessionId, true] })
+  await readSome(iterator, 2)
+  pending[3]({ items: T75_ROWS })
+  const added = await readSome(iterator, 2)
+  assert.deepEqual(added.map(frame => [frame.event, frame.args[0].running, frame.args[0].updatedAt]), [
+    ['api-session/added', true, 20], ['api-session/added', true, 20],
+  ])
   await iterator.return?.(undefined)
 })
 
@@ -1545,18 +1694,9 @@ test('T75: a real-time status frame that lands mid-fetch outranks the list snaps
   assert.deepEqual(live, { type: 'emit', event: 'api-session/status', args: [toVirtual(SERVER_ID, 'session-shared'), false] })
 
   releaseList()
-  // The snapshot lands: the live frame's session is NOT overwritten (no
-  // second status frame for it); the untouched row passes. The summary
-  // sync's announce rode the same gate and follows — and (PB-26a) because
-  // the live flip to idle predates the announce whose row still says
-  // running, a realigning status frame follows THAT row's added frame
-  // at once (the host's mergeSummary would otherwise re-mark it running
-  // from the stale snapshot). The idle row saw no live frame: added only.
-  const rest = await readSome(iterator, 1)
-  assert.deepEqual(rest, [{ type: 'emit', event: 'api-session/status', args: [toVirtual(SERVER_ID, 'session-idle'), false] }])
-  const added = await readSome(iterator, 3)
-  assert.deepEqual(added.map((frame) => frame.event), ['api-session/added', 'api-session/status', 'api-session/added'])
-  assert.deepEqual(added[1].args, [toVirtual(SERVER_ID, 'session-shared'), false], 'the realign carries the LIVE value, not the snapshot\'s')
+  const added = await readSome(iterator, 2)
+  assert.deepEqual(added.map(frame => frame.event), ['api-session/added', 'api-session/added'])
+  assert.equal(added[0].args[0].running, false, 'the initial row already carries the live value')
   await iterator.return?.(undefined)
 })
 
@@ -1577,12 +1717,8 @@ test('T75: the status sync obeys the local-ready gate — it defers until the UI
   localGate.push(READY)
   const ready = (await firstPull).value
   assert.deepEqual(ready, READY)
-  const frames = await readSome(iterator, 5)
-  assert.deepEqual(frames[0], { type: 'emit', event: 'llm/adapters-updated', args: [] })
-  assert.deepEqual(
-    frames.filter((frame) => frame.event === 'api-session/status'),
-    T75_STATUS_FRAMES,
-  )
+  const frames = await readSome(iterator, 3)
+  assert.deepEqual(frames.map(frame => frame.event), ['llm/adapters-updated', 'api-session/added', 'api-session/added'])
   await iterator.return?.(undefined)
 })
 
@@ -1614,7 +1750,7 @@ function onlineRelayWithHangingList(rows) {
   return { relay, release: () => release(), listCalls }
 }
 
-test('PB-26a: a real-time status for an UNANNOUNCED remote session (a sidechat child rides no workspace/follow frame) pulls session/list and announces the row; a flip during the pull is re-pushed right after the added frame', async () => {
+test('PB-26a: a real-time status for an UNANNOUNCED remote session (a sidechat child rides no workspace/follow frame) pulls session/list and announces the row; the added frame carries a flip that arrived during the pull', async () => {
   // The child's row as the server lists it AFTER the pull began: still
   // `running: true` from the snapshot's point of view.
   const { relay, release, listCalls } = onlineRelayWithHangingList([{ sessionId: 'session-side-1', updatedAt: 7, running: true }])
@@ -1641,13 +1777,11 @@ test('PB-26a: a real-time status for an UNANNOUNCED remote session (a sidechat c
   assert.deepEqual(liveFalse, { type: 'emit', event: 'api-session/status', args: [V_SIDE_1, false] })
   assert.equal(listCalls(), 1, 'no second pull while the first is in flight')
 
-  // The snapshot lands: the row is announced with the snapshot's stale
-  // `running: true` — and the latest LIVE value follows immediately, so the
-  // host's mergeSummary never leaves the row marked running.
+  // The initial row carries the latest live value without introducing a
+  // stale running flag between the completion and the corrected summary.
   release()
-  const [added, realigned] = await readSome(iterator, 2)
-  assert.deepEqual(added, { type: 'emit', event: 'api-session/added', args: [{ sessionId: V_SIDE_1, updatedAt: 7, running: true }] })
-  assert.deepEqual(realigned, { type: 'emit', event: 'api-session/status', args: [V_SIDE_1, false] })
+  const [added] = await readSome(iterator, 1)
+  assert.deepEqual(added, { type: 'emit', event: 'api-session/added', args: [{ sessionId: V_SIDE_1, updatedAt: 7, running: false }] })
 
   // The queued follow-up round pulls once more (its snapshot is fresh) and
   // announces nothing new; the stream stays otherwise silent.

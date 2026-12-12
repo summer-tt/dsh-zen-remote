@@ -148,7 +148,7 @@ Add the dependency to the profile's `package.json` (`~/.dsh/profiles/desktop` fo
 // ~/.dsh/profiles/desktop/package.json
 {
   "dependencies": {
-    "dsh-zen-remote": "^3.0.2"        // for local development: "link:/path/to/dsh-zen-remote"
+    "dsh-zen-remote": "^3.0.2-cross-host.1"        // for local development: "link:/path/to/dsh-zen-remote"
   },
   "dsh": {
     "profile": {
@@ -397,6 +397,7 @@ Each field resolves in order: **environment variable &gt; plugin row settings &g
 | `pushTool` | on | Register the model-callable `push_notify` tool |
 | `idleHours` | `48` | Idle-sleep window in hours for shared sessions; range `(0, 8760]` |
 | `maxServers` | `8` | Paired host limit (`1..64`, live read; env `LAN_GATE_MAX_SERVERS` outranks). In `peer` mode, remote mounts are bounded by `min(maxPeers - 1, maxServers)` |
+| `maxStreamsPerDevice` | `32` | Concurrent relay streams allowed per authenticated device on the serving Host (`1..128`, live read). Lowering it applies to new admissions. |
 | `logLevel` | `info` | Logging threshold (`info` / `debug` / `warn`, live read; env `LAN_GATE_LOG_LEVEL` outranks) |
 | `autoShareNewSessions` | off | Automatically enable remote access on newly created sessions |
 | `hideInactiveRemoteWorkspaces` | on | Hide remote workspace groups with no active shared sessions from the sidebar and mobile filter drawer (all workspaces remain available when creating a new session) |

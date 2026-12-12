@@ -25,20 +25,51 @@ import type { PeerEngine, PeerEngineStatus } from './peer/engine.js'
 import type { PeerMemberPath, PeerMemberState } from './peer/engine.js'
 import { PairingError, PairingOAuthClient } from './peer/pairing-oauth.js'
 import { responseJson, sameOriginPost } from './http.js'
-import type { BridgeStatus } from './plugin-bridge.js'
+import type { SelectableHostIcon } from './host-icons.js'
+import { ASYNC_COMPACT_NAMESPACE, CANCEL_COMPACT, COMPACT_STATUS, parseCompactRequest, SUBMIT_COMPACT } from './async-compact.js'
+import { CONVERSATION_SEARCH_NAMESPACE, parseConversationSearchRequest, resolveSearchSession, virtualizeConversationSearchResult } from './conversation-search.js'
+import { createHash } from 'node:crypto'
+import { compareBridges, isT3FavoritesBridge, parseFavoriteUpdate, T3_FAVORITES_PATH, T3_FAVORITES_PLUGIN, T3_FAVORITES_SET_PATH } from './plugin-bridge.js'
+import type { BridgeRegistry, BridgeStatus, FavoriteUpdate } from './plugin-bridge.js'
 import { RELAY_HTTP_ROUTES } from './relay-access.js'
 import { relayCredentialsDigest, RelayError } from './relay-client.js'
 import type { RelayClient, RelayHttpResult } from './relay-client.js'
 import { MAX_PAIRED_SERVERS } from './relay-pool.js'
 import type { RelayPool, RelayPoolEntryView } from './relay-pool.js'
-import { resolveDshVersion } from './relay-server.js'
 import { readPairingOAuth, writePairingOAuth } from './state-store.js'
+import { filterDraftAgentPresets } from './relay-filter.js'
+import { DRAFT_AGENT_PRESETS_METHOD, resolveDshVersion } from './relay-server.js'
 import { fromVirtual } from './virtual-id.js'
+import type { WorkspaceHostOperation } from './client-data/workspace-host.js'
 
 export const CLIENT_ROUTE_PREFIX = '/_dsh/zen-remote/client'
 
+
+export const CLIENT_CONVERSATION_SEARCH_ROUTE = `${CLIENT_ROUTE_PREFIX}/conversation-search`
+export const CLIENT_SESSION_HOSTS_ROUTE = `${CLIENT_ROUTE_PREFIX}/session-hosts`
+export const CLIENT_SESSION_HOST_ROUTE = `${CLIENT_ROUTE_PREFIX}/session-host`
+
+export interface SessionHostSummary {
+  hostId: string
+  displayName: string
+  state: RelayClient['state']
+  peerNodeId?: string
+  peerFingerprint?: string
+  supportsCreateDraft?: true
+  supportsCreateDraftImages?: true
+  supportsDraftSessionReferences?: true
+  supportsWorkspaceAdd?: true
+}
+
+/** POST `{serverUrl, code, name}`: redeem a desktop pairing code. */
 export const CLIENT_CLAIM_ROUTE = `${CLIENT_ROUTE_PREFIX}/claim`
 
+function appearanceProfileKey(options: ClientHandlerOptions): string | undefined {
+  const profile = options.getProfileName?.() ?? process.env.DSH_PROFILE_DIR ?? process.env.DSH_PROFILE
+  return profile === undefined ? undefined : createHash('sha256').update(profile).digest('hex')
+}
+
+/** GET: the current connection state (never carries the token). */
 export const CLIENT_STATUS_ROUTE = `${CLIENT_ROUTE_PREFIX}/status`
 
 export const CLIENT_RECONNECT_ROUTE = `${CLIENT_ROUTE_PREFIX}/reconnect`
@@ -76,6 +107,14 @@ export const CLIENT_DEBUG_REPORT_ROUTE = `${CLIENT_ROUTE_PREFIX}/debug-report`
 
 export const CLIENT_UNSHARE_ROUTE = `${CLIENT_ROUTE_PREFIX}/unshare`
 
+/** POST a compact submission, status query or cancellation for one remote session. */
+export const CLIENT_COMPACT_ROUTE = `${CLIENT_ROUTE_PREFIX}/compact`
+
+/** POST `{sessionId: string | null}`: the browser's report of which session
+ * the host UI currently has open (T62) — the intercept layer runs in this
+ * backend process and cannot read the browser's localStorage itself. `null`
+ * means a readable signal says nothing is open; the sink stores the value
+ * and re-judges the mergers immediately. */
 export const CLIENT_CURRENT_SESSION_ROUTE = `${CLIENT_ROUTE_PREFIX}/current-session`
 
 export const CLIENT_UNPAIR_ROUTE = `${CLIENT_ROUTE_PREFIX}/unpair`
@@ -124,6 +163,9 @@ export interface ClientHandlerOptions {
    * volatile, so they must be read through this at request time, never
    * snapshotted at registration. */
   getRowConfig: () => unknown
+  /** This Host's configured icon, read live when publishing remote status. */
+  getLocalServerIcon?: () => SelectableHostIcon | undefined
+  /** Outbound fetch, defaulting to the global one. */
   fetchImpl?: FetchLike
   probeTimeoutMs?: number
   getServiceProbe?: () => Record<string, unknown>
@@ -137,6 +179,13 @@ export interface ClientHandlerOptions {
    * rendering). The single-`getRelayClient` form above stays exactly as it
    * was for the old wiring and the tests. */
   pool?: RelayPool
+  /** Live declaration registry for the explicit T3 favorites bridge. */
+  bridgeRegistry?: BridgeRegistry
+  /** MS-5: the PB-2 bridge verdict for ONE pool entry, computed PER CALL off
+   * that entry's own handshake table and connection state — per-server
+   * isolation for the status / remote-status bodies. Undefined (old tests,
+   * the unwired host mount): every per-server `pluginBridge` / per-server
+   * `bridgedPlugins` list reads `[]`. */
   getPluginBridgeStatusForServer?: (serverId: string | undefined, client: RelayClient) => BridgeStatus[]
   getIntercept?: () => InterceptDiagnostics | undefined
   getFetchRouteIntercept?: () => FetchRouteInterceptDiagnostics | undefined
@@ -160,6 +209,10 @@ export interface ClientHandlerOptions {
    * Missing answers the historic constant 8. */
   getMaxServers?: () => number
   getPeerEngine?: () => PeerEngine | undefined
+  /** Only the private CLI IPC handler publishes authenticated peer fingerprints. */
+  includePeerFingerprints?: boolean
+  /** PS-2: sanitized identity load error (`'state-file-unreadable'`) when a
+   * peer row failed to read or chmod `zen-remote-state.json` at apply time. */
   getPeerIdentityError?: () => string | undefined
   getPeerNetworkOrigin?: () => string | undefined
   pairingStateFile?: string | undefined
@@ -168,7 +221,16 @@ export interface ClientHandlerOptions {
 
 export type ClientHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>
 
-class ClientRouteError extends Error {
+/**
+ * One refusal this module raises on purpose, carrying the status and code the
+ * browser should see.
+ *
+ * Fields are assigned in the body rather than declared as constructor
+ * parameter properties: check scripts import these modules through Node's
+ * strip-only type stripping, which rejects that syntax (same reason as
+ * UploadError in index.ts and AdminError in admin-routes.ts).
+ */
+export class ClientRouteError extends Error {
   readonly status: number
   readonly code: string
 
@@ -216,6 +278,294 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
 
 function stringOrEmpty(value: unknown): string {
   return typeof value === 'string' ? value : ''
+}
+
+export function requireSessionHostRelay(pool: RelayPool | undefined, hostId: string): RelayClient {
+  const entry = pool?.getByServerId(hostId)
+  if (entry === undefined) throw new ClientRouteError(404, 'remote-unpaired', 'The selected Host is not paired')
+  const relay = entry.client
+  if (relay.state === 'revoked' || relay.state === 'unpaired') {
+    throw new ClientRouteError(403, 'remote-unpaired', 'The selected Host is not paired')
+  }
+  if (relay.state === 'incompatible') {
+    throw new ClientRouteError(409, 'remote-incompatible', 'The selected Host speaks an incompatible relay protocol')
+  }
+  if (relay.state !== 'online') throw new ClientRouteError(503, 'remote-offline', 'The selected Host is offline')
+  // A mounted peer is keyed by its authenticated nodeId. Its independent
+  // DSH serverId is deliberately different from the virtual-session prefix.
+  if (pool?.isVirtual(entry.entryId) !== true) {
+    if (relay.handshakeInfo === undefined) {
+      void relay.connect().catch(() => {})
+      throw new ClientRouteError(503, 'remote-connecting', 'Waiting for the selected Host to complete its handshake')
+    }
+    if (relay.handshakeInfo.serverId !== hostId) {
+      throw new ClientRouteError(409, 'remote-mismatch', 'The connection belongs to a different Host')
+    }
+  }
+  return relay
+}
+
+function legacySessionPeerId(
+  options: ClientHandlerOptions,
+  pool: RelayPool,
+  legacyHostId: string,
+): string | undefined {
+  const row = options.getRowConfig() as { legacySessionHostBindings?: unknown } | null | undefined
+  const bindings = unwrapVolatile(row?.legacySessionHostBindings)
+  if (bindings === null || typeof bindings !== 'object' || Array.isArray(bindings) || !Object.hasOwn(bindings, legacyHostId)) {
+    return undefined
+  }
+  const fingerprint = (bindings as Record<string, unknown>)[legacyHostId]
+  if (typeof fingerprint !== 'string' || !/^[0-9a-f]{64}$/u.test(fingerprint)) return undefined
+
+  // Only the authenticated mux identifies the peer. The relay handshake
+  // confirms that this peer still serves the configured legacy Host ID.
+  const peer = options.getPeerEngine?.()?.agentSessionPeers().find(item => item.online && item.peerFingerprint === fingerprint)
+  if (peer === undefined) return undefined
+  const entry = pool.getByServerId(peer.nodeId)
+  if (entry?.entryId !== peer.nodeId || !pool.isVirtual(entry.entryId) || entry.identityPending === true ||
+    entry.client.handshakeInfo?.serverId !== legacyHostId) return undefined
+  return peer.nodeId
+}
+
+export type SessionHostLocator = { hostId: string; sessionId?: never } | { hostId?: never; sessionId: string }
+
+export type SessionHostOperation =
+  | ({ operation: 'modelCatalog' | 'getFavorites' } & SessionHostLocator)
+  | { operation: 'agentPresets'; hostId: string }
+  | WorkspaceHostOperation
+  | ({ operation: 'setFavorite' } & SessionHostLocator & FavoriteUpdate)
+  | { operation: 'selectModel' | 'selectSessionModel'; sessionId: string; provider: string; model: string; reasoningEffort?: string }
+
+function invokeWorkspaceHost(
+  relay: RelayClient,
+  operation: WorkspaceHostOperation['operation'],
+  input: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<unknown> {
+  if (relay.handshakeInfo?.supportsWorkspaceAdd !== true) {
+    throw new ClientRouteError(409, 'remote-unsupported', 'The selected Host does not support adding workspaces')
+  }
+  const { path, ...remaining } = input
+  const validPath = typeof path === 'string' && path.trim() !== '' && !path.includes('\0')
+  if (!validPath && !(operation === 'listDirectories' && path === undefined)) {
+    throw new ClientRouteError(400, 'bad-request', 'Provide a directory path')
+  }
+  if (operation === 'createDirectory') {
+    const { name, ...extra } = remaining
+    if (Object.keys(extra).length !== 0 || typeof name !== 'string' || name.trim() === '' ||
+        name === '.' || name === '..' || /[/\\\0]/u.test(name)) {
+      throw new ClientRouteError(400, 'bad-request', 'Provide a single folder name')
+    }
+    return relay.invoke('directoryPicker', 'createDirectory', { path, name }, signal)
+  }
+  if (Object.keys(remaining).length !== 0) throw new ClientRouteError(400, 'bad-request', 'Unexpected operation fields')
+  return operation === 'listDirectories'
+    ? relay.invoke('directoryPicker', 'list', path === undefined ? {} : { path }, signal)
+    : relay.invoke('workspace', 'create', { request: { path } }, signal)
+}
+
+async function requestFavorites(
+  relay: RelayClient,
+  registry: BridgeRegistry | undefined,
+  sessionId: string | undefined,
+  update: FavoriteUpdate | undefined,
+  signal: AbortSignal,
+): Promise<unknown> {
+  const declaration = registry?.get(T3_FAVORITES_PLUGIN)
+  if (declaration === undefined) throw new ClientRouteError(503, 'plugin-not-local', 'T3 favorites are unavailable on this Host')
+  const method = update === undefined ? 'GET' : 'POST'
+  const path = update === undefined ? T3_FAVORITES_PATH : T3_FAVORITES_SET_PATH
+  if (!declaration.routes.some((route) => route.path === path && isT3FavoritesBridge(declaration.plugin, route))) {
+    throw new ClientRouteError(503, 'route-undeclared', 'T3 favorites bridging is unavailable on this Host')
+  }
+  const [bridge] = compareBridges([declaration], relay.handshakeInfo?.plugins, true)
+  // Consent can change between handshakes. The target relay checks the
+  // live policy on every request, including a retry after consent is granted.
+  if (!bridge.bridged && bridge.reason !== 'consent-off') {
+    throw new ClientRouteError(409, bridge.reason ?? 'plugin-mismatch', 'T3 favorites bridging is unavailable on the selected Host')
+  }
+  const body = update === undefined ? undefined : JSON.stringify(update)
+  const response = await relay.pluginRequest({
+    plugin: declaration.plugin,
+    version: declaration.version,
+    digest: declaration.digest,
+    path,
+    query: sessionId === undefined ? '' : new URLSearchParams({ sessionId }).toString(),
+    method,
+    ...(body === undefined ? {} : {
+      body: new Response(body).body,
+      contentType: 'application/json',
+      contentLength: Buffer.byteLength(body),
+    }),
+  }, signal)
+  const result = await response.json().catch(() => undefined)
+  if (response.ok && result?.ok === true && Array.isArray(result.value?.favorites)) return result.value
+  const relayCode = response.headers.get('x-zen-remote-error')
+  const code = relayCode ?? (typeof result?.error?.code === 'string' ? result.error.code : undefined)
+  if (response.status === 401 && result?.reason === 'unpaired') {
+    throw new ClientRouteError(403, 'remote-unpaired', 'The selected Host is not paired')
+  }
+  throw new ClientRouteError(response.status >= 400 ? response.status : 502, code ?? 'invalid-favorites-response', 'The selected Host could not complete the T3 favorites operation')
+}
+
+/** Read the selected Host's current workspace projection through its paired relay. */
+async function readSessionHostWorkspaces(relay: RelayClient, signal: AbortSignal) {
+  for await (const frame of relay.openStream('workspace', 'follow', {}, signal)) {
+    const snapshot = frame as { type?: string; value?: { items?: unknown } } | null
+    if (snapshot?.type !== 'baseline' || !Array.isArray(snapshot.value?.items)) break
+    return snapshot.value.items.flatMap((item: unknown) => {
+      const row = item as { workspaceId?: unknown; title?: unknown; path?: unknown } | null
+      return typeof row?.workspaceId === 'string' && row.workspaceId !== '' && typeof row.title === 'string'
+        ? [{ workspaceId: row.workspaceId, label: row.title, ...(typeof row.path === 'string' ? { path: row.path } : {}) }]
+        : []
+    })
+  }
+  throw new ClientRouteError(502, 'remote-workspaces-unavailable', 'The selected Host did not return a workspace snapshot')
+}
+
+async function invokeSessionHost(
+  options: ClientHandlerOptions,
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<unknown> {
+  const { operation, hostId, sessionId, ...input } = body
+  const workspaceOperation = operation === 'listDirectories' || operation === 'createDirectory' || operation === 'createWorkspace'
+  const selecting = operation === 'selectModel' || operation === 'selectSessionModel'
+  const modelOperation = operation === 'modelCatalog' || selecting || operation === 'getFavorites' || operation === 'setFavorite'
+  if (!workspaceOperation && operation !== 'workspaces' && operation !== 'agentPresets' && !modelOperation) {
+    throw new ClientRouteError(400, 'bad-operation', 'Unknown session Host operation')
+  }
+  const parts = sessionId === undefined ? undefined : fromVirtual(sessionId)
+  if (sessionId !== undefined && (parts === undefined || parts.id === '')) {
+    throw new ClientRouteError(400, 'not-virtual', 'sessionId must be a virtual session id')
+  }
+  if ((workspaceOperation || operation === 'workspaces' || operation === 'agentPresets') && sessionId !== undefined) {
+    throw new ClientRouteError(400, 'bad-request', 'This operation requires a Host ID')
+  }
+  if ((hostId !== undefined && parts !== undefined) || (selecting && parts === undefined)) {
+    throw new ClientRouteError(400, 'bad-request', 'Specify exactly one target locator. Model selection requires sessionId')
+  }
+  const serverId = parts?.serverId ?? hostId
+  if (serverId === 'local') throw new ClientRouteError(400, 'local-host', 'Use the local DSH or T3 route for this Host')
+  if (typeof serverId !== 'string' || !/^[0-9a-f]{8}$/u.test(serverId)) {
+    throw new ClientRouteError(400, 'bad-request', 'hostId must be a remote serverId')
+  }
+  const pool = options.pool
+  // Only an existing session can use the compatibility route. Never publish
+  // the old ID or turn it into a Host-wide route for drafts or workspaces.
+  const routeId = modelOperation && parts !== undefined && pool !== undefined && pool.getByServerId(serverId) === undefined
+    ? legacySessionPeerId(options, pool, serverId) ?? serverId
+    : serverId
+  const relay = requireSessionHostRelay(pool, routeId)
+  if (workspaceOperation) return invokeWorkspaceHost(relay, operation, input, signal)
+  if (selecting) {
+    const { provider, model, reasoningEffort, ...extra } = input
+    if (Object.keys(extra).length !== 0 || typeof provider !== 'string' || provider.trim() === '' || fromVirtual(provider) !== undefined ||
+      typeof model !== 'string' || model.trim() === '' || (reasoningEffort !== undefined && typeof reasoningEffort !== 'string')) {
+      throw new ClientRouteError(400, 'bad-request', 'Model selection requires an original provider, model and optional reasoningEffort')
+    }
+    return relay.invoke('session', operation, { request: { sessionId: parts?.id, provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) } }, signal)
+  }
+  if (operation === 'setFavorite') {
+    const update = parseFavoriteUpdate(input)
+    if (update === undefined) throw new ClientRouteError(400, 'bad-request', 'Provide provider, model and favorite')
+    return requestFavorites(relay, options.bridgeRegistry, parts?.id, update, signal)
+  }
+  if (Object.keys(input).length !== 0) throw new ClientRouteError(400, 'bad-request', 'Unexpected operation fields')
+  if (operation === 'workspaces') {
+    const workspaces = await readSessionHostWorkspaces(relay, signal)
+    signal.throwIfAborted()
+    if (requireSessionHostRelay(pool, routeId) !== relay) {
+      throw new ClientRouteError(409, 'remote-mismatch', 'The selected Host connection changed')
+    }
+    return workspaces
+  }
+  if (operation === 'agentPresets') {
+    try {
+      return await relay.invoke('session', DRAFT_AGENT_PRESETS_METHOD, {}, signal)
+    } catch (error) {
+      // Older relays only offer the shared-session catalog. Keep its access policy.
+      if (!(error instanceof RelayError) || error.code !== 'forbidden-method') throw error
+      return filterDraftAgentPresets(await relay.invoke('agentPresets', 'list', {}, signal))
+    }
+  }
+  if (operation === 'getFavorites') return requestFavorites(relay, options.bridgeRegistry, parts?.id, undefined, signal)
+  return parts === undefined
+    ? relay.invoke('session', 'modelCatalog', {}, signal)
+    : relay.invoke('session', 'modelCatalogForSession', { request: { sessionId: parts.id } }, signal)
+}
+
+function searchHostId(entry: RelayPoolEntryView): entry is RelayPoolEntryView & { serverId: string } {
+  return entry.serverId !== undefined && /^[0-9a-f]{8}$/u.test(entry.serverId) && entry.identityPending !== true &&
+    entry.client.state !== 'revoked' && entry.client.state !== 'unpaired' && entry.client.state !== 'incompatible'
+}
+
+async function invokeRemoteConversationSearch(
+  pool: RelayPool | undefined,
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<unknown> {
+  const { hostId, operation, ...args } = body
+  const parsed = parseConversationSearchRequest(operation, args)
+  if (typeof hostId !== 'string' || !/^[0-9a-f]{8}$/u.test(hostId) || parsed === undefined) {
+    throw new ClientRouteError(400, 'bad-request', 'Provide a remote Host and valid conversation search arguments')
+  }
+  const request = resolveSearchSession(parsed, hostId)
+  if (request === undefined) {
+    throw new ClientRouteError(400, 'remote-mismatch', 'Provide a virtual session id belonging to the selected Host')
+  }
+  const entry = pool?.getByServerId(hostId)
+  if (entry?.identityPending === true) {
+    throw new ClientRouteError(503, 'remote-connecting', 'Waiting for the selected Host to complete its handshake')
+  }
+  const relay = requireSessionHostRelay(pool, hostId)
+  const { lastHandshakeDigest, authenticatedCredentialsIdentity } = relay
+  const { operation: method, ...relayArgs } = request
+  signal.throwIfAborted()
+  const answer = await relay.invoke(CONVERSATION_SEARCH_NAMESPACE, method, relayArgs, signal)
+  signal.throwIfAborted()
+  const current = pool?.getByServerId(hostId)
+  if (current?.client !== relay || !searchHostId(current) || relay.lastHandshakeDigest !== lastHandshakeDigest ||
+      relay.authenticatedCredentialsIdentity !== authenticatedCredentialsIdentity) {
+    throw new ClientRouteError(409, 'remote-mismatch', 'The selected Host connection changed during the request')
+  }
+  const value = virtualizeConversationSearchResult(request, answer, hostId)
+  if (value === undefined) throw new ClientRouteError(502, 'bad-response', 'The selected Host returned an invalid search response')
+  return value
+}
+
+async function invokeRemoteCompact(
+  pool: RelayPool | undefined,
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<unknown> {
+  const { sessionId, requestId, action, ...extra } = body
+  const parts = fromVirtual(sessionId)
+  const request = parts === undefined ? undefined : parseCompactRequest({ agentId: parts.id, requestId })
+  if (parts === undefined || request === undefined || Object.keys(extra).length > 0 ||
+      (action !== undefined && action !== 'status' && action !== 'cancel')) {
+    throw new ClientRouteError(400, 'bad-request', 'Provide a remote session id, UUID v4 request id and an optional compact action')
+  }
+  if (pool?.getByServerId(parts.serverId)?.identityPending === true) {
+    throw new ClientRouteError(503, 'remote-connecting', 'Waiting for the selected Host to complete its handshake')
+  }
+  const relay = requireSessionHostRelay(pool, parts.serverId)
+  const handshake = relay.handshakeInfo
+  if (handshake === undefined) throw new ClientRouteError(503, 'remote-connecting', 'Waiting for the selected Host to complete its handshake')
+  if (handshake.supportsAsyncCompact !== true) {
+    // Only this pre-dispatch refusal permits the browser to use the native command.
+    throw new ClientRouteError(409, 'async-compact-unsupported', 'The selected Host does not support asynchronous compact')
+  }
+  const method = action === 'status' ? COMPACT_STATUS : action === 'cancel' ? CANCEL_COMPACT : SUBMIT_COMPACT
+  const credentials = relay.lastHandshakeDigest
+  signal.throwIfAborted()
+  const value = await relay.invoke(ASYNC_COMPACT_NAMESPACE, method, request, signal)
+  const current = pool?.getByServerId(parts.serverId)
+  if (current?.client !== relay || current.identityPending === true || relay.lastHandshakeDigest !== credentials) {
+    throw new ClientRouteError(502, 'async-compact-outcome-unknown', 'The selected Host connection changed during the request')
+  }
+  return value
 }
 
 /**
@@ -397,6 +747,9 @@ function poolServerStatus(entry: RelayPoolEntryView, options: ClientHandlerOptio
   const body: Record<string, unknown> = {
     entryId: entry.entryId,
     serverId: entry.serverId,
+    ...(entry.confirmedPairingId === undefined ? {} : { confirmedPairingId: entry.confirmedPairingId }),
+    ...(entry.pairingDeviceId === undefined ? {} : { pairingDeviceId: entry.pairingDeviceId }),
+    ...(entry.identityPending === true ? { identityPending: true } : {}),
     serverUrl: entry.serverUrl,
     serverName: entry.serverName ?? '',
     displayName: entry.displayName,
@@ -435,9 +788,11 @@ async function poolStatusBodyOf(options: ClientHandlerOptions): Promise<Record<s
     : []
   const withDiagnostics = diagnosticsDecorator(options, first?.client, bridgeOverride)
   const servers = entries.map((entry) => poolServerStatus(entry, options))
+  const profileKey = appearanceProfileKey(options)
+  const profile = profileKey === undefined ? {} : { appearanceProfile: profileKey }
   const maxServers = effectiveMaxServers(pool, options)
   if (first === undefined) {
-    return withDiagnostics({ state: 'unpaired', maxServers, servers })
+    return withDiagnostics({ state: 'unpaired', maxServers, servers, ...profile })
   }
   const body = deviceStatusBody(
     first.client.state,
@@ -447,7 +802,7 @@ async function poolStatusBodyOf(options: ClientHandlerOptions): Promise<Record<s
   )
   if (first.client.nextRetryAt !== null && first.client.nextRetryAt !== undefined) body.nextRetryAt = first.client.nextRetryAt
   if (first.client.lastError !== undefined) body.lastError = first.client.lastError
-  return withDiagnostics({ ...body, maxServers, servers })
+  return withDiagnostics({ ...body, maxServers, servers, ...profile })
 }
 
 function peerViewPath(state: PeerMemberState, path: PeerMemberPath): 'lan' | 'p2p' | 'relay' | 'mismatch' | 'offline' {
@@ -491,17 +846,24 @@ function peerSyncBodyOf(status: PeerEngineStatus, pool: RelayPool | undefined): 
 
 function peerStatusBodyOf(engine: PeerEngine, options: ClientHandlerOptions): Record<string, unknown> {
   const status = engine.status()
-  const peers = status.peers.map((peer) => ({
-    nodeId: peer.nodeId,
-    name: peer.name,
-    mounted: peer.mounted,
-    path: peerViewPath(peer.state, peer.path),
-    rttMs: peer.rttMs,
-    directRttMs: peer.directRttMs,
-    directDemoted: peer.directDemoted,
-    directDemoteReason: peer.directDemoteReason,
-    ...(peer.pluginVersion !== undefined ? { pluginVersion: peer.pluginVersion } : {}),
-  }))
+  const fingerprints = options.includePeerFingerprints === true
+    ? new Map(engine.agentSessionPeers().map(peer => [peer.nodeId, peer.peerFingerprint]))
+    : undefined
+  const peers = status.peers.map((peer) => {
+    const peerFingerprint = fingerprints?.get(peer.nodeId)
+    return {
+      nodeId: peer.nodeId,
+      name: peer.name,
+      mounted: peer.mounted,
+      path: peerViewPath(peer.state, peer.path),
+      rttMs: peer.rttMs,
+      directRttMs: peer.directRttMs,
+      directDemoted: peer.directDemoted,
+      directDemoteReason: peer.directDemoteReason,
+      ...(peer.pluginVersion !== undefined ? { pluginVersion: peer.pluginVersion } : {}),
+      ...(peerFingerprint === undefined ? {} : { peerFingerprint }),
+    }
+  })
   const gatewayOrigin = options.getPeerNetworkOrigin?.()
   const maxServers = effectiveMaxServers(options.pool, options)
   const mountedCount = status.peers.filter((peer) => peer.mounted).length
@@ -740,7 +1102,8 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
       })
       return
     }
-    const route = new URL(req.url ?? '/', 'http://dsh.internal').pathname
+    const url = new URL(req.url ?? '/', 'http://dsh.internal')
+    const route = url.pathname
     const method = req.method ?? 'GET'
     try {
       // T6 / CU-3 / PG-9: unified gateway-via wall BEFORE any dispatch (except
@@ -758,8 +1121,156 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         })
         return
       }
+      if (route === CLIENT_CONVERSATION_SEARCH_ROUTE) {
+        const principal = (admission.peer as { principal?: { kind?: unknown } } | null | undefined)?.principal
+        if (principal?.kind !== 'owner') {
+          responseJson(res, 403, { ok: false, error: { code: 'forbidden' } })
+          return
+        }
+        if (method !== 'GET' && method !== 'POST') {
+          res.setHeader('Allow', 'GET, POST')
+          throw new ClientRouteError(405, 'method-not-allowed', 'Use GET or POST')
+        }
+        if (!sameOriginPost(req)) {
+          throw new ClientRouteError(403, 'origin-rejected', 'The request must originate from this DSH Web application')
+        }
+        if (url.search !== '') {
+          throw new ClientRouteError(400, 'bad-request', 'Conversation search does not accept URL parameters')
+        }
+        if (method === 'GET') {
+          const hosts = (options.pool?.entries() ?? []).filter(searchHostId).map(entry => ({
+            id: entry.serverId,
+            name: entry.serverName?.trim() ? entry.displayName : entry.serverId,
+            online: entry.client.state === 'online' && (options.pool?.isVirtual(entry.entryId) === true ||
+              entry.client.handshakeInfo?.serverId === entry.serverId),
+          }))
+          responseJson(res, 200, { ok: true, hosts })
+          return
+        }
+        const controller = new AbortController()
+        const onClose = (): void => { if (!res.writableEnded) controller.abort() }
+        res.once('close', onClose)
+        if (res.destroyed) onClose()
+        const timeout = AbortSignal.timeout(30_000)
+        try {
+          const signal = AbortSignal.any([controller.signal, timeout])
+          const value = await invokeRemoteConversationSearch(options.pool, await readJsonBody(req), signal)
+          if (!res.destroyed) responseJson(res, 200, { ok: true, value })
+        } catch (error) {
+          if (res.destroyed) return
+          if (timeout.aborted) {
+            responseJson(res, 504, { ok: false, error: { code: 'request-timeout' } })
+          } else if (error instanceof RelayError) {
+            const unpaired = error.code === 'unpaired' || error.code === 'revoked'
+            const unsupported = error.code === 'forbidden-method' || error.code === 'remote-unsupported'
+            const code = unpaired ? 'remote-unpaired' : unsupported ? 'remote-unsupported' : error.code === 'offline' ? 'remote-offline' : error.code
+            const status = unpaired ? 403 : unsupported ? 501 : error.code === 'offline' ? 503 : error.code === 'request-timeout' ? 504 : error.status ?? 502
+            responseJson(res, status, { ok: false, error: { code } })
+          } else {
+            throw error
+          }
+        } finally {
+          res.off('close', onClose)
+        }
+        return
+      }
+      if (route === CLIENT_SESSION_HOSTS_ROUTE || route === CLIENT_SESSION_HOST_ROUTE) {
+        const list = route === CLIENT_SESSION_HOSTS_ROUTE
+        const expectedMethod = list ? 'GET' : 'POST'
+        if (method !== expectedMethod) {
+          res.setHeader('Allow', expectedMethod)
+          throw new ClientRouteError(405, 'method-not-allowed', `Use ${expectedMethod}`)
+        }
+        if (list) {
+          const engine = options.getPeerEngine?.()
+          const peerNodes = new Map(engine?.agentSessionPeers().filter(peer => peer.online).map(peer => [peer.nodeId, peer.peerFingerprint]))
+          const localNodeId = engine?.agentSessionIdentity().nodeId
+          const principal = (admission.peer as { principal?: { kind?: unknown } } | null | undefined)?.principal
+          const includeFingerprint = principal?.kind === 'owner' || options.includePeerFingerprints === true
+          const localFingerprint = includeFingerprint ? engine?.agentSessionLocalFingerprint?.() : undefined
+          const hosts: SessionHostSummary[] = [{ hostId: 'local', displayName: resolveLang() === 'en' ? 'Local' : '本机', state: 'online',
+            ...(localNodeId === undefined ? {} : { peerNodeId: localNodeId }),
+            ...(localFingerprint === undefined ? {} : { peerFingerprint: localFingerprint }),
+          }]
+          for (const { entryId, serverId, serverName, displayName, client, identityPending } of options.pool?.entries() ?? []) {
+            if (serverId === undefined || !/^[0-9a-f]{8}$/u.test(serverId)) continue
+            const awaitingHandshake = client.state === 'online' && client.handshakeInfo === undefined
+              && options.pool?.isVirtual(entryId) !== true
+            if (awaitingHandshake) void client.connect().catch(() => {})
+            const pool = options.pool
+            const peerNodeId = entryId === serverId && pool?.isVirtual(entryId) === true && identityPending !== true
+              && peerNodes.has(entryId) ? entryId : pool === undefined ? undefined : legacySessionPeerId(options, pool, serverId)
+            const peerFingerprint = includeFingerprint && peerNodeId !== undefined ? peerNodes.get(peerNodeId) : undefined
+            hosts.push({
+              hostId: serverId,
+              displayName: serverName ? displayName : serverId,
+              state: awaitingHandshake ? 'connecting' : client.state,
+              ...(peerNodeId === undefined ? {} : { peerNodeId }),
+              ...(peerFingerprint === undefined ? {} : { peerFingerprint }),
+              ...(client.handshakeInfo?.supportsCreateDraft === true ? { supportsCreateDraft: true } : {}),
+              ...(client.handshakeInfo?.supportsCreateDraftImages === true ? { supportsCreateDraftImages: true } : {}),
+              ...(client.handshakeInfo?.supportsDraftSessionReferences === true ? { supportsDraftSessionReferences: true } : {}),
+              ...(client.handshakeInfo?.supportsWorkspaceAdd === true ? { supportsWorkspaceAdd: true } : {}),
+            })
+          }
+          responseJson(res, 200, { ok: true, value: hosts })
+          return
+        }
+        if (!sameOriginPost(req)) {
+          throw new ClientRouteError(403, 'origin-rejected', 'The request must originate from this DSH Web application')
+        }
+        const controller = new AbortController()
+        const onClose = (): void => { if (!res.writableEnded) controller.abort() }
+        res.once('close', onClose)
+        try {
+          const value = await invokeSessionHost(options, await readJsonBody(req), AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]))
+          if (!res.destroyed) responseJson(res, 200, { ok: true, value: value ?? null })
+        } catch (error) {
+          if (res.destroyed) return
+          if (!(error instanceof RelayError)) throw error
+          const unpaired = error.code === 'unpaired' || error.code === 'revoked'
+          const code = unpaired ? 'remote-unpaired' : error.code === 'offline' ? 'remote-offline' : error.code
+          const status = unpaired ? 403 : error.code === 'offline' ? 503 : error.status ?? 502
+          responseJson(res, status, { ok: false, error: { code } })
+        } finally {
+          res.off('close', onClose)
+        }
+        return
+      }
+      // The remaining client management routes are unavailable on a pure
+      // host. Remote status and diagnostics are available in every role.
       if (options.remoteStatusOnly === true && route !== CLIENT_REMOTE_STATUS_ROUTE && route !== CLIENT_DEBUG_REPORT_ROUTE) {
         responseJson(res, 404, { ok: false, error: { code: 'not-found', message: 'Unknown client route' } })
+        return
+      }
+      if (route === CLIENT_COMPACT_ROUTE) {
+        if (method !== 'POST') {
+          res.setHeader('Allow', 'POST')
+          throw new ClientRouteError(405, 'method-not-allowed', 'Use POST')
+        }
+        if (!sameOriginPost(req)) {
+          throw new ClientRouteError(403, 'origin-rejected', 'The request must originate from this DSH Web application')
+        }
+        const controller = new AbortController()
+        const onClose = (): void => { if (!res.writableEnded) controller.abort() }
+        res.once('close', onClose)
+        if (res.destroyed) onClose()
+        try {
+          const body = await readJsonBody(req)
+          const value = await invokeRemoteCompact(options.pool, body, controller.signal)
+          if (!res.destroyed) responseJson(res, 200, { ok: true, value })
+        } catch (error) {
+          if (res.destroyed) return
+          if (!(error instanceof RelayError)) throw error
+          // Use an explicit transport code so the browser never retries via the
+          // native command when the target Host may already have accepted.
+          const ambiguous = error.status === undefined || error.status >= 500
+          const code = ambiguous ? 'async-compact-outcome-unknown' :
+            error.code === 'async-compact-unsupported' ? 'remote-unsupported' : error.code
+          responseJson(res, ambiguous ? 502 : error.status ?? 502, { ok: false, error: { code } })
+        } finally {
+          res.off('close', onClose)
+        }
         return
       }
       if (route === CLIENT_CLAIM_ROUTE) {
@@ -832,6 +1343,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         // file through the pool (which also starts/refreshes the live
         // client) and answer without the token. The pair() can only refuse
         // past the pre-check on a concurrent writer — the same envelopes.
+        const previousServerId = pool.entries().find(entry => entry.serverUrl === normalized.url)?.serverId
         const paired = await pool.pair({
           serverUrl: normalized.url,
           token: outcome.token,
@@ -842,9 +1354,12 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           responseJson(res, paired.code === 'limit-reached' ? 409 : 400, { ok: false, code: paired.code })
           return
         }
+        const profileKey = appearanceProfileKey(options)
         responseJson(res, 200, {
           ok: true,
+          ...(profileKey === undefined ? {} : { appearanceProfile: profileKey }),
           entryId: paired.entry.entryId,
+          ...(paired.replaced && previousServerId !== undefined ? { previousServerId } : {}),
           deviceId: outcome.deviceId,
           deviceName: outcome.deviceName,
           serverUrl: normalized.url,
@@ -1046,6 +1561,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           return
         }
         const pool = options.pool
+        const localServerIcon = options.getLocalServerIcon?.()
         const intercept = options.getIntercept?.()
         const bridgedOf = (serverId: string | undefined, client: RelayClient): string[] =>
           (options.getPluginBridgeStatusForServer?.(serverId, client) ?? [])
@@ -1064,6 +1580,8 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
               state: remoteStatusStateOf(entry.client),
               versionMismatch: (entry.client.compat?.different?.length ?? 0) > 0,
               serverName: entry.serverName ?? '',
+              serverIcon: entry.client.handshakeInfo?.serverIcon,
+              displayName: entry.serverName?.trim() ? entry.displayName : entry.serverId,
               bridgedPlugins: bridgedOf(entry.serverId, entry.client),
             }
           }
@@ -1101,6 +1619,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             bridgedPlugins: first !== undefined ? bridgedOf(first.serverId, first.client) : [],
             servers,
             ...(peerEngine !== undefined ? { peerMode: true } : {}),
+            localServerIcon,
           })
           return
         }
@@ -1109,6 +1628,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           state: remoteStatusStateOf(relay),
           versionMismatch: (relay?.compat?.different?.length ?? 0) > 0,
           serverName: relay?.handshakeInfo?.serverName ?? '',
+          localServerIcon,
           closed: Object.fromEntries((intercept?.closedSessions ?? []).map((record) => [record.sessionId, record.reason])),
           bridgedPlugins: (options.getPluginBridgeStatus?.() ?? [])
             .filter((status) => status.bridged)

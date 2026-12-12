@@ -1,3 +1,4 @@
+import { type HostHexColor, type HostStyle } from './session-host-appearance.ts';
 import { type PluginBridgeStatusView } from './plugin-bridge.ts';
 export type ConfigSource = 'env' | 'row' | 'file' | 'default';
 export interface AdminDevice {
@@ -96,6 +97,7 @@ export declare const DEVICE_TOKEN_FIELD = "deviceToken";
  * servers answer neither.
  */
 export interface ClientStatusBody {
+    appearanceProfile?: unknown;
     /** The probe vocabulary (`connected` / `unreachable` / `revoked` /
      * `unexpected`), the row's two own answers (`unpaired` / `invalid-url`),
      * the relay verdicts (`revoked` / `incompatible`) — and, since the
@@ -152,6 +154,9 @@ export interface ClientCompatView {
 export interface ClientServerView {
     entryId: string;
     serverId: string;
+    confirmedPairingId?: string;
+    pairingDeviceId?: string;
+    identityPending?: true;
     serverUrl: string;
     serverName: string;
     displayName: string;
@@ -178,6 +183,9 @@ export interface ClientConnectionView {
         reasons: string[];
     } | undefined;
     uploadProbe: Readonly<Record<string, unknown>> | undefined;
+    appearanceProfile?: string;
+    /** MS-6: every paired server of the pool, in pairing order. Empty on a
+     * legacy body (or a row-less unpaired answer) — the pre-MS-6 page shape. */
     servers: readonly ClientServerView[];
     maxServers: number;
     limitReached: boolean;
@@ -198,8 +206,12 @@ export interface PeerSyncReadinessView {
 export interface PeerStatusView {
     configured: boolean;
     nodeId: string;
+    /** The engine's gateway state word verbatim (`authorized`,
+     * `pending-approval`, `connecting`, `offline`, `unconfigured`,
+     * `mismatch`, `paused`, `revoked`, `replaced`, `incompatible`, `identity-error`). */
     gatewayState: string;
     identityError?: string | undefined;
+    /** Optional reason from the gateway's denial. */
     deniedReason?: string | undefined;
     pauseReason?: 'member' | 'quota' | undefined;
     relayQuotaExhausted?: boolean | undefined;
@@ -312,6 +324,9 @@ export interface ClaimRouteBody {
      * `entryId` — the token never reaches the browser in pool mode). The
      * wizard records it as the step-3 selected server. */
     entryId?: unknown;
+    previousServerId?: unknown;
+    appearanceProfile?: unknown;
+    /** The normalized address the backend validated — what the form writes. */
     serverUrl?: unknown;
     code?: string;
     message?: string;
@@ -596,8 +611,29 @@ export declare class ZenRemoteSettingsForm {
     rowRoleKnown(): boolean;
     writeClientPairing(serverUrl: string, token: string, deviceName: string): Promise<boolean>;
     clearDeviceToken(): Promise<boolean>;
+    /** Set the icon that this Host publishes to connected clients. */
+    writeServerIcon(icon: import('../host-icons.ts').SelectableHostIcon): Promise<boolean>;
+    /** Persist a host appearance change alongside the row's other instant edits. */
+    writeHostAppearance(op: SettingsFormOp): Promise<boolean>;
+    writeHostAppearanceFields(ops: readonly SettingsFormOp[]): Promise<boolean>;
+    /** Add a reusable color using the live revision and preserve existing entries. */
+    addHostAppearanceColor(value: HostHexColor): Promise<boolean>;
+    writePairedHostAppearance(hostId: string, draft: HostStyle, existingHostIds: readonly string[]): Promise<boolean>;
+    /**
+     * Drop ONE field's staged draft (T60): after the pairing write landed the
+     * name in the row, the draft that produced it is stale — it now equals the
+     * displayed value, and keeping it would show a phantom "overridden" badge.
+     * The revision fence goes with the last draft (there is nothing staged
+     * left to fence); an in-flight save-failure flag is not touched — that is
+     * the staged-save surface's own story.
+     */
     discardField(field: string): void;
     hasDraft(field: string): boolean;
+    /**
+     * The shared write path of the two pairing flows. Deliberately does NOT
+     * touch the frame's `failed` flag — a refused pairing write surfaces in
+     * the client group's own copy, not as a staged-save failure.
+     */
     private directWrite;
     setBaseline(values: unknown): void;
     stage(field: string, text: string): void;

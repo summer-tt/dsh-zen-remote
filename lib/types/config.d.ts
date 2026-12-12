@@ -28,6 +28,7 @@
  * is specified to embed.
  */
 import z from '@deepseek-ai/schemastery';
+import { type SelectableHostIcon } from './host-icons.js';
 /** Where a resolved field value came from, in resolution order. */
 export type ConfigSource = 'env' | 'row' | 'file' | 'default';
 /** The effective configuration one resolved value set, defaults included. */
@@ -70,6 +71,8 @@ export interface ZenRemoteConfig {
     pushSessionName: boolean;
     /** Server display name, at most {@link SERVER_NAME_MAX} characters. */
     serverName: string;
+    /** Icon advertised by this Host, including the default when unset. */
+    serverIcon: SelectableHostIcon;
     /** Idle-sleep window of a remote-enabled session: after this many hours
      * without new activity the remote connection closes on its own; running or
      * waiting sessions never count. (0, 8760]. */
@@ -237,8 +240,10 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     pushEnabled: z<any, any, "volatile">;
     pushSessionName: z<any, any, "volatile">;
     serverName: z<any, any, "volatile">;
+    serverIcon: z<any, any, "volatile">;
     idleHours: z<any, any, "volatile">;
     maxServers: z<any, any, "volatile">;
+    maxStreamsPerDevice: z<any, any, "volatile">;
     autoShareNewSessions: z<any, any, "volatile">;
     pluginBridgeConsent: z<any, any, "volatile">;
     ingressMode: z<any, any, "volatile">;
@@ -250,6 +255,9 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     hideInactiveRemoteWorkspaces: z<any, any, "volatile">;
     hostedAutoApproveSameAccount: z<any, any, "volatile">;
     allowRemoteEnvironments: z<any, any, "volatile">;
+    legacySessionHostBindings: z<any, any, "volatile">;
+    recentConversationHost: z<any, any, "volatile">;
+    sessionHostAppearance: z<any, any, "volatile">;
     serverUrl: z<any, any, "volatile">;
     deviceToken: z<string, string, "volatile">;
     turnFoldDesktop: z<any, any, "volatile">;
@@ -274,8 +282,10 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     pushEnabled: z<any, any, "volatile">;
     pushSessionName: z<any, any, "volatile">;
     serverName: z<any, any, "volatile">;
+    serverIcon: z<any, any, "volatile">;
     idleHours: z<any, any, "volatile">;
     maxServers: z<any, any, "volatile">;
+    maxStreamsPerDevice: z<any, any, "volatile">;
     autoShareNewSessions: z<any, any, "volatile">;
     pluginBridgeConsent: z<any, any, "volatile">;
     ingressMode: z<any, any, "volatile">;
@@ -287,6 +297,9 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     hideInactiveRemoteWorkspaces: z<any, any, "volatile">;
     hostedAutoApproveSameAccount: z<any, any, "volatile">;
     allowRemoteEnvironments: z<any, any, "volatile">;
+    legacySessionHostBindings: z<any, any, "volatile">;
+    recentConversationHost: z<any, any, "volatile">;
+    sessionHostAppearance: z<any, any, "volatile">;
     serverUrl: z<any, any, "volatile">;
     deviceToken: z<string, string, "volatile">;
     turnFoldDesktop: z<any, any, "volatile">;

@@ -47,6 +47,14 @@ export interface RelayPoolEntryView {
     entryId: string;
     serverUrl: string;
     serverId: string | undefined;
+    /** Device identity of the current pairing after its first confirmed handshake. */
+    confirmedPairingId?: string;
+    pairingDeviceId?: string;
+    identityPending?: true;
+    /** In-memory identity for a persisted pairing, after its current credentials handshake. */
+    historyPairing?: object;
+    historyPairingReplacing?: true;
+    /** The handshake's server name; the persisted name until one lands. */
     serverName: string | undefined;
     displayName: string;
     client: RelayClient;

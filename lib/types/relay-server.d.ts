@@ -1,10 +1,17 @@
+import { type DraftPermissionPolicy } from './new-conversation/draft-permissions.js';
+import { type SelectableHostIcon } from './host-icons.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { type ListDraftSkillCandidates } from './new-conversation/draft-skill-candidates.js';
+import { type ListDraftFileCandidates } from './new-conversation/draft-file-candidates.js';
+import { type DraftControlsAddress, type DraftModelControls } from './new-conversation/model-controls.js';
 import type { ShareStore } from './share-store.js';
 import type { ServerPluginEntry, BridgeRegistry } from './plugin-bridge.js';
 import { type PluginTunnelRoutes } from './plugin-tunnel.js';
 import type { PluginLoopback } from './plugin-loopback.js';
 import { MAX_UPLOAD_BYTES } from './upload-limits.js';
 import type { NormalizedAdapter } from './plugin-adapter-core.js';
+/** Relay-only preset catalog for composing a new remote session. */
+export declare const DRAFT_AGENT_PRESETS_METHOD = "draftAgentPresets";
 /**
  * Registration prefix on the host webServer. Deliberately WITHOUT the
  * trailing slash: the webserver matches a prefix route as `pathname === p ||
@@ -99,6 +106,7 @@ export interface RelayGateway {
 export interface RelayServerInfo {
     serverId: string;
     serverName: () => string;
+    serverIcon?: () => SelectableHostIcon | undefined;
     dshVersion: string;
     fingerprints?: () => Record<string, string> | Promise<Record<string, string>>;
     plugins?: (device?: string) => Record<string, ServerPluginEntry>;
@@ -111,6 +119,34 @@ export interface RelayHandlerOptions {
     /** The host gateway service invokes and streams go through. */
     gateway: RelayGateway;
     serverInfo: RelayServerInfo;
+    /** Whether the current Host composition can browse directories for Workspace adoption. */
+    supportsWorkspaceAdd?: () => boolean;
+    /** Current SessionController instance, when it supports the authoritative window. */
+    getHistoryWindowService?: () => object | undefined;
+    /** Whether the current SessionController enforces an exact turn on prompt admission. */
+    supportsExpectedPromptTurn?: () => boolean;
+    /** Whether the current SessionController implements the advanced queue RPC. */
+    supportsQueueActions?: () => boolean;
+    /** Whether the Host has the native command runtime needed by detached compact.
+     *  Authenticated callers are peers (`peer:<nodeId>`) and paired desktop
+     *  devices alike: the admission below only requires a device id plus this
+     *  capability, and the access boundary stays the SHARE table through
+     *  {@link decideInvoke} on the `agentId` field. Never widen that by
+     *  exempting peers from the share check, and never narrow it by requiring
+     *  an `ordinaryDevice`: a peer that can reach a shared session over the
+     *  relay can compact it too. */
+    supportsAsyncCompact?: () => boolean;
+    /** The live worker service, which the search plugin can add or remove independently. */
+    getConversationSearch?: () => unknown;
+    /** Create and submit on behalf of an authenticated paired device. */
+    describeDraftModelControls?: (address: DraftControlsAddress) => Promise<DraftModelControls>;
+    createWithFirstMessage?: (device: string, request: unknown, authorize: (phase: 'admission' | 'share') => void) => Promise<{
+        sessionId: string;
+    }>;
+    /** List read-only Workspace paths on behalf of an authenticated paired device. */
+    listDraftFileCandidates?: ListDraftFileCandidates;
+    describeDraftPermissions?: DraftPermissionPolicy['catalog'];
+    listDraftSkillCandidates?: ListDraftSkillCandidates;
     /** Ancestor lookup for subagent reachability; defaults to "no parent". */
     parentOf?: (id: string) => string | undefined;
     /** Live volatile toggle authorizing paired remote clients to inspect and
@@ -135,6 +171,8 @@ export interface RelayHandlerOptions {
      * reverse proxies from timing the idle stream away); defaults to 15000.
      * Tests inject a small value. */
     heartbeatMs?: number;
+    /** Live per-device stream limit, accepted from 1 to 128 and defaulting to 32. */
+    maxStreamsPerDevice?: () => unknown;
     /** How long a stream's finish may wait for a backed-up write buffer to
      * drain before the response is destroyed (T43-A: a client that stopped
      * reading must not pin the viewer count and the device budget forever);
@@ -190,6 +228,8 @@ export interface RelayHandler {
     /** How many session-scoped relay streams currently reference the session
      * (across all devices). */
     viewerCount(sessionId: string): number;
+    /** Prevent pending page replies from publishing a pre-rewind cut of this session. */
+    invalidateHistoryPages(sessionId: string): void;
     /** End every currently open stream: each client gets one
      * `error{code:'server-restart'}` line, then the response ends (a client
      * that stopped reading is destroyed after {@link RelayHandlerOptions.endDrainTimeoutMs}),
@@ -219,7 +259,7 @@ export declare function loadServerId(home: string): string;
 export declare function resolveDshVersion(): string;
 /** Whether the client opted into negotiated `x-zr-content-encoding: gzip`. */
 export declare function acceptsZrGzip(req: IncomingMessage): boolean;
-export declare function responseCompressedJson(req: IncomingMessage, res: ServerResponse, status: number, payload: unknown): Promise<void>;
+export declare function responseCompressedJson(req: IncomingMessage, res: ServerResponse, status: number, payload: unknown, authorize?: () => string | undefined): Promise<void>;
 export type KnownCursorEvalResult = {
     mode: 'full';
     snapshot: Record<string, unknown>;

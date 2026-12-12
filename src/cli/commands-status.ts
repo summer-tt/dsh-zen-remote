@@ -82,9 +82,7 @@ export function bridgeLabelOf(t: CliTranslator, value: unknown): string {
   return t('status.client.bridgeCount', { count: bridged })
 }
 
-/** The peer gateway admission label (PG-10): the seven engine states
- * translated, an unknown value rendered as-is. Shared with the `peer`
- * command family's own renderings. */
+/** Peer gateway admission labels shared with the `peer` command family. */
 export function gatewayStateLabel(t: CliTranslator, value: unknown): string {
   switch (value) {
     case 'idle': return t('peer.gateway.idle')
@@ -93,6 +91,7 @@ export function gatewayStateLabel(t: CliTranslator, value: unknown): string {
     case 'authorized': return t('peer.gateway.authorized')
     case 'paused': return t('peer.gateway.paused')
     case 'revoked': return t('peer.gateway.revoked')
+    case 'replaced': return t('peer.gateway.replaced')
     case 'identity-error': return t('peer.gateway.identity-error')
     case 'offline': return t('peer.gateway.offline')
     default: return stringOf(value) === '' ? t('peer.gateway.offline') : String(value)

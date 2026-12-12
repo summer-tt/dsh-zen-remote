@@ -46,7 +46,7 @@ test('HostedPwaManager + CSR: builds valid ECDSA PKCS#10 CSR, authenticates via 
   const csrFile = path.join(certTemp, 'test.csr.pem')
   fs.writeFileSync(csrFile, csrPem)
   const csrText = execFileSync('openssl', ['req', '-in', csrFile, '-noout', '-verify', '-text'], { encoding: 'utf8' })
-  assert.match(csrText, new RegExp(`CN=${fqdn}`))
+  assert.ok(csrText.replace(/\s*=\s*/gu, '=').includes(`CN=${fqdn}`))
   assert.match(csrText, new RegExp(`DNS:${fqdn}`))
 
   const edPub = crypto.createPublicKey({

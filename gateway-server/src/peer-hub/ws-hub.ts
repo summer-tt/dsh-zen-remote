@@ -376,6 +376,8 @@ export class PeerWsHub {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   /** 已授权在线路由表：networkId → nodeId → 连接 */
   private readonly conns = new Map<string, Map<string, ConnState>>();
+  // 只记录曾经授权并断开的成员。宽限期结束后，对端仍可能保留离线挂载。
+  private readonly offlineMembers = new Map<string, Set<string>>();
   private readonly reconnectGraceMs: number;
   private readonly reconnecting = new Map<string, { conn: ConnState; deadline: number; timer: NodeJS.Timeout }>();
   /** 挂起池：pending / mismatch 共用，等待 approve / repin */
@@ -586,6 +588,7 @@ export class PeerWsHub {
     this.closed = true;
     for (const { timer } of this.reconnecting.values()) clearTimeout(timer);
     this.reconnecting.clear();
+    this.offlineMembers.clear();
     if (this.rateTimer !== null) clearInterval(this.rateTimer);
     if (this.flushTimer !== null) clearInterval(this.flushTimer);
     this.rateTimer = null;
@@ -889,10 +892,14 @@ export class PeerWsHub {
         for (const other of this.conns.get(conn.networkId)?.values() ?? []) {
           other.pathReports.delete(conn.nodeId);
         }
-        const left = { type: 'peer-left', nodeId: conn.nodeId };
+        const offline = this.offlineMembers.get(conn.networkId) ?? new Set<string>();
+        offline.add(conn.nodeId);
+        this.offlineMembers.set(conn.networkId, offline);
+        // 只有当前授权连接的关闭才是离线。旧客户端忽略 reason，沿用 peer-left 语义。
+        const left = { type: 'peer-left', nodeId: conn.nodeId, reason: 'offline' };
         if (!this.closed && (code === 1006 || code === 1012) && conn.continuityId !== undefined) {
           const key = connKey(conn.networkId, conn.nodeId);
-          const timer = setTimeout(() => this.finishReconnectGrace(key, true), this.reconnectGraceMs);
+          const timer = setTimeout(() => this.finishReconnectGrace(key, 'offline'), this.reconnectGraceMs);
           timer.unref();
           this.reconnecting.set(key, { conn, timer, deadline: this.now() + this.reconnectGraceMs });
           this.broadcast(conn.networkId, left, conn.nodeId, 'legacy');
@@ -917,12 +924,29 @@ export class PeerWsHub {
     }
   }
 
-  private finishReconnectGrace(key: string, notify: boolean, type: 'peer-left' | 'peer-paused' = 'peer-left'): void {
+  private forgetOfflineMember(networkId: string, nodeId: string): boolean {
+    const offline = this.offlineMembers.get(networkId);
+    if (!offline?.delete(nodeId)) return false;
+    if (offline.size === 0) this.offlineMembers.delete(networkId);
+    return true;
+  }
+
+  private revokeOfflineMember(networkId: string, nodeId: string): void {
+    if (!this.forgetOfflineMember(networkId, nodeId)) return;
+    this.finishReconnectGrace(connKey(networkId, nodeId), 'silent');
+    this.broadcast(networkId, { type: 'peer-left', nodeId }, nodeId);
+  }
+
+  private finishReconnectGrace(key: string, outcome: 'silent' | 'offline' | 'left'): void {
     const entry = this.reconnecting.get(key);
     if (entry === undefined) return;
     clearTimeout(entry.timer);
     this.reconnecting.delete(key);
-    if (notify) this.broadcast(entry.conn.networkId, { type, nodeId: entry.conn.nodeId }, entry.conn.nodeId, 'continuity');
+    if (outcome === 'silent') return;
+    const { networkId, nodeId } = entry.conn;
+    this.broadcast(networkId, {
+      type: 'peer-left', nodeId, ...(outcome === 'offline' ? { reason: 'offline' } : {}),
+    }, nodeId, 'continuity');
   }
 
   private assignContinuity(conn: ConnState): void {
@@ -935,11 +959,13 @@ export class PeerWsHub {
       conn.continuityId = (same ? previous.continuityId : undefined) ?? randomBytes(16).toString('hex');
     }
     const resumed = conn.continuityId !== undefined && previous?.continuityId === conn.continuityId;
-    this.finishReconnectGrace(key, !resumed);
+    // 同一公钥重启进程会更换 runtimeId，原连接离线但成员资格仍有效。
+    this.finishReconnectGrace(key, resumed ? 'silent' : grace?.conn.publicKeyHex === conn.publicKeyHex ? 'offline' : 'left');
   }
 
   /** 登记进内存路由表并通知全网（welcome 已由调用方先行下发） */
   private registerAndAnnounce(conn: ConnState): void {
+    this.forgetOfflineMember(conn.networkId, conn.nodeId);
     try { this.relayMeter?.prepareNetwork(conn.networkId, !this.relayAuthority?.metersNetwork(conn.networkId)); }
     catch { /* The data path fails closed. */ }
     conn.state = 'authorized';
@@ -1272,6 +1298,12 @@ export class PeerWsHub {
       deny(ws, code === 'limit-reached' ? 'network is full' : 'join attempt rejected by gateway');
       return null;
     }
+    // 入网写入已生效，即使申请方在等候期间断开，也要清理旧授权。首次申请
+    // 没有已离线的授权记录，不会触发撤权；过期结果由更新的成员操作处理。
+    if ((member?.status === 'pending' || member?.status === 'mismatch') &&
+        (this.memberEpochs.get(connKey(networkId, nodeId)) ?? 0) === memberEpoch) {
+      this.revokeOfflineMember(networkId, nodeId);
+    }
     if (isAborted()) return null;
     if (member === null) {
       deny(ws, message['joinPermit'] === undefined ? 'join key rejected' : 'pairing permit rejected');
@@ -1336,7 +1368,8 @@ export class PeerWsHub {
         return conn;
       }
       case 'pending': {
-        this.finishReconnectGrace(connKey(networkId, nodeId), true);
+        // 旧连接可能在上方异步准入复查期间才断开，挂起前再检查一次（mismatch 同理）。
+        this.revokeOfflineMember(networkId, nodeId);
         const hangKey = connKey(networkId, nodeId);
         const oldHang = this.hanging.get(hangKey);
         if (oldHang !== undefined) this.killConn(oldHang, 'replaced by a new connection');
@@ -1353,7 +1386,7 @@ export class PeerWsHub {
         return conn;
       }
       case 'mismatch': {
-        this.finishReconnectGrace(connKey(networkId, nodeId), true);
+        this.revokeOfflineMember(networkId, nodeId);
         const hangKey = connKey(networkId, nodeId);
         const oldHang = this.hanging.get(hangKey);
         if (oldHang !== undefined) this.killConn(oldHang, 'replaced by a new connection');
@@ -1369,7 +1402,7 @@ export class PeerWsHub {
         return conn;
       }
       case 'paused': {
-        this.finishReconnectGrace(connKey(networkId, nodeId), true);
+        this.finishReconnectGrace(connKey(networkId, nodeId), 'left');
         // PC-03：新版节点（pauseHold 能力位）保留受限控制连接等待管理员
         // resume（原地恢复，无需重新入网）；旧版节点维持既有语义——告知
         // 原因并关闭，由节点重启/手工入网恢复。
@@ -1791,7 +1824,15 @@ export class PeerWsHub {
     // reject/repin/remove 全部覆盖；重复动作幂等（代次递增本身无可见效果）。
     if (event.action !== 'rename') {
       this.memberEpochs.set(key, (this.memberEpochs.get(key) ?? 0) + 1);
-      this.finishReconnectGrace(key, true, event.action === 'pause' ? 'peer-paused' : 'peer-left');
+      // 暂停和移除由下方分支统一广播给所有节点，避免宽限期内重复通知。
+      if (event.action === 'pause' || event.action === 'remove') {
+        this.forgetOfflineMember(event.networkId, event.nodeId);
+        this.finishReconnectGrace(key, 'silent');
+      } else if (event.action === 'reject' || event.action === 'repin') {
+        this.revokeOfflineMember(event.networkId, event.nodeId);
+      } else {
+        this.finishReconnectGrace(key, 'offline');
+      }
     }
     switch (event.action) {
       case 'approve':
@@ -1815,9 +1856,9 @@ export class PeerWsHub {
         // 提升的 await 窗口）之后的 pause 都使旧晋升失效；已在暂停池的重复
         // pause 幂等（代次递增本身无可见效果）
         const conn = this.conns.get(event.networkId)?.get(event.nodeId);
-        if (conn === undefined) break; // 已离线或已在暂停池：无连接动作
+        if (conn === undefined && this.pausedConns.has(key)) break;
         this.broadcast(event.networkId, { type: 'peer-paused', nodeId: event.nodeId }, event.nodeId);
-        this.demoteToPaused(conn);
+        if (conn !== undefined) this.demoteToPaused(conn);
         void this.publishTopology(event.networkId);
         break;
       }
@@ -1831,8 +1872,8 @@ export class PeerWsHub {
       case 'remove': {
         this.limiter.removeNode(event.networkId, event.nodeId);
         const conn = this.conns.get(event.networkId)?.get(event.nodeId);
+        this.broadcast(event.networkId, { type: 'peer-left', nodeId: event.nodeId }, event.nodeId);
         if (conn !== undefined) {
-          this.broadcast(event.networkId, { type: 'peer-left', nodeId: event.nodeId }, event.nodeId);
           this.killConn(conn, 'removed from network');
         }
         const hang = this.hanging.get(key);
@@ -2072,8 +2113,9 @@ export class PeerWsHub {
   }
 
   private onNetworkDeleted(networkId: string): void {
+    this.offlineMembers.delete(networkId);
     for (const [key, entry] of this.reconnecting) {
-      if (entry.conn.networkId === networkId) this.finishReconnectGrace(key, true);
+      if (entry.conn.networkId === networkId) this.finishReconnectGrace(key, 'left');
     }
     const net = this.conns.get(networkId);
     if (net !== undefined) {
@@ -2258,8 +2300,11 @@ export class PeerWsHub {
 
   private onUserDisabled(userId: string): void {
     this.ownerDisabledEpoch.set(userId, ++this.admissionEpoch);
+    for (const networkId of this.offlineMembers.keys()) {
+      if (this.networkOwnerById.get(networkId) === userId) this.offlineMembers.delete(networkId);
+    }
     for (const [key, entry] of this.reconnecting) {
-      if (entry.conn.ownerId === userId) this.finishReconnectGrace(key, true);
+      if (entry.conn.ownerId === userId) this.finishReconnectGrace(key, 'left');
     }
     // 连接的 ownerId 是「网络归属者」：停用某租户即踢掉其名下全部网络的
     // 全部在线节点——收 peer-left 的对象自己也在被踢，广播没有意义，

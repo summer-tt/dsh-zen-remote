@@ -1,4 +1,6 @@
 import { RESTART_FIELDS } from '../restart-fields.ts'
+import { HOST_APPEARANCE_FIELD, HOST_COLORS, hostColorHex, normalizeHostHexColor, parseHostAppearance, type HostHexColor, type HostStyle } from './session-host-appearance.ts'
+import { pairedHostStyleOps } from './paired-host-appearance.ts'
 import { derivePluginBridgeStatuses, type PluginBridgeStatusView } from './plugin-bridge.ts'
 
 export type ConfigSource = 'env' | 'row' | 'file' | 'default'
@@ -112,6 +114,7 @@ export const DEVICE_TOKEN_FIELD = 'deviceToken'
  * servers answer neither.
  */
 export interface ClientStatusBody {
+  appearanceProfile?: unknown
   /** The probe vocabulary (`connected` / `unreachable` / `revoked` /
    * `unexpected`), the row's two own answers (`unpaired` / `invalid-url`),
    * the relay verdicts (`revoked` / `incompatible`) — and, since the
@@ -172,6 +175,9 @@ export interface ClientCompatView {
 export interface ClientServerView {
   entryId: string
   serverId: string
+  confirmedPairingId?: string
+  pairingDeviceId?: string
+  identityPending?: true
   serverUrl: string
   serverName: string
   displayName: string
@@ -196,6 +202,9 @@ export interface ClientConnectionView {
   pluginBridge: PluginBridgeStatusView[] | undefined
   pluginRouteIntercept: { installed: boolean; reasons: string[] } | undefined
   uploadProbe: Readonly<Record<string, unknown>> | undefined
+  appearanceProfile?: string
+  /** MS-6: every paired server of the pool, in pairing order. Empty on a
+   * legacy body (or a row-less unpaired answer) — the pre-MS-6 page shape. */
   servers: readonly ClientServerView[]
   maxServers: number
   limitReached: boolean
@@ -226,6 +235,9 @@ function deriveClientServerView(value: unknown): ClientServerView | undefined {
   return {
     entryId,
     serverId: asStringSet(record.serverId),
+    ...(typeof record.confirmedPairingId === 'string' ? { confirmedPairingId: record.confirmedPairingId } : {}),
+    ...(typeof record.pairingDeviceId === 'string' ? { pairingDeviceId: record.pairingDeviceId } : {}),
+    ...(record.identityPending === true ? { identityPending: true } : {}),
     serverUrl: asStringSet(record.serverUrl),
     serverName: asStringSet(record.serverName),
     displayName: asStringSet(record.displayName),
@@ -320,6 +332,7 @@ export function deriveClientStatusView(body: ClientStatusBody): ClientConnection
     uploadProbe: safe.serviceProbe !== null && typeof safe.serviceProbe === 'object'
       ? Object.freeze({ ...(safe.serviceProbe as Record<string, unknown>) })
       : undefined,
+    ...(typeof safe.appearanceProfile === 'string' ? { appearanceProfile: safe.appearanceProfile } : {}),
     servers,
     maxServers,
     limitReached: servers.length >= maxServers,
@@ -342,8 +355,12 @@ export interface PeerSyncReadinessView {
 export interface PeerStatusView {
   configured: boolean
   nodeId: string
+  /** The engine's gateway state word verbatim (`authorized`,
+   * `pending-approval`, `connecting`, `offline`, `unconfigured`,
+   * `mismatch`, `paused`, `revoked`, `replaced`, `incompatible`, `identity-error`). */
   gatewayState: string
   identityError?: string | undefined
+  /** Optional reason from the gateway's denial. */
   deniedReason?: string | undefined
   pauseReason?: 'member' | 'quota' | undefined
   relayQuotaExhausted?: boolean | undefined
@@ -656,6 +673,9 @@ export interface ClaimRouteBody {
    * `entryId` — the token never reaches the browser in pool mode). The
    * wizard records it as the step-3 selected server. */
   entryId?: unknown
+  previousServerId?: unknown
+  appearanceProfile?: unknown
+  /** The normalized address the backend validated — what the form writes. */
   serverUrl?: unknown
   code?: string
   message?: string
@@ -1298,6 +1318,44 @@ export class ZenRemoteSettingsForm {
     return this.directWrite([{ op: 'unset', path: [DEVICE_TOKEN_FIELD] }])
   }
 
+  /** Set the icon that this Host publishes to connected clients. */
+  async writeServerIcon(icon: import('../host-icons.ts').SelectableHostIcon): Promise<boolean> {
+    return this.directWrite([{ op: 'set', path: ['serverIcon'], value: icon }])
+  }
+
+  /** Persist a host appearance change alongside the row's other instant edits. */
+  async writeHostAppearance(op: SettingsFormOp): Promise<boolean> {
+    return this.writeHostAppearanceFields([op])
+  }
+
+  async writeHostAppearanceFields(ops: readonly SettingsFormOp[]): Promise<boolean> {
+    return this.directWrite(ops.map(op => ({ ...op, path: [HOST_APPEARANCE_FIELD, ...op.path] })))
+  }
+
+  /** Add a reusable color using the live revision and preserve existing entries. */
+  async addHostAppearanceColor(value: HostHexColor): Promise<boolean> {
+    const color = normalizeHostHexColor(value)
+    if (!color) return false
+    return this.directWrite(snapshot => {
+      const { customColors } = parseHostAppearance(snapshot.value?.[HOST_APPEARANCE_FIELD])
+      if (customColors.includes(color) || HOST_COLORS.some(preset => hostColorHex(preset) === color)) return []
+      return [{ op: 'set', path: [HOST_APPEARANCE_FIELD, 'customColors'], value: [...customColors, color] }]
+    })
+  }
+
+  async writePairedHostAppearance(hostId: string, draft: HostStyle, existingHostIds: readonly string[]): Promise<boolean> {
+    return this.directWrite(snapshot => pairedHostStyleOps(hostId, draft, snapshot.value?.[HOST_APPEARANCE_FIELD], existingHostIds)
+      .map(op => ({ ...op, path: [HOST_APPEARANCE_FIELD, ...op.path] })))
+  }
+
+  /**
+   * Drop ONE field's staged draft (T60): after the pairing write landed the
+   * name in the row, the draft that produced it is stale — it now equals the
+   * displayed value, and keeping it would show a phantom "overridden" badge.
+   * The revision fence goes with the last draft (there is nothing staged
+   * left to fence); an in-flight save-failure flag is not touched — that is
+   * the staged-save surface's own story.
+   */
   discardField(field: string): void {
     if (!this.staged.delete(field)) return
     if (this.staged.size === 0) this.stagedRevision = undefined
@@ -1308,9 +1366,16 @@ export class ZenRemoteSettingsForm {
     return this.staged.has(field)
   }
 
-  private async directWrite(ops: SettingsFormOp[]): Promise<boolean> {
+  /**
+   * The shared write path of the two pairing flows. Deliberately does NOT
+   * touch the frame's `failed` flag — a refused pairing write surfaces in
+   * the client group's own copy, not as a staged-save failure.
+   */
+  private async directWrite(plan: SettingsFormOp[] | ((snapshot: SettingsFormScopeSnapshot) => SettingsFormOp[])): Promise<boolean> {
     const snap = this.scope.getSnapshot()
     if (snap.status !== 'ready' || !snap.writable || this.saving) return false
+    const ops = typeof plan === 'function' ? plan(snap) : plan
+    if (ops.length === 0) return true
     this.saving = true
     this.publish()
     try {

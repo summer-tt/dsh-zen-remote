@@ -15,6 +15,9 @@ export interface PairedServerRecord {
     /** The server's 8-hex id as of the last completed handshake; unset until
      * the first one succeeds. */
     serverId?: string;
+    /** Existing serverId belongs to an earlier pairing until the new credentials handshake. */
+    identityPending?: true;
+    /** The server's display name as of the last completed handshake. */
     serverName?: string;
     deviceId?: string;
     deviceName?: string;
@@ -89,6 +92,8 @@ export interface ZenRemoteStateFile {
     version: 1;
     serverId?: string;
     sessions?: Record<string, PersistedShareRow>;
+    /** Sessions whose initial remote share has already been issued. */
+    conversationShares?: string[];
     servers?: PairedServerRecord[];
     /** PG-2: the peer halves' three blocks — identity, network membership,
      * TOFU anchors. `version` stays 1: readers of the older layout see a file

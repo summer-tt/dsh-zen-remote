@@ -63,8 +63,9 @@ export interface PluginLoopback {
      * this module's. Throws {@link LoopbackAuthError} when the cookie cannot
      * be obtained; every other failure (target unreachable, the signal
      * aborted, the body dying mid-flight) rejects with the underlying error
-     * and is the caller's `internal`/hang-up case. */
-    request(method: string, path: string, query: string, headers: PluginLoopbackHeaders, body: import('node:http').IncomingMessage | import('node:stream').Readable | null, signal: AbortSignal): Promise<PluginLoopbackResponse>;
+     * and is the caller's `internal`/hang-up case. `beforeDispatch` can recheck
+     * authorization after cookie exchange, immediately before sending. */
+    request(method: string, path: string, query: string, headers: PluginLoopbackHeaders, body: import('node:http').IncomingMessage | import('node:stream').Readable | null, signal: AbortSignal, beforeDispatch?: () => void): Promise<PluginLoopbackResponse>;
 }
 export declare function createPluginLoopback(options: CreatePluginLoopbackOptions): PluginLoopback;
 export { isLoopbackAuthError };

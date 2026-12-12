@@ -97,7 +97,8 @@ test('desktop shell: the settings page still registers (locale + row config bloc
   try {
     const { registerSettingsPage } = await import('../src/client/settings/register-settings.ts')
     const { ctx, calls } = fakeCtx()
-    registerSettingsPage(ctx, stubSection)
+    const { createHostAppearanceStore } = await import('../src/client-data/session-host-appearance.ts')
+    registerSettingsPage(ctx, stubSection, createHostAppearanceStore())
 
     runEffect(calls, 'dsh-mobile-nav: dictionaries')
     assert.equal(calls.localeRegisters.length, 1)
@@ -124,7 +125,8 @@ test('plain web: the settings page registers the same way', async () => {
   assert.ok(!('dshDesktop' in globalThis))
   const { registerSettingsPage } = await import('../src/client/settings/register-settings.ts')
   const { ctx, calls } = fakeCtx()
-  registerSettingsPage(ctx, stubSection)
+  const { createHostAppearanceStore } = await import('../src/client-data/session-host-appearance.ts')
+  registerSettingsPage(ctx, stubSection, createHostAppearanceStore())
   runEffect(calls, 'dsh-mobile-nav: dictionaries')
   assert.equal(calls.localeRegisters.length, 1)
   const formsCalls = driveConfigForms(ctx)
@@ -135,17 +137,19 @@ test('plain web: the settings page registers the same way', async () => {
 test('configForms is lazy: nothing outside the ctx.inject callback touches it', async () => {
   const { registerSettingsPage } = await import('../src/client/settings/register-settings.ts')
   const { ctx, calls } = fakeCtx()
-  registerSettingsPage(ctx, stubSection)
+  const { createHostAppearanceStore } = await import('../src/client-data/session-host-appearance.ts')
+  registerSettingsPage(ctx, stubSection, createHostAppearanceStore())
   assert.deepEqual(calls.slotsRegistered, [])
   assert.deepEqual(calls.injects.map((call) => call.services), [['configForms']])
 })
 
 test('apply order guard: registerSettingsPage, registerRemoteShareUi, registerRemoteStatusUi, and installRemoteSessionGuard run before the desktop gate', () => {
   const source = readFileSync(join(ROOT, 'src', 'client', 'index.tsx'), 'utf8')
-  const gateAt = source.indexOf('if (isDesktopShell()) return')
+  const gateAt = source.indexOf('if (nativeDesktopUi) return')
   assert.ok(gateAt !== -1)
   for (const call of [
-    'registerSettingsPage(ctx, SettingsSection)',
+    'registerSettingsPage(ctx, SettingsSection, hostAppearance)',
+    'registerSessionHostIcons(ctx, hostAppearance, SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover, WorkspaceHostIdentity)',
     'registerRemoteShareUi(ctx, RemoteHeaderIcon, RemoteShareMenuItem)',
     'registerRemoteStatusUi(ctx, RemoteStatusIcon, RemoteComposerBanner)',
     'installRemoteSessionGuard(ctx)',
@@ -157,6 +161,44 @@ test('apply order guard: registerSettingsPage, registerRemoteShareUi, registerRe
   const injectMatch = source.match(/export const inject = \[([^\]]*)\]/)
   assert.notEqual(injectMatch, null)
   assert.equal(injectMatch[1].includes('configForms'), false)
+})
+
+test('session ownership uses the native sidebar trailing and hover slots', async () => {
+  const { createHostAppearanceStore } = await import('../src/client-data/session-host-appearance.ts')
+  const { registerSessionHostIcons } = await import('../src/client/session-host-register.ts')
+  const { ctx, calls } = fakeCtx()
+  const appearance = createHostAppearanceStore()
+  const sidebar = () => null
+  const header = () => null
+  const hover = () => null
+  const workspace = () => null
+  registerSessionHostIcons(ctx, appearance, sidebar, header, hover, workspace)
+  const byName = new Map(calls.slotsRegistered.map(entry => [entry.options.name, entry]))
+  assert.deepEqual([...byName.keys()], [
+    'sidebar.workspace.row.identity', 'sidebar.session.row.trailing', 'sidebar.session.row.hover',
+    'better-session-topbar.workspace.icon', 'conversation.session.header.actions',
+  ])
+  assert.equal(byName.get('sidebar.workspace.row.identity').component, workspace)
+  assert.equal(byName.get('sidebar.session.row.trailing').component, sidebar)
+  const occupancy = byName.get('sidebar.session.row.trailing').options.inject().workspaceIdentityActive
+  assert.equal(occupancy.getSnapshot(), false, 'old Clients have no workspace seat')
+  ctx.slots.entriesOfSlot = key => [byName.get(key)]
+  assert.equal(occupancy.getSnapshot(), true)
+  ctx.slots.entriesOfSlot = () => [{ component: () => null }]
+  assert.equal(occupancy.getSnapshot(), false, 'another winning provider leaves the session glyph visible')
+  assert.equal(byName.get('sidebar.session.row.hover').component, hover)
+  const headerEntry = byName.get('conversation.session.header.actions')
+  assert.equal(headerEntry.component, header)
+  assert.equal(byName.get('better-session-topbar.workspace.icon').component, header)
+  const embedded = headerEntry.options.inject().workspaceIconActive
+  ctx.slots.entriesOfSlot = () => []
+  assert.equal(embedded.getSnapshot(), false, 'older topbars keep the separate Host icon')
+  ctx.slots.entriesOfSlot = key => [byName.get(key)]
+  assert.equal(embedded.getSnapshot(), true, 'the embedded icon replaces the separate Host icon')
+  for (const { options } of byName.values()) {
+    assert.equal(options.inject().appearance, appearance)
+    assert.equal(options.locale, 'mobileNav')
+  }
 })
 
 test('T33b: desktop shell — the remote icon and menu item still register (both slots + styles)', async () => {
@@ -286,10 +328,11 @@ test('T34: desktop shell — the status icon and composer banner register and re
     const share = icon.options.inject()
     assert.equal(typeof share.status.subscribe, 'function')
     assert.equal(typeof share.status.getSnapshot, 'function')
+    assert.equal(banner.component, bannerComponent)
     const bannerShare = banner.options.inject('zr~abcd1234~session-a')
-    assert.equal(typeof bannerShare.setComposerBlock, 'function')
-    bannerShare.setComposerBlock('reason')
-    bannerShare.setComposerBlock(undefined)
+    assert.equal(typeof bannerShare.holdComposerBlock, 'function')
+    assert.equal(bannerShare.supportsComposerBanner(), false)
+    assert.equal(bannerShare.holdComposerBlock('reason'), undefined)
   } finally {
     delete globalThis.dshDesktop
   }
@@ -303,12 +346,53 @@ test('T34: desktop shell — the status icon and composer banner register and re
     assert.ok(source.includes('subscribeIfVirtual(status, sessionId'))
     assert.ok(source.includes('return null'))
   }
-  const banner = readFileSync(join(ROOT, 'src', 'client', 'RemoteComposerBanner.tsx'), 'utf8')
-  assert.ok(banner.includes('setComposerBlock(text)'))
-  assert.ok(banner.includes('setComposerBlock(undefined)'))
+  const icon = readFileSync(join(ROOT, 'src', 'client', 'RemoteStatusIcon.tsx'), 'utf8')
+  assert.match(icon, /<span\b[^>]*\brole="img"[^>]*\baria-label=/s)
+  assert.doesNotMatch(icon, /<button\b|\b(?:tabIndex|onClick|onKeyDown|onKeyUp)\s*=|\.unshare\(/)
   const css = readFileSync(join(ROOT, 'src', 'client', 'remote-status-css.ts'), 'utf8')
   assert.ok(!css.includes('data-zr-remote-readonly'))
   assert.ok(!css.includes('width: 100%'))
+})
+
+test('remote composer uses the native banner only on capable Core and keeps each occurrence blocked until release', async () => {
+  const { registerRemoteStatusUi } = await import('../src/client/remote-status-register.ts')
+  const { ctx, calls } = fakeCtx()
+  registerRemoteStatusUi(ctx, () => null, () => null)
+  const { options } = calls.slotsRegistered.find(({ options }) => options.name === 'conversation.input.dock')
+  const remote = 'zr~abcd1234~session-a'
+  const other = 'zr~abcd1234~session-b'
+  const dock = options.inject(remote)
+  const otherDock = options.inject(other)
+  const active = new Map()
+  const registry = {
+    set(sessionId, block) {
+      if (block === undefined) active.delete(sessionId)
+      else active.set(sessionId, block)
+    },
+  }
+  ctx.get = (name) => name === 'conversation' ? { blocks: registry } : undefined
+
+  assert.equal(dock.supportsComposerBanner(), false)
+  const releaseLegacy = dock.holdComposerBlock('legacy offline', true)
+  assert.deepEqual(active.get(remote), { reason: 'legacy offline', allowOfflineStaging: true })
+  releaseLegacy()
+  assert.equal(active.has(remote), false)
+
+  registry.supportsBanner = true
+  assert.equal(dock.supportsComposerBanner(), true)
+  // Two occurrences use the same session-scoped inject face in Core.
+  const releaseMain = dock.holdComposerBlock('offline', true)
+  const releaseEmbedded = dock.holdComposerBlock('offline', true)
+  const releaseOther = otherDock.holdComposerBlock('closed')
+  assert.deepEqual(active.get(remote), { reason: 'offline', allowOfflineStaging: true, presentation: 'banner' })
+  assert.deepEqual(active.get(other), { reason: 'closed', presentation: 'banner' })
+  releaseMain()
+  assert.equal(active.get(remote).reason, 'offline')
+  releaseEmbedded()
+  assert.equal(active.has(remote), false)
+  assert.equal(active.get(other).reason, 'closed')
+  releaseOther()
+  assert.equal(active.size, 0)
 })
 
 test('T53 & CP5: better-sidebar rules stay out of compat.css.ts; RemoteHeaderIcon uses subscribeIfNotPhoneShell', () => {

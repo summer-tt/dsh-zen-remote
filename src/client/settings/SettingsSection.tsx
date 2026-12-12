@@ -1,3 +1,39 @@
+/**
+ * The dsh-zen-remote plugin row's settings block on the Plugins manager
+ * (T15 + T15-fix + T16 + T17): the staged row fields inside the official
+ * settings-form frame ending in its one save control, and BELOW the form —
+ * outside it, so they still render when the configuration namespace is not
+ * served — the instant-operation areas. Which areas render follows the row's
+ * SAVED role, read from the configForms snapshot's row document — never from
+ * a status body (T16-fix 3); when that document carries no role at all (the
+ * value lives only in `lan-gate.config.json`), the page probes the
+ * lightweight client-config route (both roles register it) for the EFFECTIVE
+ * role (T17). A host shows gateway status, pairing, device list and the push
+ * probe (POSTing the same-origin admin routes and re-reading `admin/status`);
+ * a client shows the server connection form, the connection status line and
+ * unpairing (against `client/status`, T16) and NEVER polls `admin/*` — on a
+ * client deployment those routes do not exist, and a stale kept body would
+ * pin the page to the old role. The poll choice waits out the snapshot's
+ * loading state — and the probe, when the row cannot answer — for the same
+ * reason. Only field edits stage and save through `ZenRemoteSettingsForm`.
+ *
+ * Status refreshes never clear what is already on screen (T15-fix 1): a
+ * failed refresh keeps the last ready data and says so in a banner — only a
+ * failed FIRST load enters the error state, because saving a restart-required
+ * field reloads the plugin row (T17) and the first post-save refresh can land
+ * inside that reload window (further pulls follow at 1.5s, and for a
+ * row-reloading save at 3s and 6s, T17b). Every status request carries a
+ * latest-wins ticket (T15-fix 4), so an earlier request that answers late
+ * cannot overwrite newer data.
+ *
+ * Opened through the gateway (`viaGateway`, i.e. on a phone or another
+ * browser) the server-local buttons disable and a notice says so — and until
+ * one status load answers from the server itself, they count as remote. The
+ * summary view renders its one-liner alone and never fetches a thing.
+ */
+
+import { confirmedAppearanceHost, readPendingHostAppearances, storePendingHostAppearances } from '../../client-data/paired-host-appearance.ts'
+import { isSessionHostId } from '../../client-data/session-host-appearance.ts'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
@@ -262,6 +298,7 @@ function peerStateCopyOf(
     case 'mismatch': return t('wizard.peer.mismatch')
     case 'identity-error': return t('wizard.peer.identityError')
     case 'incompatible': return t('wizard.peer.incompatible')
+    case 'replaced': return t('wizard.peer.replaced')
     case 'paused':
       return pauseReason === 'quota' ? t('wizard.peer.pausedQuota') : t('wizard.peer.revoked')
     case 'revoked': {
@@ -355,6 +392,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [pairCode, setPairCode] = useState('')
   const [claimBusy, setClaimBusy] = useState(false)
   const [claimFail, setClaimFail] = useState<PairFail | null>(null)
+  const [pendingAppearances, setPendingAppearances] = useState(readPendingHostAppearances)
+  const [appearanceWriteFailed, setAppearanceWriteFailed] = useState(false)
+  const appearanceWrite = useRef(false)
   const [unpairBusy, setUnpairBusy] = useState(false)
   const [unpairDone, setUnpairDone] = useState(false)
   const [reconnectBusy, setReconnectBusy] = useState(false)
@@ -416,6 +456,23 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const hostedGateway = adminBody?.gateway?.hosted
   const remoteEnvsSupport = deriveRemoteEnvironmentsSupport(adminBody)
   const serverRows: readonly ClientServerView[] = clientView?.servers ?? []
+  const readyAppearance = pendingAppearances.find(pending => confirmedAppearanceHost(pending, serverRows, clientView?.appearanceProfile) !== undefined)
+  const appearanceHost = readyAppearance && confirmedAppearanceHost(readyAppearance, serverRows, clientView?.appearanceProfile)
+  useEffect(() => {
+    if (!readyAppearance || !appearanceHost || !form.writable || !form.available || form.saving || appearanceWriteFailed || appearanceWrite.current) return
+    appearanceWrite.current = true
+    void config.writePairedHostAppearance(appearanceHost, readyAppearance.style, readyAppearance.existingHostIds ?? []).then(saved => {
+      appearanceWrite.current = false
+      if (!saved) {
+        setAppearanceWriteFailed(true)
+        return
+      }
+      const next = readPendingHostAppearances().filter(pending => pending.entryId !== readyAppearance.entryId || pending.pairingId !== readyAppearance.pairingId)
+      storePendingHostAppearances(next)
+      setPendingAppearances(next)
+    })
+  }, [readyAppearance, appearanceHost, appearanceWriteFailed, form.writable, form.available, form.saving, config])
+
   // #56: the 立即重连 entries key off the REAL offline state, never the
   // presence of a scheduled retry — the ladder can legitimately sit
   // offline with no timer armed (a handshake a retry joined just died),
@@ -877,10 +934,24 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
       })
       const body = await res.json().catch(() => ({})) as ClaimRouteBody
       if (res.ok && body.ok === true) {
-        // MS-5/MS-7: the backend landed the pairing straight into
-        // zen-remote-state.json (the token never reaches the browser), so
-        // there is nothing to write here — only the FIRST activation still
-        // reloads, so the page's resident global streams reopen wrapped.
+        if (typeof body.entryId === 'string' && body.entryId && typeof body.deviceId === 'string' && body.deviceId && typeof body.appearanceProfile === 'string') {
+          const pending = {
+            entryId: body.entryId,
+            pairingId: body.deviceId,
+            serverUrl: typeof body.serverUrl === 'string' ? body.serverUrl : pairUrl.trim(),
+            profile: body.appearanceProfile,
+            style: {},
+            existingHostIds: [
+              ...serverRows.flatMap(server => server.serverId !== 'local' && isSessionHostId(server.serverId) ? [server.serverId] : []),
+              ...(typeof body.previousServerId === 'string' ? [body.previousServerId] : []),
+            ],
+          }
+          const next = [...readPendingHostAppearances().filter(entry => entry.entryId !== pending.entryId), pending]
+          storePendingHostAppearances(next)
+          setPendingAppearances(next)
+          setAppearanceWriteFailed(false)
+        }
+        // First activation reloads so the resident streams reopen wrapped.
         if (shouldReloadAfterClientActivation({
           wasEffectiveClient,
           nowClientRole: true,
@@ -1375,7 +1446,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                   <span
                     className="zr-settings-badge"
                     data-live={peerView.gatewayState === 'authorized' ? 'true' : undefined}
-                    data-invalid={peerView.gatewayState === 'mismatch' || peerView.gatewayState === 'revoked' || peerView.gatewayState === 'paused' || peerView.gatewayState === 'incompatible' ? 'true' : undefined}
+                    data-invalid={peerView.gatewayState === 'mismatch' || peerView.gatewayState === 'revoked' || peerView.gatewayState === 'paused' || peerView.gatewayState === 'incompatible' || peerView.gatewayState === 'replaced' ? 'true' : undefined}
                   >
                     {peerStateCopyOf(peerView.gatewayState, t, peerView.deniedReason, peerView.pauseReason)}
                   </span>
@@ -1870,6 +1941,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
               {claimBusy ? t('settings.client.pairing') : t('settings.client.pair')}
             </Button>
             {form.serverName.invalid && <span className="zr-settings-hint" data-invalid="true">{t('settings.client.fixDeviceName')}</span>}
+            {appearanceWriteFailed && <span role="status" className="zr-settings-hint" data-invalid="true">{t('hostAppearance.failed')}{' '}
+              <button type="button" onClick={() => setAppearanceWriteFailed(false)}>{t('hostAppearance.retry')}</button>
+            </span>}
             {claimFail !== null && <span className="zr-settings-hint" data-invalid="true">{pairFailText(claimFail, t)}</span>}
           </div>
 

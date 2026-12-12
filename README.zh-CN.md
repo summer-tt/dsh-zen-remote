@@ -148,7 +148,7 @@ dsh-zen-remote status --debug                                  # 导出脱敏诊
 // ~/.dsh/profiles/desktop/package.json
 {
   "dependencies": {
-    "dsh-zen-remote": "^3.0.2"        // 本地开发换成 "link:/path/to/dsh-zen-remote"
+    "dsh-zen-remote": "^3.0.2-cross-host.1"        // 本地开发换成 "link:/path/to/dsh-zen-remote"
   },
   "dsh": {
     "profile": {
@@ -397,6 +397,7 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 | `pushTool` | 开 | 是否向模型注册 `push_notify` 工具 |
 | `idleHours` | `48` | 远程共享会话的闲置自动休眠时长（小时，范围 `(0, 8760]`） |
 | `maxServers` | `8` | 最多同时挂载几台服务端（`1..64`，现场读取；环境变量 `LAN_GATE_MAX_SERVERS` 优先）。`peer` 模式下远端挂载上限为 `min(maxPeers - 1, maxServers)` |
+| `maxStreamsPerDevice` | `32` | 当前 Host 允许每个已认证设备同时打开的 relay 流数量（`1..128`，现场读取）。调低上限后，新请求按新上限接受。 |
 | `logLevel` | `info` | `ctx.logger` 与诊断日志环级别：`info` / `debug` / `warn`（现场读取；环境变量 `LAN_GATE_LOG_LEVEL` 优先） |
 | `autoShareNewSessions` | 关 | 新建会话是否自动开启远程共享 |
 | `hideInactiveRemoteWorkspaces` | 开 | 在侧栏与手机工作区筛选抽屉中隐藏没有活跃共享会话的远程工作区分组（新建会话选择工作区时仍显示全部） |

@@ -418,6 +418,76 @@ const {
 const { CLIENT_METHOD_FIELDS, OPTIONAL_CLIENT_METHOD_FIELDS, REMOTE_READ_METHODS, REMOTE_UPLINK_STREAM_METHODS, SESSION_STREAM_HOLD_ENDPOINTS, isRemoteWrite } = require('../lib/intercept.js')
 const { RelayError } = require('../lib/relay-client.js')
 
+function openHistoryForQuotaTest(gateway, signal) {
+  return drained(gateway.wireTap('session/follow', {
+    args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID } } },
+  }, undefined, gateway.operatorPeer(), signal, { signal }))
+}
+
+test('history retries HTTP 429 before its opening snapshot', async (t) => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const clock = fakeClock()
+  const { handle } = install(gateway, relay, { clock })
+  t.after(() => handle.uninstall())
+  relay.streamThrow = new RelayError('too-many-streams', undefined, 429)
+  const opened = openHistoryForQuotaTest(gateway)
+  await waitFor(() => clock.pending === 1)
+  clock.advance(249)
+  assert.equal(relay.streams.length, 1)
+  relay.streamThrow = undefined
+  relay.streamFrames = [{ type: 'snapshot', header: { id: LOCAL_ID } }]
+  clock.advance(1)
+  assert.deepEqual(await opened, [{ type: 'snapshot', header: { id: VIRTUAL_ID } }])
+  assert.equal(relay.streams.length, 2)
+})
+
+test('history admission retry is bounded and can be aborted', async (t) => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const clock = fakeClock()
+  const { handle } = install(gateway, relay, { clock })
+  t.after(() => handle.uninstall())
+  relay.streamThrow = new RelayError('too-many-streams', undefined, 429)
+  const failed = assert.rejects(openHistoryForQuotaTest(gateway), { code: 'too-many-streams' })
+  for (const ms of [250, 500, 1000]) {
+    await waitFor(() => clock.pending === 1)
+    clock.advance(ms)
+  }
+  await failed
+  assert.equal(relay.streams.length, 4)
+  assert.equal(clock.pending, 0)
+  const cancel = new AbortController()
+  const stopped = openHistoryForQuotaTest(gateway, cancel.signal)
+  await waitFor(() => clock.pending === 1)
+  cancel.abort()
+  assert.deepEqual(await stopped, [])
+  assert.equal(clock.pending, 0)
+  assert.equal(relay.streams.length, 5)
+})
+
+test('history admission rejects a replacement pairing on the same client and Host', async (t) => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const clock = fakeClock()
+  const { handle } = install(gateway, relay, { clock })
+  t.after(() => handle.uninstall())
+  relay.streamThrow = new RelayError('too-many-streams', undefined, 429)
+  const failed = assert.rejects(openHistoryForQuotaTest(gateway), { code: 'too-many-streams' })
+  await waitFor(() => clock.pending === 1)
+  relay.historyAdmissionIdentity = {}
+  relay.streamThrow = undefined
+  relay.streamFrames = [{ type: 'snapshot', header: { id: LOCAL_ID } }]
+  relay.transition('online')
+  await failed
+  assert.equal(clock.pending, 0)
+  assert.equal(relay.state, 'online')
+  assert.equal(relay.streams.length, 1)
+  assert.deepEqual(await openHistoryForQuotaTest(gateway), [{ type: 'snapshot', header: { id: VIRTUAL_ID } }])
+})
+
+// -- T34: offline writes, status annotations, closed sessions ------------------------
+
 test('T34: every write method is refused remote-offline while the relay is not online, and never reaches the relay', async () => {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()
@@ -429,6 +499,7 @@ test('T34: every write method is refused remote-offline while the relay is not o
     ['session/rename', { request: { sessionId: VIRTUAL_ID, title: 'x' } }],
     ['session/selectModel', { request: { sessionId: VIRTUAL_ID, selection: { provider: 'p', model: 'm' } } }],
     ['session/updateQueue', { request: { sessionId: VIRTUAL_ID, itemId: 'q', action: { kind: 'remove' } } }],
+    ['session/updateQueueAdvanced', { request: { sessionId: VIRTUAL_ID, itemId: 'q', action: { kind: 'move', anchorItemId: 'another', position: 'after', expectedQueueRevision: 1 } } }],
     ['job/kill', { request: { sessionId: VIRTUAL_ID, jobId: 'j' } }],
     ['messageFeedback/put', { request: { sessionId: VIRTUAL_ID, messageId: 'm', rating: 'up' } }],
     ['messageFeedback/delete', { request: { sessionId: VIRTUAL_ID, messageId: 'm' } }],
@@ -918,7 +989,9 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
     'session/cancel',
     'session/rename',
     'session/selectModel',
+    'session/selectSessionModel',
     'session/updateQueue',
+    'session/updateQueueAdvanced',
     'session/create',
     'session/fork',
     'subagents/prompt',
@@ -929,6 +1002,8 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
     'job/kill',
     'messageFeedback/put',
     'messageFeedback/delete',
+    'directoryPicker/createDirectory',
+    'workspace/create',
     'workspace/pinSession',
     'workspace/unpinSession',
     'workspace/archiveSession',
@@ -944,6 +1019,8 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
     'userQuestions/answer',
     'actionCards/act',
     'commands/execute',
+    'zenRemote/submitCompact',
+    'zenRemote/cancelCompact',
     'agentPresets/select',
     'sessionFeedback/record',
     'terminal/create',
@@ -1666,7 +1743,7 @@ test('T4 SWR Case C (handoff): signal decoupling survives Gen 1 abort, Gen 2 tak
   handle.uninstall()
 })
 
-test('T4 session/page cache + full-path invalidation (unshared, not-shared, offline TTL, revoked, uninstall)', async () => {
+test('T4 session/page cache + full-path invalidation (unshared, not-shared, long offline periods, revoked, uninstall)', async () => {
   const relay = attachStreamSpy(createControllableRelay())
   const gateway = new FakeTypertGateway()
   const clock = fakeClock()
@@ -1675,7 +1752,6 @@ test('T4 session/page cache + full-path invalidation (unshared, not-shared, offl
     relay,
     getServerId: () => H_SERVER_ID,
     clock,
-    historyCache: { offlineTtlMs: 30 * 60 * 1000 },
   })
   relay.invokes.length = 0 // discard proactive install-time modelCatalog probe
 
@@ -1749,30 +1825,21 @@ test('T4 session/page cache + full-path invalidation (unshared, not-shared, offl
   clock.advance(15 * 60 * 1000)
   relay.transition('online')
   clock.advance(20 * 60 * 1000)
-  assert.equal(handle.historyCacheStats().snapshotCount, 1, 'online cancelled offline TTL wipe')
+  assert.equal(handle.historyCacheStats().snapshotCount, 1, 'snapshot still cached after reconnect')
 
   relay.transition('offline')
-  clock.advance(30 * 60 * 1000)
-  assert.equal(handle.historyCacheStats().totalBytes, 0, 'offline TTL cleared server cache')
-
-  // Repopulate and verify revoked + uninstall clear
-  const genB = consumeStream(gateway, 'session/follow', { request: { address: { kind: 'session', sessionId: VIRTUAL_ID } } })
-  await waitForStream(relay, 4)
-  relay.streams[3].gate.push(makeFollowSnapshot(11, [makeFollowEvent(11)]))
-  await waitUntil(() => genB.seen.length === 1)
-  relay.streams[3].gate.finish()
-  await genB.outcome
-  assert.equal(handle.historyCacheStats().snapshotCount, 1)
+  clock.advance(24 * 60 * 60 * 1000)
+  assert.equal(handle.historyCacheStats().snapshotCount, 1, 'a long outage leaves the snapshot cached')
 
   relay.transition('revoked')
   assert.equal(handle.historyCacheStats().totalBytes, 0, 'revoked cleared server cache')
 
   relay.transition('online')
   const genC = consumeStream(gateway, 'session/follow', { request: { address: { kind: 'session', sessionId: VIRTUAL_ID } } })
-  await waitForStream(relay, 5)
-  relay.streams[4].gate.push(makeFollowSnapshot(12, [makeFollowEvent(12)]))
+  await waitForStream(relay, 4)
+  relay.streams[3].gate.push(makeFollowSnapshot(12, [makeFollowEvent(12)]))
   await waitUntil(() => genC.seen.length === 1)
-  relay.streams[4].gate.finish()
+  relay.streams[3].gate.finish()
   await genC.outcome
   assert.equal(handle.historyCacheStats().snapshotCount, 1)
 

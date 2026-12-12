@@ -31,6 +31,7 @@
  *   so a local session mounts without ever opening a subscription;
  * - `getRemoteStatusStore()` is the page-wide singleton.
  */
+import { type SelectableHostIcon } from '../host-icons.ts';
 export declare const REMOTE_STATUS_ROUTE = "/_dsh/zen-remote/client/remote-status";
 export declare const NETWORK_HINT_ROUTE = "/_dsh/zen-remote/client/network-hint";
 export declare const CLIENT_UNSHARE_ROUTE = "/_dsh/zen-remote/client/unshare";
@@ -47,12 +48,16 @@ export interface RemoteServerStatusView {
     state: RemoteStatusState;
     versionMismatch: boolean;
     serverName: string;
+    displayName?: string;
+    serverIcon?: SelectableHostIcon;
+    /** The plugins whose bridge verdict is bridged RIGHT NOW on THIS server. */
     bridgedPlugins: readonly string[];
 }
 export interface RemoteStatusView {
     state: RemoteStatusState;
     versionMismatch: boolean;
     serverName: string;
+    localServerIcon?: SelectableHostIcon;
     closed: Readonly<Record<string, RemoteClosedReason>>;
     /** The plugins whose bridge verdict is bridged RIGHT NOW (PB-2; sorted
      * server-side). A garbage or missing field degrades to the empty list —
@@ -126,26 +131,19 @@ export interface RemoteStatusDescription {
     state: 'online' | 'offline' | 'mismatch' | 'revoked' | 'unpaired';
     hoverText: string;
 }
-export declare function describeRemoteStatus(view: RemoteStatusView | undefined | null, t?: RemoteStatusFormatter, 
-/** MS-6: the session on screen — its virtual id picks its OWN server's
- * entry; omitted (or unanswered by the dict) keeps the pre-MS-6 top-level
- * read. */
-sessionId?: string): RemoteStatusDescription;
+/** The virtual id selects its server; an unknown id uses the top-level status. */
+export declare function describeRemoteStatus(view: RemoteStatusView | undefined | null, t?: RemoteStatusFormatter, sessionId?: string): RemoteStatusDescription;
 /** The locale keys `bannerText` needs. */
-export type RemoteBannerTextKey = 'remoteBannerOffline' | 'remoteBannerRevoked' | 'remoteBannerUnpaired' | 'remoteBannerPeerOffline' | 'remoteBannerPeerRevoked' | 'remoteBannerPeerUnjoined' | 'remoteBannerClosedIdle' | 'remoteBannerClosedManual' | 'remoteBannerClosedClient';
+export type RemoteBannerTextKey = 'remoteBannerOffline' | 'remoteBannerOfflineDraft' | 'remoteBannerRevoked' | 'remoteBannerUnpaired' | 'remoteBannerPeerOffline' | 'remoteBannerPeerRevoked' | 'remoteBannerPeerUnjoined' | 'remoteBannerClosedIdle' | 'remoteBannerClosedManual' | 'remoteBannerClosedClient';
 export type RemoteBannerFormatter = (key: RemoteBannerTextKey) => string;
 /**
  * The composer banner copy for one virtual session (T34): the session's
  * closed reason — if the server closed this session — outranks the
- * link-level lines (offline, T41a-fix2's revoked / unpaired); a merely
- * offline link reads the temporarily-readonly copy, and a revoked token or
- * an unpaired client reads the "not coming back on its own" copy — both
- * stand a banner AND disable the input (the component raises its composer
- * block from whatever this returns), since neither recovers without the
- * settings page. `undefined` when nothing applies (online and not closed):
- * no banner.
+ * link-level lines (offline, revoked or unpaired). The native offline banner
+ * describes draft retention because Core may permit editing and staging. The
+ * legacy dock keeps its existing copy. An open, online session has no banner.
  */
-export declare function bannerText(view: RemoteStatusView | undefined | null, sessionId: string, t?: RemoteBannerFormatter): string | undefined;
+export declare function bannerText(view: RemoteStatusView | undefined | null, sessionId: string, t?: RemoteBannerFormatter, nativeBanner?: boolean): string | undefined;
 /** Whether the page is currently visible — the same seam shares.ts uses to
  * keep the poll cadence visibility-shaped (testable via injection). */
 export interface VisibilitySource {
@@ -210,17 +208,10 @@ export declare const REMOTE_STATUS_POLL_MS = 15000;
  * never overwrites a newer table), every GET failure fails its own round,
  * the timer is real while visible and gone while hidden, and becoming
  * visible pulls once immediately. `pollMs` exists for tests: the shipped
- * cadence is far too slow to observe. `hintGapMs` exists for the same
- * reason: the shipped hint gap (default 3000) is far too slow to observe.
+ * cadence is far too slow to observe. Without `networkHint` the store sends
+ * no network-restored hints. `hintGapMs` sets their minimum spacing (3s by default).
  */
-export declare function createRemoteStatusStore(fetchImpl: typeof fetch, visibility?: VisibilitySource, pollMs?: number, 
-/** the network-restored hint source. Omitted → no
- * hint wiring (a host mount, or a test). */
-networkHint?: NetworkHintSource, 
-/** the minimum gap between two client-side hints, ms; default 3000 (the
- * same anti-storm gap the host enforces). Exists for tests, like
- * `pollMs`: the shipped gap is far too slow to observe. */
-hintGapMs?: number): RemoteStatusStore;
+export declare function createRemoteStatusStore(fetchImpl: typeof fetch, visibility?: VisibilitySource, pollMs?: number, networkHint?: NetworkHintSource, hintGapMs?: number): RemoteStatusStore;
 /**
  * The subscribe face both T34 parts hand `useSyncExternalStore`: a VIRTUAL-id
  * session subscribes to the store — the subscription is what keeps it

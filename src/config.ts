@@ -32,6 +32,7 @@ import { readFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { join } from 'node:path'
 import z from '@deepseek-ai/schemastery'
+import { DEFAULT_SERVER_ICON, parseHostIcon, type SelectableHostIcon } from './host-icons.js'
 
 /** Where a resolved field value came from, in resolution order. */
 export type ConfigSource = 'env' | 'row' | 'file' | 'default'
@@ -79,6 +80,8 @@ export interface ZenRemoteConfig {
   pushSessionName: boolean
   /** Server display name, at most {@link SERVER_NAME_MAX} characters. */
   serverName: string
+  /** Icon advertised by this Host, including the default when unset. */
+  serverIcon: SelectableHostIcon
   /** Idle-sleep window of a remote-enabled session: after this many hours
    * without new activity the remote connection closes on its own; running or
    * waiting sessions never count. (0, 8760]. */
@@ -158,6 +161,7 @@ export const DEFAULTS: ZenRemoteConfig = {
   pushEnabled: true,
   pushSessionName: false,
   serverName: defaultServerName(),
+  serverIcon: DEFAULT_SERVER_ICON,
   idleHours: 48,
   maxServers: 8,
   autoShareNewSessions: false,
@@ -397,6 +401,7 @@ const FIELDS: { [K in keyof ZenRemoteConfig]: FieldResolver<ZenRemoteConfig[K]> 
   pushEnabled: { env: envBool('DSH_PUSH_ENABLED', (raw) => raw !== '0'), row: boolLike, file: boolLike },
   pushSessionName: { env: envBool('DSH_PUSH_SESSION_NAME', (raw) => raw === '1'), row: boolLike, file: boolLike },
   serverName: { row: serverNameOf, file: serverNameOf },
+  serverIcon: { row: parseHostIcon, file: parseHostIcon },
   idleHours: { row: inRange(0, 8760), file: inRange(0, 8760) },
   // PG-2: LAN_GATE_MAX_SERVERS > row > file > default 8, integer [1, 64].
   // Like idleHours this is read live by the pool / client routes, so it is
@@ -506,6 +511,7 @@ export function resolveConfig(
     pushEnabled: resolveField('pushEnabled', safeRow, safeFile, env, sources),
     pushSessionName: resolveField('pushSessionName', safeRow, safeFile, env, sources),
     serverName: resolveField('serverName', safeRow, safeFile, env, sources),
+    serverIcon: resolveField('serverIcon', safeRow, safeFile, env, sources),
     idleHours: resolveField('idleHours', safeRow, safeFile, env, sources),
     maxServers: resolveField('maxServers', safeRow, safeFile, env, sources),
     autoShareNewSessions: resolveField('autoShareNewSessions', safeRow, safeFile, env, sources),
@@ -631,10 +637,12 @@ export const Config = z.object({
   pushEnabled: z.any().volatile(),
   pushSessionName: z.any().volatile(),
   serverName: z.any().volatile(),
+  serverIcon: z.any().volatile(),
   idleHours: z.any().volatile(),
   // The pairing cap (PG-2): live-read by the relay pool / client routes per
   // request, so — like idleHours — deliberately NOT in RESTART_FIELDS.
   maxServers: z.any().volatile(),
+  maxStreamsPerDevice: z.any().volatile(),
   autoShareNewSessions: z.any().volatile(),
   // Plugin-bridge consent (PB-1): a name → boolean map, live-read at compare
   // time — a consent flip must apply without a row restart, so it is
@@ -656,6 +664,11 @@ export const Config = z.object({
   hideInactiveRemoteWorkspaces: z.any().volatile(),
   hostedAutoApproveSameAccount: z.any().volatile(),
   allowRemoteEnvironments: z.any().volatile(),
+  // Local, explicit legacy relay serverId → authenticated peer fingerprint.
+  // Read on demand by the session-scoped model and favorites route.
+  legacySessionHostBindings: z.any().volatile(),
+  recentConversationHost: z.any().volatile(),
+  sessionHostAppearance: z.any().volatile(),
   // Client-half knobs (T16): where the phone finds the gateway, and the
   // pairing token it presents. `role('secret')` keeps the token out of every
   // settings wire surface, like the verifier plugin's API key.

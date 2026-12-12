@@ -328,6 +328,21 @@ test('serverName: default strips .local, over-long values are truncated, blank i
   assert.equal(resolveConfig({ serverName: 'box.local' }, {}, {}).values.serverName, 'box.local', 'provided names are kept verbatim')
 })
 
+test('serverIcon accepts the Host icon palette and reads volatile edits without restart', async () => {
+  const { Config, resolveConfig } = await load()
+  const { RESTART_FIELDS } = await import(RESTART_FIELDS_URL)
+  let icon = 'flask'
+  const row = { ...Config({}), serverIcon: { get: () => icon } }
+  assert.equal(resolveConfig(row, {}, {}).values.serverIcon, 'flask')
+  assert.equal(resolveConfig(row, {}, {}).sources.serverIcon, 'row')
+  icon = ' cloud '
+  assert.equal(resolveConfig(row, {}, {}).values.serverIcon, 'server')
+  assert.equal(resolveConfig(row, {}, {}).sources.serverIcon, 'default')
+  assert.equal(resolveConfig(row, { serverIcon: 'cloud' }, {}).values.serverIcon, 'cloud')
+  assert.equal(resolveConfig(Config({ serverIcon: { svg: '<svg/>' } }), {}, {}).values.serverIcon, 'server')
+  assert.ok(!RESTART_FIELDS.includes('serverIcon'))
+})
+
 test('targetPort is undefined unless env or the row supplies a legal port — never the file', async () => {
   const { resolveConfig } = await load()
   assert.equal(resolveConfig({}, {}, {}).values.targetPort, undefined)
@@ -469,12 +484,20 @@ test('every Config field carries the volatile marker; deviceToken keeps its secr
   // The settings surface exists ONLY for volatile fields (dsh-settings'
   // volatileForm drops the rest), so a single non-volatile field would go
   // dark in the settings page — assert the whole dict.
-  const expected = [...Object.keys(DEFAULTS), 'serverUrl', 'deviceToken', 'turnFoldDesktop', 'keyboardLiftRatio', 'keyboardLiftMaxPx', 'keyboardSafetyPadPx', 'maxUploadBytes']
+  const expected = [...Object.keys(DEFAULTS), 'serverUrl', 'deviceToken', 'turnFoldDesktop', 'keyboardLiftRatio', 'keyboardLiftMaxPx', 'keyboardSafetyPadPx', 'maxUploadBytes', 'maxStreamsPerDevice', 'legacySessionHostBindings', 'recentConversationHost', 'sessionHostAppearance']
   assert.deepEqual(Object.keys(Config.dict).sort(), expected.sort(), 'the schema declares exactly the known fields')
   for (const [name, schema] of Object.entries(Config.dict)) {
     assert.equal(schema.meta?.volatile, true, `Config.${name} must be volatile`)
   }
   assert.equal(Config.dict.deviceToken.meta.role, 'secret', 'the pairing token stays redacted from every wire surface')
+})
+
+test('maxStreamsPerDevice is read live from the plugin row without reload', async () => {
+  const { Config, unwrapVolatile } = await load()
+  const { RESTART_FIELDS } = await import(RESTART_FIELDS_URL)
+  assert.ok(!RESTART_FIELDS.includes('maxStreamsPerDevice'))
+  assert.equal(unwrapVolatile(Config({}).maxStreamsPerDevice), undefined)
+  assert.equal(unwrapVolatile(Config({ maxStreamsPerDevice: 16 }).maxStreamsPerDevice), 16)
 })
 
 test('a fully populated Config row resolves with EVERY source = row (T17)', async () => {
@@ -489,6 +512,7 @@ test('a fully populated Config row resolves with EVERY source = row (T17)', asyn
     ingressMode: 'caddy', ingressDomain: 'dsh.example.com', ingressHttpsPort: 8443,
     ingressAcmeEmail: 'acme@example.com', ingressPublicUrl: 'https://dsh.example.com:8443',
     logLevel: 'debug',
+    serverIcon: 'gpu',
     hideInactiveRemoteWorkspaces: false,
     hostedAutoApproveSameAccount: false,
     allowRemoteEnvironments: true,

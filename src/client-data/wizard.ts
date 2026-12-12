@@ -530,10 +530,17 @@ export interface PeerWizardLights {
   discovery: LightState
 }
 
-/** The admission verdicts that need the network administrator or a local
- * repair before they come back — red, never amber. */
-const PEER_ADMISSION_DEAD_STATES: ReadonlySet<string> = new Set(['mismatch', 'revoked', 'paused', 'identity-error'])
+/** Admission verdicts that require action before this instance can connect. */
+const PEER_ADMISSION_DEAD_STATES: ReadonlySet<string> = new Set(['mismatch', 'revoked', 'paused', 'replaced', 'identity-error'])
 
+/**
+ * Derive the peer node's three lights off the peer status facts: identity is
+ * green once the engine reports a node id (red on `identity-error`, amber
+ * otherwise while the engine is not wired); admission maps the gateway state
+ * (green `authorized`, amber `pending-approval` / `connecting` / `offline` /
+ * unconfigured, red `mismatch` / `revoked` / `paused` / `replaced` / `identity-error`);
+ * discovery follows {@link derivePeerDiscoveryLight}.
+ */
 export function derivePeerWizardLights(input: {
   identityReady: boolean
   gatewayState: string
