@@ -616,13 +616,13 @@ test('control reconnect preserves authenticated runtime only within grace; pause
   await wsSilence(wsB);
   const different = await reconnect('ef'.repeat(16));
   assert.notEqual(different.welcome.continuityId, welcomeA.continuityId);
-  assert.equal((await wsJson(wsB)).type, 'peer-left');
+  assert.deepEqual(await wsJson(wsB), { type: 'peer-left', nodeId: a.nodeId, reason: 'offline' });
   assert.equal((await wsJson(wsB)).type, 'peer-joined');
   assert.equal((await wsJson(wsB)).type, 'punch-coordinate');
   different.ws.terminate();
   await wsClosed(different.ws);
   await wsSilence(wsB);
-  assert.equal((await wsJson(wsB, { timeoutMs: 2500 })).type, 'peer-left');
+  assert.deepEqual(await wsJson(wsB, { timeoutMs: 2500 }), { type: 'peer-left', nodeId: a.nodeId, reason: 'offline' });
 
   const fresh = await reconnect('ef'.repeat(16));
   assert.notEqual(fresh.welcome.continuityId, different.welcome.continuityId);
@@ -634,8 +634,10 @@ test('control reconnect preserves authenticated runtime only within grace; pause
   await wsClosed(fresh.ws);
 
   const legacy = await setupPair(gw, { runtimeA });
-  legacy.wsA.terminate();
-  assert.equal((await wsJson(legacy.wsB, { timeoutMs: 500 })).type, 'peer-left');
+  legacy.wsA.close(1012, 'service restart');
+  assert.deepEqual(await wsJson(legacy.wsB, { timeoutMs: 500 }), {
+    type: 'peer-left', nodeId: legacy.a.nodeId, reason: 'offline',
+  });
 });
 
 describe('PeerRateLimiter（令牌桶 + 滑窗）', () => {
@@ -1079,6 +1081,67 @@ describe('manual 模式 pending 与管理员实时放行', () => {
 });
 
 describe('mismatch 与 repin 恢复', () => {
+  for (const status of ['pending', 'mismatch']) {
+    test(`离线成员重新握手进入 ${status} 时清除旧挂载，后续审批不重复广播`, async (t) => {
+      const gw = await startGateway();
+      t.after(() => gw.close());
+      const { net, b, wsA, wsB } = await setupPair(gw, { runtimeB: 'ab'.repeat(16) });
+      wsB.close(status === 'pending' ? 1000 : 1012);
+      assert.deepEqual(await wsJson(wsA), { type: 'peer-left', nodeId: b.nodeId, reason: 'offline' });
+      const path = `/api/v1/networks/${net.id}`;
+      if (status === 'pending') {
+        const patch = await api(gw.base, 'PATCH', path, { cookie: gw.tenantCookie, body: { admissionMode: 'manual' } });
+        assert.equal(patch.status, 200);
+        // 首次申请与拒批不得撤销其他成员保留的离线挂载。
+        const stranger = identity();
+        const applicant = await wsOpen(gw.base);
+        await authNode(applicant, stranger, { networkId: net.id });
+        assert.equal((await wsJson(applicant)).status, 'pending');
+        const rejected = await api(gw.base, 'POST', `${path}/members/${stranger.nodeId}/reject`, { cookie: gw.tenantCookie });
+        assert.equal(rejected.status, 200);
+        await wsSilence(wsA);
+      } else {
+        // 模拟旧公钥已更换的成员行，让真实 B 签名通过后进入 mismatch。
+        await gw.store.upsertMemberJoinAttempt({
+          verifiedJoinKeyEnc: (await gw.store.getNetwork(net.id)).joinKeyEnc,
+          networkId: net.id, nodeId: b.nodeId, name: 'bravo', publicKeyHex: identity().publicKeyHex, joinKeyMatched: true,
+        });
+        await gw.store.transitionMemberStatus(net.id, b.nodeId, 'repin');
+      }
+      const next = await wsOpen(gw.base);
+      await authNode(next, b, { networkId: net.id, joinKey: net.joinKey });
+      assert.equal((await wsJson(next)).status, status);
+      assert.deepEqual(await wsJson(wsA), { type: 'peer-left', nodeId: b.nodeId });
+      const action = status === 'pending' ? 'reject' : 'repin';
+      const decision = await api(gw.base, 'POST', `${path}/members/${b.nodeId}/${action}`, { cookie: gw.tenantCookie });
+      assert.equal(decision.status, 200);
+      if (status === 'mismatch') {
+        assert.equal((await wsJson(wsA)).type, 'peer-joined');
+        assert.equal((await wsJson(wsA)).type, 'punch-coordinate');
+      }
+      await wsSilence(wsA);
+    });
+  }
+
+  for (const action of ['reject', 'repin']) {
+    test(`管理员在新连接挂起前完成 ${action}，仍通知对端清理离线成员`, async (t) => {
+      const gw = await startGateway();
+      t.after(() => gw.close());
+      const { net, b, wsA, wsB } = await setupPair(gw);
+      wsB.close();
+      assert.deepEqual(await wsJson(wsA), { type: 'peer-left', nodeId: b.nodeId, reason: 'offline' });
+      // 模拟数据库已写入候选公钥，握手尚未返回到 hub 的时间窗口。
+      const member = await gw.store.upsertMemberJoinAttempt({
+        verifiedJoinKeyEnc: (await gw.store.getNetwork(net.id)).joinKeyEnc,
+        networkId: net.id, nodeId: b.nodeId, name: 'bravo', publicKeyHex: identity().publicKeyHex, joinKeyMatched: true,
+      });
+      assert.equal(member.status, 'mismatch');
+      const decision = await api(gw.base, 'POST', `/api/v1/networks/${net.id}/members/${b.nodeId}/${action}`, { cookie: gw.tenantCookie });
+      assert.equal(decision.status, 200);
+      assert.deepEqual(await wsJson(wsA), { type: 'peer-left', nodeId: b.nodeId });
+    });
+  }
+
   test('同 nodeId 换公钥 → welcome mismatch 且转发被阻断，repin 后恢复互通', async () => {
     const gw = await startGateway();
     try {
@@ -2104,6 +2167,29 @@ describe('管理联动：pause / DELETE / deleteNetwork / disableUser 瞬间切�
     }
   });
 
+  for (const [action, type] of [['pause', 'peer-paused'], ['remove', 'peer-left']]) {
+    for (const grace of [false, true]) {
+      test(`${grace ? '重连宽限期内' : '成员离线后'} ${action}：同网节点只收到一次 ${type} 清理通知`, async (t) => {
+        const gw = await startGateway();
+        t.after(() => gw.close());
+        const runtimes = grace ? { runtimeA: 'ab'.repeat(16), runtimeB: 'cd'.repeat(16) } : {};
+        const { net, b, wsA, wsB } = await setupPair(gw, runtimes);
+        wsB.close(grace ? 1012 : 1000);
+        await wsClosed(wsB);
+        if (grace) await wsSilence(wsA);
+        else assert.deepEqual(await wsJson(wsA), { type: 'peer-left', nodeId: b.nodeId, reason: 'offline' });
+
+        const path = `/api/v1/networks/${net.id}/members/${b.nodeId}`;
+        const res = action === 'pause'
+          ? await api(gw.base, 'POST', `${path}/pause`, { cookie: gw.tenantCookie })
+          : await api(gw.base, 'DELETE', path, { cookie: gw.tenantCookie });
+        assert.equal(res.status, 200);
+        assert.deepEqual(await wsJson(wsA), { type, nodeId: b.nodeId });
+        await wsSilence(wsA);
+      });
+    }
+  }
+
   test('DELETE 成员：断开连接并向同网广播 peer-left', async () => {
     const gw = await startGateway();
     try {
@@ -2115,8 +2201,8 @@ describe('管理联动：pause / DELETE / deleteNetwork / disableUser 瞬间切�
       assert.equal(deniedAtA.type, 'denied');
       await wsClosed(wsA);
       const leftAtB = await wsJson(wsB);
-      assert.equal(leftAtB.type, 'peer-left');
-      assert.equal(leftAtB.nodeId, a.nodeId);
+      assert.deepEqual(leftAtB, { type: 'peer-left', nodeId: a.nodeId });
+      await wsSilence(wsB, 100); // 撤权关闭不能再追加临时离线事件
     } finally {
       await gw.close();
     }
@@ -3332,8 +3418,7 @@ describe('T1：WS 控制面双向保活与 connSeq 代次分发', () => {
       // 等待超时：网关应强拆 rawB 并向 wsA 广播 peer-left；wsA 仍在线
       await rawB.waitClosed({ timeoutMs: 1000 });
       const leftAtA = await wsJson(wsA, { timeoutMs: 1000 });
-      assert.equal(leftAtA.type, 'peer-left');
-      assert.equal(leftAtA.nodeId, b.nodeId);
+      assert.deepEqual(leftAtA, { type: 'peer-left', nodeId: b.nodeId, reason: 'offline' });
       assert.equal(wsA.readyState, WebSocket.OPEN);
     } finally {
       await gw.close();
@@ -3387,6 +3472,9 @@ describe('T1：WS 控制面双向保活与 connSeq 代次分发', () => {
       assert.equal(punchB2.peerNodeId, a.nodeId);
       assert.equal(punchB2.connSeq, wA2.connSeq);
 
+      await wsClosed(wsA1);
+      await wsSilence(wsB, 100); // 旧连接关闭不能把刚上线的新连接标记为离线
+
       // STUN 补发 punch-coordinate 也带 connSeq
       const udpA = await udpSocket();
       const stunPort = gw.udp.primaryPort;
@@ -3397,7 +3485,6 @@ describe('T1：WS 控制面双向保活与 connSeq 代次分发', () => {
       assert.equal(stunPunchAtB.peerNodeId, a.nodeId);
       assert.equal(stunPunchAtB.connSeq, wA2.connSeq);
       udpA.close();
-      await wsClosed(wsA1);
 
       // pending 节点经 REST approve 晋升时同样携带单调 connSeq
       const manualNet = await createNetwork(gw, { mode: 'manual', maxPeers: 4 });
