@@ -24,6 +24,8 @@ export interface AgentSessionPeer {
 export type AgentSessionHandler = (request: AuthenticatedPeerIdentity & {
   operation: AgentSessionOperation
   payload: unknown
+  /** Local only. Stop pending work on disconnect, deadline or disposal. */
+  readonly signal?: AbortSignal
 }) => Record<string, unknown> | Promise<Record<string, unknown>>
 
 export interface AgentSessionsService {
@@ -72,28 +74,21 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 function send(res: ServerResponse, status: number, body?: string): void {
-  if (res.destroyed) return
+  if (res.destroyed || res.writableEnded) return
   res.writeHead(status, body === undefined ? {} : { 'content-type': 'application/json' })
   res.end(body)
 }
 
 async function readRequest(req: IncomingMessage): Promise<Buffer | undefined> {
-  // A mux request has no Node HTTP server deadline of its own.
-  const timer = setTimeout(() => req.destroy(new Error('Agent session request timed out')), RPC_TIMEOUT_MS)
-  timer.unref()
   const chunks: Buffer[] = []
   let size = 0
-  try {
-    // An early 413 lets PeerMux reset the remaining upload after the response.
-    for await (const chunk of req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
-      size += chunk.byteLength
-      if (size > MAX_AGENT_SESSIONS_RPC_BYTES) return undefined
-      chunks.push(chunk)
-    }
-    return Buffer.concat(chunks, size)
-  } finally {
-    clearTimeout(timer)
+  // An early 413 lets PeerMux reset the remaining upload after the response.
+  for await (const chunk of req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
+    size += chunk.byteLength
+    if (size > MAX_AGENT_SESSIONS_RPC_BYTES) return undefined
+    chunks.push(chunk)
   }
+  return Buffer.concat(chunks, size)
 }
 
 async function readResponse(response: Response): Promise<Record<string, unknown>> {
@@ -131,13 +126,13 @@ export function createAgentSessionsRpc(transport: () => PeerTransport | undefine
   dispose(): void
 } {
   let registration: { handler: AgentSessionHandler } | undefined
-  let disposed = false
-  let activeRequests = 0
+  const lifetime = new AbortController()
+  const activeRequests = new Set<() => void>()
 
   const service: AgentSessionsService = {
     supportsCreateWithModel: true,
     register(handler) {
-      if (disposed) throw new Error('Agent session RPC service was disposed')
+      if (lifetime.signal.aborted) throw new Error('Agent session RPC service was disposed')
       if (typeof handler !== 'function') throw new TypeError('Agent session RPC handler must be a function')
       const current = { handler }
       registration = current
@@ -146,7 +141,7 @@ export function createAgentSessionsRpc(transport: () => PeerTransport | undefine
     async invoke(peerNodeId, operation, payload, signal) {
       if (signal?.aborted) throw new TransportError('aborted')
       if (!isOperation(operation) || payload === undefined) throw new TransportError('bad-request')
-      const fetchPeer = disposed ? undefined : transport()?.agentSessionFetch(peerNodeId)
+      const fetchPeer = lifetime.signal.aborted ? undefined : transport()?.agentSessionFetch(peerNodeId)
       if (fetchPeer === undefined) throw new TransportError('peer-offline')
       let body: string
       try {
@@ -156,7 +151,7 @@ export function createAgentSessionsRpc(transport: () => PeerTransport | undefine
       }
       if (Buffer.byteLength(body) > MAX_AGENT_SESSIONS_RPC_BYTES) throw new TransportError('payload-too-large')
       const timeout = AbortSignal.timeout(RPC_TIMEOUT_MS)
-      const requestSignal = signal === undefined ? timeout : AbortSignal.any([timeout, signal])
+      const requestSignal = AbortSignal.any(signal ? [timeout, lifetime.signal, signal] : [timeout, lifetime.signal])
       try {
         const response = await fetchPeer(`http://peer${AGENT_SESSIONS_RPC_PATH}`, {
           method: 'POST', body, signal: requestSignal,
@@ -166,28 +161,47 @@ export function createAgentSessionsRpc(transport: () => PeerTransport | undefine
         if (response.status === 400) throw new TransportError('bad-request')
         if (response.status === 413) throw new TransportError('payload-too-large')
         if (response.status === 429) throw new TransportError('peer-busy')
+        if (response.status === 504) throw new TransportError('peer-timeout')
         if (response.status === 500) throw new TransportError('peer-handler-error')
         if ([404, 501, 503].includes(response.status)) throw new TransportError('peer-unavailable')
         throw new TransportError('peer-transport-error')
       } catch (error) {
-        if (signal?.aborted) throw new TransportError('aborted')
+        if (signal?.aborted || lifetime.signal.aborted) throw new TransportError('aborted')
         if (timeout.aborted) throw new TransportError('peer-timeout')
         if (error instanceof TransportError) throw error
         throw new TransportError('peer-transport-error')
       }
     },
-    peers: () => disposed ? [] : (transport()?.agentSessionPeers() ?? []),
-    identity: () => disposed ? null : (transport()?.agentSessionIdentity() ?? null),
+    peers: () => lifetime.signal.aborted ? [] : (transport()?.agentSessionPeers() ?? []),
+    identity: () => lifetime.signal.aborted ? null : (transport()?.agentSessionIdentity() ?? null),
   }
 
   const handlePeerRequest: AgentSessionPeerRequest = async (peer, req, res) => {
     if (req.method !== 'POST') return send(res, 405)
     const current = registration
     if (current === undefined) return send(res, 503)
-    if (activeRequests >= MAX_INBOUND_REQUESTS) return send(res, 429)
-    activeRequests++
+    if (activeRequests.size >= MAX_INBOUND_REQUESTS) return send(res, 429)
+    if (res.destroyed) return
+    const controller = new AbortController()
+    const { signal } = controller
+    // One deadline covers both upload and business work. A normal mux request
+    // closes its readable side at EOF, so watch the response for disconnects.
+    const cancel = (status?: number) => {
+      if (signal.aborted) return
+      clearTimeout(timer)
+      controller.abort()
+      if (status !== undefined) send(res, status)
+      if (!req.readableEnded) req.destroy()
+    }
+    const onClose = () => cancel()
+    const onDispose = () => cancel(503)
+    const timer = setTimeout(() => cancel(504), RPC_TIMEOUT_MS)
+    timer.unref()
+    activeRequests.add(onDispose)
+    res.once('close', onClose)
     try {
       const bytes = await readRequest(req)
+      if (signal.aborted || res.destroyed) return
       if (bytes === undefined) return send(res, 413)
       let body: unknown
       try {
@@ -196,19 +210,32 @@ export function createAgentSessionsRpc(transport: () => PeerTransport | undefine
         return send(res, 400)
       }
       if (!isObject(body) || !isOperation(body.operation) || !Object.hasOwn(body, 'payload')) return send(res, 400)
-      if (res.destroyed) return
       if (registration !== current) return send(res, 503)
-      const result = await current.handler({ ...peer, operation: body.operation, payload: body.payload })
+      // Legacy handlers may spread the entire request into a response.
+      const request = { ...peer, operation: body.operation, payload: body.payload }
+      Object.defineProperty(request, 'signal', { value: signal })
+      const result = await current.handler(request)
+      if (signal.aborted || res.destroyed) return
       if (!isObject(result)) return send(res, 500)
       const encoded = JSON.stringify(result)
       if (Buffer.byteLength(encoded) > MAX_AGENT_SESSIONS_RPC_BYTES) return send(res, 413)
       send(res, 200, encoded)
     } catch {
-      send(res, 500)
+      if (!signal.aborted) send(res, 500)
     } finally {
-      activeRequests--
+      clearTimeout(timer)
+      res.off('close', onClose)
+      // Keep charging legacy handlers until they settle, even after abort.
+      activeRequests.delete(onDispose)
     }
   }
 
-  return { service, handlePeerRequest, dispose() { disposed = true; registration = undefined } }
+  return {
+    service, handlePeerRequest,
+    dispose() {
+      registration = undefined
+      lifetime.abort()
+      for (const cancel of activeRequests) cancel()
+    },
+  }
 }

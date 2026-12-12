@@ -41,7 +41,7 @@ function makePair(t, direct) {
       mux.ensureSession(target.identity.nodeId, target.identity.publicKeyHex, target.displayName)
       t.after(() => { mux.close(); rpc.dispose() })
     }
-    return { identity, displayName, service: rpc.service, connect, get mux() { return mux } }
+    return { identity, displayName, service: rpc.service, dispose: rpc.dispose, connect, get mux() { return mux } }
   }
   const a = makeHost('Alpha')
   const b = makeHost('Beta')
@@ -143,6 +143,73 @@ test('agent session RPC bounds the JSON request and cancels a wait after admissi
   complete({ ok: true })
   b.service.register(() => ({ ok: true }))
   assert.deepEqual(await a.service.invoke(b.identity.nodeId, 'list', {}), { ok: true })
+})
+
+for (const cause of ['disconnect', 'timeout', 'dispose', 'legacy']) {
+  test(`agent session RPC bounds actual work and cancels on ${cause}`, { timeout: 5000 }, async t => {
+    const { a, b, start } = makePair(t, true)
+    start()
+    if (cause === 'timeout') t.mock.timers.enable({ apis: ['setTimeout'] })
+    const invoke = signal => a.service.invoke(b.identity.nodeId, 'send', {}, signal)
+    const signals = []
+    let running = 0
+    const releases = []
+    t.after(() => releases.forEach(resolve => resolve()))
+    b.service.register(async request => {
+      signals.push(request.signal)
+      running++
+      try {
+        if (cause === 'legacy') await new Promise(resolve => releases.push(resolve))
+        else await once(request.signal, 'abort')
+        throw new Error('late business failure')
+      } finally {
+        running--
+      }
+    })
+    for (let round = 1; round <= 2; round++) {
+      const controllers = Array.from({ length: 16 }, () => new AbortController())
+      const code = cause === 'timeout' ? 'peer-timeout' : cause === 'dispose' ? 'peer-unavailable' : 'aborted'
+      const results = Promise.all(controllers.map(c => assert.rejects(invoke(c.signal), { code })))
+      while (signals.length < 16 * round) await immediate(undefined, { signal: t.signal })
+      assert.equal(running, 16)
+      await assert.rejects(invoke(), { code: 'peer-busy' })
+      if (cause === 'timeout') t.mock.timers.tick(30_000)
+      else if (cause === 'dispose') b.dispose()
+      else controllers.forEach(c => c.abort())
+      await results
+      while (signals.some(signal => !signal.aborted)) await immediate(undefined, { signal: t.signal })
+      if (cause === 'legacy') {
+        assert.equal(running, 16)
+        await assert.rejects(invoke(), { code: 'peer-busy' })
+        releases.splice(0).forEach(resolve => resolve())
+      }
+      await immediate()
+      assert.equal(running, 0)
+      if (cause === 'dispose') {
+        await assert.rejects(invoke(), { code: 'peer-unavailable' })
+        return
+      }
+    }
+    b.service.register(() => ({ ok: true }))
+    assert.deepEqual(await invoke(), { ok: true })
+  })
+}
+
+test('disposing the caller resets pending mux requests', { timeout: 3000 }, async t => {
+  const { a, b, start } = makePair(t, true)
+  start()
+  let entered
+  const admitted = new Promise(resolve => { entered = resolve })
+  b.service.register(async ({ signal }) => {
+    entered(signal)
+    await once(signal, 'abort')
+    return {}
+  })
+  const pending = a.service.invoke(b.identity.nodeId, 'list', {})
+  const cancelled = once(await admitted, 'abort')
+  a.dispose()
+  await assert.rejects(pending, { code: 'aborted' })
+  await cancelled
 })
 
 test('real HTTP cannot dispatch agent session RPC with anonymous or gateway-stamped headers', { timeout: 3000 }, async t => {

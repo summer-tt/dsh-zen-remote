@@ -14,6 +14,8 @@ export interface AgentSessionPeer {
 export type AgentSessionHandler = (request: AuthenticatedPeerIdentity & {
     operation: AgentSessionOperation;
     payload: unknown;
+    /** Local only. Stop pending work on disconnect, deadline or disposal. */
+    readonly signal?: AbortSignal;
 }) => Record<string, unknown> | Promise<Record<string, unknown>>;
 export interface AgentSessionsService {
     readonly supportsCreateWithModel: true;
