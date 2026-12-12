@@ -53,7 +53,7 @@ export function apply(ctx, config) {
      127.0.0.1:NaN。 */
   const childEnv = (hostedEnabled) => {
     const values = resolveConfig(config ?? {}, readFileConfig(), process.env).values
-    const env = { ...process.env }
+    const env = { ...process.env, LAN_GATE_OWNER_PID: String(process.pid) }
     for (const [key, envName] of Object.entries(CONFIG_ENV)) {
       if (values[key] !== undefined) env[envName] = String(values[key])
       else delete env[envName]

@@ -299,10 +299,24 @@ test('sequential: A finishes, B streams on the same socket — revoking B discon
   }
 })
 
-// The gateway must notice its parent died (crash / kill -9 — no SIGTERM
-// reaches the child) and exit on its own instead of squatting on the port.
-// A throwaway intermediary plays the parent: it spawns the gateway, the test
-// SIGKILLs the intermediary, and the gateway has to take the port down.
+// Exercise both startup after reparenting and loss of the parent while listening.
+// In the first case the test process stands in for a live subreaper.
+test('orphan guard: an already adopted gateway exits before listening if the Host is gone', t => {
+  const { spawnSync } = require('node:child_process')
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-owner-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const owner = spawnSync(process.execPath, ['-e', 'process.exit(0)'])
+  assert.equal(owner.status, 0)
+  const child = spawnSync(process.execPath, [GATEWAY], {
+    env: { ...process.env, DSH_HOME: home, LAN_GATE_PORT: '0', LAN_GATE_OWNER_PID: String(owner.pid) },
+    timeout: 5000, encoding: 'utf8', killSignal: 'SIGKILL',
+  })
+  assert.ifError(child.error)
+  assert.equal(child.status, 0)
+  assert.doesNotMatch(child.stdout, /gateway starting|listening/)
+  assert.deepEqual(fs.readdirSync(home), [])
+})
+
 test('orphan guard: a gateway whose parent died exits within a few seconds', { timeout: 30000 }, async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-orphan-'))
   const SPAWNER = 'const { spawn } = require("node:child_process");' +

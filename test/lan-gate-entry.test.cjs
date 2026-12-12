@@ -131,6 +131,12 @@ test('lan-gate: cordis config beats the host port', async () => {
   assert.ok(opts.env.LAN_GATE_UPSTREAM_TOKEN_URL.includes('127.0.0.1:3997'))
 })
 
+test('lan-gate: the launching Host supplies its own PID even with a stale inherited owner', async () => {
+  const { opts, hostEnvAfter } = await spawnWith({ env: { LAN_GATE_OWNER_PID: '123456' } })
+  assert.equal(opts.env.LAN_GATE_OWNER_PID, String(process.pid))
+  assert.equal(hostEnvAfter.LAN_GATE_OWNER_PID, '123456')
+})
+
 test('lan-gate: the host process.env is never written', async () => {
   const { hostEnvAfter } = await spawnWith({ config: { targetPort: 3997, host: '127.0.0.1' }, webServerPort: 3999 })
   assert.equal(hostEnvAfter.LAN_GATE_TARGET_PORT, undefined, 'host env must stay untouched')
