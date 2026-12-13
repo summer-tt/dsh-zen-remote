@@ -20,15 +20,15 @@ const { createShareStore } = require('../lib/share-store.js')
 const fingerprintOf = identity => createHash('sha256').update(Buffer.from(identity.publicKeyHex, 'hex')).digest('hex')
 const rpcUrl = `http://peer${AGENT_SESSIONS_RPC_PATH}`
 
-function makePair(t, direct, receiverContext) {
-  function makeHost(displayName, context) {
+function makePair(t, direct, receiverContext, receiverFactory = createAgentSessionsRpc, warn) {
+  function makeHost(displayName, context, factory = createAgentSessionsRpc) {
     const identity = generatePeerIdentity()
     let mux
-    const rpc = createAgentSessionsRpc(() => ({
+    const rpc = factory(() => ({
       agentSessionIdentity: () => ({ nodeId: identity.nodeId }),
       agentSessionPeers: () => mux.authenticatedPeers(),
       agentSessionFetch: id => mux.sessionPath(id) !== 'none' ? mux.createFetchForPeer(id) : undefined,
-    }), context)
+    }), context, warn)
     const connect = target => {
       mux = new PeerMux({
         identity,
@@ -44,7 +44,7 @@ function makePair(t, direct, receiverContext) {
     return { identity, displayName, service: rpc.service, dispose: rpc.dispose, connect, get mux() { return mux } }
   }
   const a = makeHost('Alpha')
-  const b = makeHost('Beta', receiverContext)
+  const b = makeHost('Beta', receiverContext, receiverFactory)
   a.connect(b)
   b.connect(a)
   const start = () => {
@@ -204,7 +204,9 @@ for (const legacy of [false, true]) {
     t.after(() => other.fiber.dispose())
     const row = root => legacy ? { root } : root.extend()
     const old = makePair(t, true, row(host))
-    const next = makePair(t, true, row(host))
+    const fresh = await import('../lib/agent-sessions-rpc.js?reload')
+    assert.notEqual(fresh.createAgentSessionsRpc, createAgentSessionsRpc)
+    const next = makePair(t, true, row(host), fresh.createAgentSessionsRpc)
     const independent = makePair(t, true, row(other))
     old.start()
     next.start()
@@ -240,6 +242,64 @@ for (const legacy of [false, true]) {
     assert.deepEqual(await invoke(), { ok: true })
   })
 }
+
+test('Cordis unload reports a stuck consumer and blocks a new module until the receipt is durable', { timeout: 5000 }, async t => {
+  const { Context } = require('@deepseek-ai/cordis')
+  const host = new Context()
+  const warnings = []
+  let pair, signal, release
+  const receipt = new Promise(resolve => { release = resolve })
+  t.after(release)
+  t.after(() => host.fiber.dispose())
+  const events = []
+  const provider = host.plugin(ctx => {
+    pair = makePair(t, true, ctx, createAgentSessionsRpc, text => warnings.push(text))
+    ctx.provide('zenRemote', { agentSessions: pair.b.service })
+    ctx.effect(() => pair.b.dispose)
+  })
+  await provider.await()
+  const consumer = host.plugin({
+    inject: ['zenRemote'],
+    apply(ctx) {
+      ctx.effect(() => ctx.get('zenRemote').agentSessions.register(async request => {
+        signal = request.signal
+        await receipt
+        events.push('verified')
+        return {}
+      }))
+    },
+  })
+  await consumer.await()
+  const fresh = await import('../lib/agent-sessions-rpc.js?replacement')
+  const next = makePair(t, true, host.extend(), fresh.createAgentSessionsRpc)
+  next.b.service.register(() => ({ ok: true }))
+  const invoke = () => next.a.service.invoke(next.b.identity.nodeId, 'list', {})
+  pair.start()
+  next.start()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const pending = assert.rejects(pair.a.service.invoke(pair.b.identity.nodeId, 'send', { text: 'private' }), { code: 'peer-unavailable' })
+  while (!signal) await immediate(undefined, { signal: t.signal })
+  const unloading = provider.dispose().then(() => events.push('unloaded'))
+  await immediate()
+  assert.equal(signal.aborted, true)
+  const detached = consumer.await().then(() => events.push('detached'))
+  await pending
+  t.mock.timers.tick(29_999)
+  assert.deepEqual(warnings, [])
+  t.mock.timers.tick(1)
+  await immediate()
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /drain timed out.*30000 ms.*1 pending.*reload blocked/)
+  assert.doesNotMatch(warnings[0], /private/)
+  await assert.rejects(invoke(), { code: 'peer-busy' })
+  t.mock.timers.tick(300_000)
+  assert.equal(warnings.length, 1)
+  assert.deepEqual(events, [])
+  release()
+  await Promise.all([detached, unloading])
+  assert.deepEqual(events, ['verified', 'detached', 'unloaded'])
+  assert.deepEqual(await invoke(), { ok: true })
+})
 
 test('disposing the caller resets pending mux requests', { timeout: 3000 }, async t => {
   const { a, b, start } = makePair(t, true)

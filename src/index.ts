@@ -785,7 +785,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   })
   bridgeRegistry = registry
   let peerEngineForAgentSessions: PeerEngine | undefined
-  const agentSessionsRpc = createAgentSessionsRpc(() => peerEngineForAgentSessions, ctx)
+  const agentSessionsRpc = createAgentSessionsRpc(() => peerEngineForAgentSessions, ctx, logWarn)
   try {
     const service: ZenRemoteService = {
       supportsHostLocator: true,

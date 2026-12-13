@@ -19,7 +19,8 @@ export type AgentSessionHandler = (request: AuthenticatedPeerIdentity & {
 }) => Record<string, unknown> | Promise<Record<string, unknown>>;
 export interface AgentSessionsService {
     readonly supportsCreateWithModel: true;
-    register(handler: AgentSessionHandler): () => void;
+    /** Return the unregister function to Cordis so it waits for accepted work. */
+    register(handler: AgentSessionHandler): () => void | Promise<void>;
     invoke(peerNodeId: string, operation: AgentSessionOperation, payload: unknown, signal?: AbortSignal): Promise<Record<string, unknown>>;
     peers(): AgentSessionPeer[];
     identity(): {
@@ -34,7 +35,7 @@ interface PeerTransport {
     };
     agentSessionFetch(peerNodeId: string): typeof fetch | undefined;
 }
-export declare function createAgentSessionsRpc(transport: () => PeerTransport | undefined, ctx?: object): {
+export declare function createAgentSessionsRpc(transport: () => PeerTransport | undefined, ctx?: object, warn?: (message: string) => void): {
     service: AgentSessionsService;
     handlePeerRequest: AgentSessionPeerRequest;
     dispose(): Promise<void>;

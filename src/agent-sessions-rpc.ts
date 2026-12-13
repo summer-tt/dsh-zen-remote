@@ -30,7 +30,8 @@ export type AgentSessionHandler = (request: AuthenticatedPeerIdentity & {
 
 export interface AgentSessionsService {
   readonly supportsCreateWithModel: true
-  register(handler: AgentSessionHandler): () => void
+  /** Return the unregister function to Cordis so it waits for accepted work. */
+  register(handler: AgentSessionHandler): () => void | Promise<void>
   invoke(peerNodeId: string, operation: AgentSessionOperation, payload: unknown, signal?: AbortSignal): Promise<Record<string, unknown>>
   peers(): AgentSessionPeer[]
   identity(): { nodeId: string } | null
@@ -121,15 +122,16 @@ async function readResponse(response: Response): Promise<Record<string, unknown>
 }
 
 // The Host owns the budget even when two plugin rows overlap during reload.
-const capacityKey = Symbol('zen.agentSessions.capacity')
-function capacityFor(ctx: object): Set<AbortSignal> {
+const capacityKey = Symbol.for('dsh-zen-remote.agentSessions.capacity.v1')
+function capacityFor(ctx?: object): { used: number, stalled: number } {
+  const capacity = { used: 0, stalled: 0 }
+  if (!ctx) return capacity
   // Use the Host's Context.root symbol without loading a second Cordis copy.
   const key = (ctx.constructor as { root?: symbol } | undefined)?.root
   const root: unknown = Reflect.get(ctx, typeof key === 'symbol' ? key : 'root')
-  if (!root || typeof root !== 'object') return new Set()
+  if (!root || typeof root !== 'object') return capacity
   const existing = Object.getOwnPropertyDescriptor(root, capacityKey)
   if (existing) return existing.value
-  const capacity = new Set<AbortSignal>()
   Object.defineProperty(root, capacityKey, { value: capacity })
   return capacity
 }
@@ -137,26 +139,59 @@ function capacityFor(ctx: object): Set<AbortSignal> {
 export function createAgentSessionsRpc(
   transport: () => PeerTransport | undefined,
   ctx?: object,
+  warn: (message: string) => void = console.warn,
 ): {
   service: AgentSessionsService
   handlePeerRequest: AgentSessionPeerRequest
   dispose(): Promise<void>
 } {
-  let registration: { handler: AgentSessionHandler } | undefined
-  const capacity = ctx ? capacityFor(ctx) : new Set<AbortSignal>()
+  interface Registration {
+    handler: AgentSessionHandler
+    active: Set<() => void>
+    drained?: Promise<void>
+    finish?: () => void
+  }
+  let registration: Registration | undefined
+  const capacity = capacityFor(ctx)
   const lifetime = new AbortController()
-  const activeRequests = new Set<() => void>()
-  let finishDrain: () => void
-  const drained = new Promise<void>(resolve => { finishDrain = resolve })
+  const busy = new Set<Registration>()
+  let finishDispose: () => void
+  const disposed = new Promise<void>(resolve => { finishDispose = resolve })
+
+  // Cordis unloads injected consumers before their provider and logs rejected
+  // disposers as errors before continuing. Both effects must wait for the same
+  // work. A timeout reports the stall but cannot safely end that wait.
+  function drain(owner: Registration): Promise<void> {
+    if (owner.drained) return owner.drained
+    if (!owner.active.size) return Promise.resolve()
+    let stalled = false
+    const timer = setTimeout(() => {
+      stalled = true
+      capacity.stalled++
+      warn(`dsh-zen-remote: agent session RPC drain timed out after ${RPC_TIMEOUT_MS} ms, ${owner.active.size} pending, reload blocked until completion`)
+    }, RPC_TIMEOUT_MS)
+    owner.drained = new Promise<void>(resolve => {
+      owner.finish = () => {
+        clearTimeout(timer)
+        if (stalled) capacity.stalled--
+        resolve()
+      }
+    })
+    for (const cancel of owner.active) cancel()
+    return owner.drained
+  }
 
   const service: AgentSessionsService = {
     supportsCreateWithModel: true,
     register(handler) {
       if (lifetime.signal.aborted) throw new Error('Agent session RPC service was disposed')
       if (typeof handler !== 'function') throw new TypeError('Agent session RPC handler must be a function')
-      const current = { handler }
+      const current = { handler, active: new Set<() => void>() }
       registration = current
-      return () => { if (registration === current) registration = undefined }
+      return () => {
+        if (registration === current) registration = undefined
+        return drain(current)
+      }
     },
     async invoke(peerNodeId, operation, payload, signal) {
       if (signal?.aborted) throw new TransportError('aborted')
@@ -200,7 +235,7 @@ export function createAgentSessionsRpc(
     if (req.method !== 'POST') return send(res, 405)
     const current = registration
     if (current === undefined) return send(res, 503)
-    if (capacity.size >= MAX_INBOUND_REQUESTS) return send(res, 429)
+    if (capacity.stalled || capacity.used >= MAX_INBOUND_REQUESTS) return send(res, 429)
     if (res.destroyed) return
     const controller = new AbortController()
     const { signal } = controller
@@ -217,8 +252,9 @@ export function createAgentSessionsRpc(
     const onDispose = () => cancel(503)
     const timer = setTimeout(() => cancel(504), RPC_TIMEOUT_MS)
     timer.unref()
-    capacity.add(signal)
-    activeRequests.add(onDispose)
+    capacity.used++
+    busy.add(current)
+    current.active.add(onDispose)
     res.once('close', onClose)
     try {
       const bytes = await readRequest(req)
@@ -247,22 +283,25 @@ export function createAgentSessionsRpc(
       clearTimeout(timer)
       res.off('close', onClose)
       // Keep charging legacy handlers until they settle, even after abort.
-      capacity.delete(signal)
-      activeRequests.delete(onDispose)
-      if (lifetime.signal.aborted && !activeRequests.size) finishDrain()
+      capacity.used--
+      current.active.delete(onDispose)
+      if (!current.active.size) {
+        busy.delete(current)
+        current.finish?.()
+        if (lifetime.signal.aborted && !busy.size) finishDispose()
+      }
     }
   }
 
   return {
     service, handlePeerRequest,
     dispose() {
-      if (lifetime.signal.aborted) return drained
+      if (lifetime.signal.aborted) return disposed
       registration = undefined
       lifetime.abort()
-      for (const cancel of activeRequests) cancel()
-      // A committed message may still be flushing and verifying its receipt.
-      if (!activeRequests.size) finishDrain()
-      return drained
+      for (const owner of busy) drain(owner)
+      if (!busy.size) finishDispose()
+      return disposed
     },
   }
 }

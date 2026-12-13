@@ -542,7 +542,11 @@ zr-net://<host>[:port]/<networkId>[?tls=0|1][#<joinKey>]
 
 接收端 handler 获得 `peerNodeId`、`peerFingerprint`、`operation` 和 `payload`。身份来自已通过密码学认证的 mux 会话。`peerFingerprint` 是 Ed25519 原始公钥的完整 SHA-256，采用 64 个小写十六进制字符表示。业务插件负责操作授权，应绑定完整指纹。`peers()` 提供已完成认证的节点及其可用状态。普通网关 HTTP 和桌面中继请求无法调用该 handler。会话 RPC 的请求和响应各限 1 MiB，单次调用限 30 秒。
 
-接收端从读取请求体开始计时。对端断开、请求超时或服务销毁时，Zen 会触发本地 `request.signal`（`AbortSignal`）。handler 应尽快停止未提交的工作并结束 Promise，已提交的操作不会自动回滚。接收端最多同时处理 16 个请求，取消后仍在执行的 handler 继续占用名额，直到返回或抛错。Zen 卸载时会等待已接纳的 handler 全部结束，业务插件应在返回前完成已提交操作的回执持久化和回读。每个 Host 独立计算并发名额。配置重载时，同一 Cordis 根上下文中的新旧实例共享这 16 个名额。信号只在本机传递，兼容旧版 Zen 的插件应使用 `request.signal?.aborted` 检查取消状态。
+接收端从读取请求体开始计时。对端断开、请求超时、handler 注销或服务销毁时，Zen 会触发本地 `request.signal`（`AbortSignal`）。handler 应尽快停止未提交的工作，并在返回前完成已提交操作的回执持久化和回读。已提交的操作不会自动回滚。信号只在本机传递，兼容旧版 Zen 的插件应使用 `request.signal?.aborted` 检查取消状态。
+
+每个 Host 最多同时接纳 16 个请求。同一 Cordis 根上下文中的多个模块副本共享名额，取消后仍在执行的 handler 继续占用名额，直到返回或抛错。从使用模块私有计数的旧版升级时，先等旧实例卸载完成再加载新版。
+
+业务插件应通过 `scope.effect(() => service.register(handler))` 将注销函数交给 Cordis。注销和 Zen 卸载都会等待已接纳的工作结束。等待满 30 秒时，Zen 为该注册记录一次 `agent session RPC drain timed out` 告警，列出未完成请求数，并继续等待。同一 Host 的其他 Zen 实例在此期间拒绝新的入站请求（`peer-busy`），其他 Host 不受影响。请检查业务插件的未完成操作，确认回执写入和回读结束后再重载。
 
 在节点本机运行 `dsh-zen-remote peer status --json`，从 `peers[].peerFingerprint` 读取已认证对端的完整指纹。节点仅在公告中出现或身份校验失败时，状态行没有该字段。
 
