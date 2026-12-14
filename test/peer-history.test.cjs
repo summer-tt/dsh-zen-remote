@@ -20,14 +20,16 @@ const relayId = '0123abcd'
 const version = 'host-version'
 
 // Exchange real encrypted gateway frames. Only the gateway transport and the Core service are test doubles.
-async function peerHistory(t, { legacy = false } = {}) {
+async function peerHistory(t, { legacy = false, browserVersion = false, v4 = true, cold = false, gatewayPage } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'zr-peer-history-'))
   const store = createShareStore({ file: join(root, 'shares.json'), idleHours: 48 })
   store.share(id)
   const reads = []
   const service = {
+    ...(browserVersion ? { supportsBrowserHistoryVersion: true } : {}),
     async readRelayHistoryPage(request, _signal, authorized) {
       reads.push({ method: 'page', request, authorized: authorized() })
+      if (cold) return undefined
       return { historyVersion: version, header: { id }, records: [] }
     },
     async *followRelayHistory(request, _signal, authorized) {
@@ -36,6 +38,7 @@ async function peerHistory(t, { legacy = false } = {}) {
     },
     isCurrentRelayHistoryVersion: (sessionId, value) => sessionId === id && value === version,
   }
+  if (!v4) delete service.isCurrentRelayHistoryVersion
   const handler = createRelayHandler({
     secret: SECRET, store,
     serverInfo: { serverId: relayId, serverName: () => 'Host', dshVersion: 'test' },
@@ -43,7 +46,7 @@ async function peerHistory(t, { legacy = false } = {}) {
     supportsQueueActions: () => true, supportsExpectedPromptTurn: () => true,
     gateway: {
       wireStream: { open: async (_endpoint, _payload, _uplink, _peer, signal) => makeEventsGate(signal).iterable },
-      invoke: async ({ method }) => method === 'page' ? { records: [], legacy: true } : { items: [] },
+      invoke: async ({ method, args }) => method === 'page' ? gatewayPage?.(args.request) ?? { records: [], legacy: true } : { items: [] },
     },
   })
   const a = generatePeerIdentity()
@@ -101,7 +104,12 @@ async function peerHistory(t, { legacy = false } = {}) {
       address, beforeSeq: 3, throughSeq: 8, ...fields,
     } } }, signal, peer)
     const follow = fields => gateway.wireStream.open('session/follow', { args: { request: { address, ...fields } } }, undefined, peer, signal)
-    return { frames, address, page, follow, handle }
+    const next = async old => {
+      const find = () => frames.find(f => f.event === 'api-session/history-route' && f.args[0].available && f.args[0].routeEpoch !== old)?.args[0]
+      await waitFor(() => find() !== undefined)
+      return find()
+    }
+    return { frames, address, page, follow, handle, next }
   }
   return { handler, device: `peer:${a.nodeId}`, nodeId: b.nodeId, store, client, pool, info, signal, reads, mount, openBrowser, replaceMuxSession }
 }
@@ -185,12 +193,7 @@ test('virtual peer publishes an owner-bound v4 route, verifies follow/page and r
   const env = await peerHistory(t)
   const pairing = env.pool.getByServerId(env.nodeId).historyPairing
   assert.ok(pairing, 'authenticated virtual mount needs a history pairing')
-  const { frames, address, page, follow, handle } = await env.openBrowser()
-  const next = async old => {
-    const find = () => frames.find(f => f.event === 'api-session/history-route' && f.args[0].available && f.args[0].routeEpoch !== old)?.args[0]
-    await waitFor(() => find() !== undefined)
-    return find()
-  }
+  const { frames, address, page, follow, handle, next } = await env.openBrowser()
   const route = await next()
   const ownerIndex = frames.findIndex(f => f.event === 'api-session/history-owner')
   assert.ok(ownerIndex >= 0 && ownerIndex < frames.findIndex(f => f.event === 'api-session/history-route'))
@@ -228,6 +231,59 @@ test('virtual peer publishes an owner-bound v4 route, verifies follow/page and r
   assert.equal(env.reads.length, 4)
   assert.equal((await page({ ...request, historyRouteEpoch: fresh.routeEpoch })).value.historyVersion, version)
 })
+
+for (const { label, browserVersion, v4 } of [
+  { label: 'capable v4 Host', browserVersion: true, v4: true },
+  { label: 'Desktop-only v4 Host', browserVersion: false, v4: true },
+  { label: 'Host without v4', browserVersion: true, v4: false },
+]) {
+  test(`Web history paging via ${label} uses attestation only on explicit mutual support`, async t => {
+    const env = await peerHistory(t, { browserVersion, v4 })
+    const browser = await env.openBrowser()
+    const route = await browser.next()
+    assert.equal(route.historyPageVersion, v4 ? 4 : undefined)
+    const web = { verifiedHistoryWindow: true, historyRouteEpoch: route.routeEpoch, beforeSeq: 805, throughSeq: 900 }
+    assert.equal((await browser.page(web)).value.legacy, true)
+    assert.equal(env.reads.length, 0, 'a verified route alone must not select Desktop paging')
+    const result = await browser.page({ ...web, browserHistoryVersion: true })
+    if (browserVersion && v4) {
+      assert.equal(result.value.historyVersion, version)
+      assert.deepEqual(env.reads, [{ method: 'page', authorized: true, request: {
+        ...FOLLOW_ARGS.request, beforeSeq: 805, throughSeq: 900, browserHistoryVersion: true, remoteHistoryPageVersion: 4,
+      } }])
+    } else {
+      assert.equal(result.value.legacy, true)
+      assert.deepEqual(env.reads, [])
+    }
+  })
+}
+
+for (const change of ['none', 'rewind', 'unshare']) {
+  test(`Web history on a cold session rechecks the ordinary page (concurrent change: ${change})`, async t => {
+    const pending = Promise.withResolvers()
+    const entered = Promise.withResolvers()
+    const env = await peerHistory(t, { browserVersion: true, cold: true, gatewayPage(request) {
+      entered.resolve(request)
+      return pending.promise
+    } })
+    const browser = await env.openBrowser()
+    const route = await browser.next()
+    const result = browser.page({ verifiedHistoryWindow: true, historyRouteEpoch: route.routeEpoch, browserHistoryVersion: true })
+    const fallback = await Promise.race([entered.promise, result.then(() => null)])
+    if (change === 'rewind') env.handler.invalidateHistoryPages(id)
+    if (change === 'unshare') env.store.unshare(id, 'manual')
+    pending.resolve({ records: [], legacy: true })
+    const reply = await result
+    assert.equal(fallback?.address.sessionId, id, 'an unavailable live version still permits an ordinary Web page')
+    if (change === 'none') assert.equal(reply.value.legacy, true)
+    else {
+      assert.equal(reply.ok, false)
+      assert.ok(['not-shared', 'history-route-changed', 'history-version-changed'].includes(reply.error.code))
+    }
+    assert.equal(env.reads.length, 1, 'try the browser version service before the ordinary gateway')
+    assert.equal(env.reads[0].request.browserHistoryVersion, true)
+  })
+}
 
 test('a new authenticated mux session with the same node id cannot reuse the previous history leg', async t => {
   const env = await peerHistory(t)
