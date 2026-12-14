@@ -36,7 +36,7 @@ const wiring = wrapped.replace(entry, 'module.exports = { ...__localRequire("./c
 async function bench(t, {
   legacy = false, permissionOptions = [], defaultPreset, noWorkspace = false, oldHost = false, secondary = false,
   nativeDesktopUi = false, desktop = true, preference, legacyLastHost = HOST, hostsGate, skipOpen = false,
-  remoteWorkspaces = async () => [],
+  remoteWorkspaces = async () => [], localInput,
 } = {}) {
   const posts = []
   const lookups = []
@@ -81,9 +81,14 @@ async function bench(t, {
       },
     },
   }
+  const localScope = {
+    key: 'local-blank',
+    get: name => name === 'conversation' ? { input: { for: () => ({ state: localInput }) } } : undefined,
+  }
   const ctx = {
     sessions: {
       list,
+      scope: id => localInput && id === localScope.key ? localScope : undefined,
       binding: id => binding?.sessionId === id ? binding : undefined,
       refresh: async () => { refreshes++; await onRefresh?.() },
     },
@@ -474,14 +479,87 @@ test('an uncertain create failure still retains the frozen submission identity',
   assert.equal(b.refreshes(), 0)
 })
 
-// Remembered new-conversation targets. The desktop generic opener (the
-// callback registered through `registerNewSessionDraft`) prefers the last
-// successfully submitted Host+workspace; a Host switch restores the last
-// workspace used on THAT Host; an explicit workspace entry wins over both;
-// a remembered workspace that is not in the merged inventory stays
-// unselected rather than silently picking another one.
-
+// The desktop generic opener resumes an unsent draft before falling back to
+// the last successful target. Explicit workspace entries take precedence.
 const ROW = (hostId, workspaceId, title = workspaceId) => ({ workspaceId: hostId === 'local' ? workspaceId : `zr~${hostId}~${workspaceId}`, title, sessionIds: [] })
+const LAST_SENT = { lastHost: HOST, workspaces: { [HOST]: WORKSPACE } }
+const UNSENT = '  unfinished\nsecond line  '
+
+async function leaveRemoteDraft(t, hostId = OTHER) {
+  const b = await bench(t, { nativeDesktopUi: true, skipOpen: true, preference: LAST_SENT })
+  b.seed([ROW(HOST, WORKSPACE), ROW(hostId, 'draft-ws')])
+  assert.equal(b.nativeOpen(), true)
+  await tick()
+  if (hostId !== HOST) b.actions.onSelectHost(hostId)
+  b.actions.onSelectWorkspace('draft-ws')
+  assert.equal(b.actions.onTextChange(UNSENT), true)
+  assert.deepEqual([b.target().hostId, b.target().workspaceId, b.view.getSnapshot().text], [hostId, 'draft-ws', UNSENT])
+  b.cancel()
+  assert.deepEqual(b.recent(), LAST_SENT)
+  return b
+}
+
+for (const hostId of [OTHER, HOST]) {
+  test(`desktop New resumes the unsent draft on ${hostId === HOST ? 'another workspace of the same Host' : 'another Host'}`, async t => {
+    const b = await leaveRemoteDraft(t, hostId)
+    assert.equal(b.nativeOpen(), true)
+    await tick()
+    assert.deepEqual([b.target().hostId, b.target().workspaceId, b.view.getSnapshot().text], [hostId, 'draft-ws', UNSENT])
+    assert.deepEqual(b.recent(), LAST_SENT)
+  })
+}
+
+test('explicit workspace wins over a draft and clearing the draft restores the last successful target', async t => {
+  const b = await leaveRemoteDraft(t)
+  assert.equal(b.nativeOpen(`zr~${HOST}~${WORKSPACE}`), true)
+  await tick()
+  assert.deepEqual([b.target().hostId, b.target().workspaceId, b.view.getSnapshot().text], [HOST, WORKSPACE, ''])
+  assert.equal(b.nativeOpen(`zr~${OTHER}~draft-ws`), true)
+  await tick()
+  assert.equal(b.view.getSnapshot().text, UNSENT)
+  b.actions.onTextChange('')
+  b.cancel()
+  assert.equal(b.nativeOpen(), true)
+  await tick()
+  assert.deepEqual([b.target().hostId, b.target().workspaceId, b.view.getSnapshot().text], [HOST, WORKSPACE, ''])
+  assert.deepEqual(b.recent(), LAST_SENT)
+})
+
+test('a delayed workspace list restores the exact draft without exposing its text in another workspace', async t => {
+  const b = await leaveRemoteDraft(t)
+  b.seed([ROW(HOST, WORKSPACE), ROW(OTHER, 'unrelated')])
+  assert.equal(b.nativeOpen(), true)
+  await tick()
+  assert.notEqual(b.target().workspaceId, 'unrelated')
+  assert.equal(b.view.getSnapshot().text, '')
+  b.seed([ROW(HOST, WORKSPACE), ROW(OTHER, 'unrelated'), ROW(OTHER, 'draft-ws')])
+  await tick()
+  assert.deepEqual([b.target().hostId, b.target().workspaceId, b.view.getSnapshot().text], [OTHER, 'draft-ws', UNSENT])
+  assert.deepEqual(b.recent(), LAST_SENT)
+})
+
+for (const state of ['unsent', 'cleared', 'sent']) {
+  test(`desktop New gives a local blank priority only while its draft is unsent (${state})`, async t => {
+    const localInput = observable({ draft: '', attachmentIds: [] })
+    const b = await bench(t, { nativeDesktopUi: true, skipOpen: true, preference: LAST_SENT, localInput })
+    b.seed([ROW(HOST, WORKSPACE), ROW('local', 'other-local'), { ...ROW('local', 'lws'), sessionIds: ['local-blank'] }])
+    b.sessions([{ id: 'local-blank', blank: true }, { id: ID }])
+    b.setMain('local-blank')
+    localInput.set({ draft: UNSENT, attachmentIds: [] })
+    if (state === 'cleared') localInput.set({ draft: '', attachmentIds: [] })
+    if (state === 'sent') {
+      b.sessions([{ id: 'local-blank', blank: false }])
+      // A later successful send in another window changes the fallback.
+      b.storage.set(RECENT, JSON.stringify(LAST_SENT))
+    }
+    b.setMain(ID)
+    assert.equal(b.nativeOpen(), true)
+    await tick()
+    assert.deepEqual(b.starts, state === 'unsent' ? ['lws'] : [])
+    if (state !== 'unsent') assert.deepEqual([b.target().hostId, b.target().workspaceId], [HOST, WORKSPACE])
+    assert.deepEqual(b.recent(), LAST_SENT)
+  })
+}
 
 test('the desktop generic opener reuses the remembered remote Host and workspace', async t => {
   const b = await bench(t, { nativeDesktopUi: true, skipOpen: true, preference: { lastHost: HOST, workspaces: { [HOST]: WORKSPACE } } })

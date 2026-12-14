@@ -193,10 +193,43 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     const current = mainSource()
     return current === undefined ? mainSessionIdOf(ctx.sessions.list.getSnapshot().byId) : current.value?.key
   }
-  let restoreWorkspace: { hostId: HostId | undefined; legacy: boolean } | undefined
+  // A window can resume its unfinished composer without changing the profile's last successful target.
+  type DraftOwner = { hostId: HostId; workspaceId: string | undefined }
+  let unfinished: DraftOwner | { sessionId: SessionId } | undefined
+  let restoreWorkspace: { hostId: HostId | undefined; legacy: boolean; workspaceId?: string } | undefined
+  function hasDraft({ hostId, workspaceId }: DraftOwner): boolean {
+    return drafts.read(hostId, workspaceId).trim() !== '' || draftImages.read(draftKey(hostId, workspaceId)).length > 0
+  }
+  function trackDraft({ hostId, workspaceId }: DraftOwner): void {
+    if (!desktop) return
+    const owner = { hostId, workspaceId }
+    if (hasDraft(owner)) unfinished = owner
+    else if (unfinished && 'hostId' in unfinished && unfinished.hostId === hostId && unfinished.workspaceId === workspaceId) unfinished = undefined
+  }
   const editedHostDrafts = new Set<HostId>()
   let pendingLocal: AbortSignal | undefined
   let localBlank: SessionId | undefined
+  let localInput: { id: SessionId; stop: () => void } | undefined
+
+  function watchLocalDraft(id: SessionId | undefined): void {
+    if (localInput?.id === id) return
+    localInput?.stop()
+    localInput = undefined
+    if (id === undefined) return
+    const scope = ctx.sessions.scope?.(id)
+    if (scope === undefined) return
+    type Input = { state: Source<{ draft: string; attachmentIds: readonly string[] }> }
+    const conversation = scope.get('conversation') as { input?: { for?(ctx: ClientContext): Input } } | undefined
+    const state = conversation?.input?.for?.(scope)?.state
+    if (state === undefined) return
+    const update = () => {
+      const { draft, attachmentIds } = state.getSnapshot()
+      if (draft.trim() !== '' || attachmentIds.length > 0) unfinished = { sessionId: id }
+      else if (unfinished && 'sessionId' in unfinished && unfinished.sessionId === id) unfinished = undefined
+    }
+    localInput = { id, stop: state.subscribe(update) }
+    update()
+  }
 
   function observeLocalCreation() {
     if (!desktop) return
@@ -211,7 +244,9 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       }
     }
     const current = mainSession()
-    if (current !== undefined && fromVirtual(current) === undefined && sessions[current]?.blank === true) localBlank = current
+    const blank = current !== undefined && fromVirtual(current) === undefined && sessions[current]?.blank === true ? current : undefined
+    if (blank !== undefined) localBlank = blank
+    watchLocalDraft(blank)
   }
   const isOpen = () => navigation === undefined
     ? ctx.layout.panelInfo.getSnapshot().activePanelId === NEW_CONVERSATION_PANEL_ID
@@ -649,7 +684,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     }
     const snapshot = ctx.workspaces.list.getSnapshot()
     const rows = snapshot.items.filter(row => hostWorkspace(row.workspaceId).hostId === state.hostId)
-    let id = recent?.workspaces[state.hostId]
+    let id = intent.workspaceId ?? recent?.workspaces[state.hostId]
     if (id === undefined && intent.legacy && recent === undefined) {
       const { byId } = ctx.sessions.list.getSnapshot()
       let latest = Number.NEGATIVE_INFINITY
@@ -708,6 +743,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       draftImages.adopt(current.hostId, id)
     }
     target.selectWorkspace(id)
+    trackDraft(target.state.getSnapshot())
   }
 
   function remoteWorkspace(hostId: HostId, generation: number): RemoteWorkspaceActions {
@@ -965,10 +1001,15 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     restoreSelectedWorkspace()
   }
 
-  function open(workspaceId?: string, hostId?: HostId): boolean {
+  function open(workspaceId?: string, hostId?: HostId, resume?: DraftOwner): boolean {
     if (creationForbidden || (navigation === undefined && !enabled.getSnapshot())) return false
     editedHostDrafts.clear()
-    if (hostId !== undefined) {
+    if (resume !== undefined) {
+      restoreWorkspace = resume.workspaceId === undefined ? undefined : {
+        hostId: resume.hostId, workspaceId: resume.workspaceId, legacy: false,
+      }
+      target.selectHost(resume.hostId)
+    } else if (hostId !== undefined) {
       if (!hostSelectable(directory.getSnapshot(), hostId)) return false
       selectDraftHost(hostId)
     } else if (workspaceId === undefined) {
@@ -1026,6 +1067,17 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     if (!nativeDesktopUi) return open(workspaceId)
     if (workspaceId !== undefined) return fromVirtual(workspaceId) !== undefined && open(workspaceId)
     if (desktop) {
+      if (unfinished && 'sessionId' in unfinished) {
+        const { sessionId } = unfinished
+        const row = ctx.workspaces.list.getSnapshot().items.find(item =>
+          fromVirtual(item.workspaceId) === undefined && item.sessionIds.includes(sessionId))
+        if (row && ctx.sessions.list.getSnapshot().byId[sessionId]?.blank) {
+          workspace?.startSession(row.workspaceId)
+          return true
+        }
+      }
+      if (unfinished && 'hostId' in unfinished && !creationForbidden && hasDraft(unfinished)
+        && hostSelectable(directory.getSnapshot(), unfinished.hostId)) return open(undefined, undefined, unfinished)
       const preferredHost = readRecentTargets(storage)?.lastHost ?? legacyLastHost
       if (preferredHost !== 'local' && !creationForbidden) return open()
       startNativeLocal()
@@ -1078,6 +1130,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       textRevision.set(key, (textRevision.get(key) ?? 0) + 1)
       if (desktop && current.workspaceId === undefined) editedHostDrafts.add(current.hostId)
       drafts.write(current.hostId, current.workspaceId, text, fileReferences ?? updateDraftFileReferences(previous.fileReferences, previous.text, text))
+      trackDraft(current)
       publish()
       return true
     },
@@ -1128,6 +1181,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       if (desktop && current.workspaceId === undefined) editedHostDrafts.add(current.hostId)
       if (failure === undefined) imageFailures.delete(key)
       else imageFailures.set(key, failure)
+      if (failure === undefined) trackDraft(current)
       publish()
     },
     onRemoveImage: (generation, id) => {
@@ -1136,6 +1190,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       const key = draftKey(current.hostId, current.workspaceId)
       if (inFlight.has(key) || readPending(current.hostId, current.workspaceId)?.imageIds !== undefined) return
       draftImages.remove(current, generation, id)
+      trackDraft(current)
       imageFailures.delete(key)
       publish()
     },
@@ -1205,6 +1260,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       permissionCatalog = undefined
       fileCandidatesScope.abort()
       window.clearInterval(interval)
+      localInput?.stop()
       stopTarget(); stopSessions(); stopWorkspaces(); stopMain?.(); stopPanel(); stopDirectory(); target.dispose(); draftImages.dispose()
     }
   })
