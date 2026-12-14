@@ -1752,6 +1752,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       const device = headerValue(req, 'x-zen-remote-device') ?? ''
       let authorizeHistoryPage: (() => string | undefined) | undefined
       let readAttestedPage: ((signal: AbortSignal) => Promise<unknown>) | undefined
+      let browserPage = false
       let historyPageIds: string[] = []
       let historyPageInvalidated = false
       if (namespace === 'session' && method === 'page') {
@@ -1765,8 +1766,16 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         const request = isPlainObject(args) && isPlainObject(args.request) ? args.request : undefined
         const address = request?.address
         const service = leg?.historyService
-        if (body.historyPageVersion === 4) {
-          if (leg === undefined || body.historyShareEpoch !== pageShareEpoch) {
+        // Ordinary Web pages retain their requested window. Opt into a version
+        // only on a live peer leg with explicit support on both sides. A share
+        // change rotates that leg; Desktop must also provide its cached epoch.
+        browserPage = body.historyPageVersion === undefined && body.historyShareEpoch === undefined
+          && request?.browserHistoryVersion === true && isPlainObject(address) && address.kind === 'session'
+          && leg?.muxIdentity !== undefined && leg.historyPageVersion === 4
+          && supportsAttestedHistory(service) && 'supportsBrowserHistoryVersion' in service && service.supportsBrowserHistoryVersion === true
+        if (request !== undefined) delete request.browserHistoryVersion
+        if (body.historyPageVersion === 4 || browserPage) {
+          if (leg === undefined || (!browserPage && body.historyShareEpoch !== pageShareEpoch)) {
             responseJson(res, 403, { ok: false, error: { code: 'history-route-changed' } })
             return
           }
@@ -1781,8 +1790,9 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           const id = address.sessionId
           const read = service.readRelayHistoryPage.bind(service)
           const isCurrent = service.isCurrentRelayHistoryVersion.bind(service)
+          const pageRequest = { ...request, remoteHistoryPageVersion: 4, ...(browserPage ? { browserHistoryVersion: true } : {}) }
           readAttestedPage = async (signal) => {
-            const page = await read({ ...request, remoteHistoryPageVersion: 4 }, signal, () => authorizeHistoryPage?.() === undefined)
+            const page = await read(pageRequest, signal, () => authorizeHistoryPage?.() === undefined)
             const version = isPlainObject(page) ? page.historyVersion : undefined
             if (typeof version !== 'string') return undefined
             const authorize = authorizeHistoryPage
@@ -2169,6 +2179,12 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           }
         } else {
           value = await (readAttestedPage === undefined ? gateway.invoke(invocation) : readAttestedPage(hangUp.signal))
+          // A cold Session has no live version. Keep the same pending read and
+          // publication checks across the fallback, including rewind invalidation.
+          if (browserPage && value === undefined && authorizeHistoryPage?.() === undefined) {
+            hangUp.signal.throwIfAborted()
+            value = await gateway.invoke(invocation)
+          }
         }
         if (readAttestedPage !== undefined && value === undefined) {
           const code = authorizeHistoryPage?.() ?? 'history-version-unavailable'
