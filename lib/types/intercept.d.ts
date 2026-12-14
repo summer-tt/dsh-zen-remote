@@ -78,6 +78,7 @@
  *   answer fails the UI's whole `$events`
  *   generation (client face: pumpEvents aborts on answer failures).
  */
+import { type SessionListDiagnostic } from './session-list-requests.js';
 import type { RelayClient, RelayClock } from './relay-client.js';
 import type { RelayPool } from './relay-pool.js';
 import type { GatewayShapeCheck } from './intercept-shape.js';
@@ -311,6 +312,7 @@ export interface InterceptDiagnostics {
     shape: GatewayShapeCheck;
     selfCheck?: SelfCheckResult;
     recentFailures: InterceptFailureRecord[];
+    recentSessionLists?: SessionListDiagnostic[];
     incompatibleCalls: IncompatibleCallRecord[];
     closedSessions: ClosedSessionRecord[];
 }

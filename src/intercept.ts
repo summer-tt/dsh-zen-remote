@@ -81,6 +81,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
+import { SessionListRequests, type SessionListDiagnostic } from './session-list-requests.js'
 import { RelayError, defaultClock } from './relay-client.js'
 import { SharedReadStreams } from './shared-read-streams.js'
 import { CONVERSATION_SEARCH_NAMESPACE } from './conversation-search.js'
@@ -755,6 +756,7 @@ export interface InterceptDiagnostics {
   shape: GatewayShapeCheck
   selfCheck?: SelfCheckResult
   recentFailures: InterceptFailureRecord[]
+  recentSessionLists?: SessionListDiagnostic[]
   incompatibleCalls: IncompatibleCallRecord[]
   closedSessions: ClosedSessionRecord[]
 }
@@ -1986,6 +1988,7 @@ function createSessionSummarySync(): SessionSummarySync {
 }
 
 interface MergedEventsStreamDeps {
+  incremental: boolean
   local: AsyncIterable<unknown>
   relay: RelayClient
   signal: AbortSignal | undefined
@@ -1993,6 +1996,8 @@ interface MergedEventsStreamDeps {
   log: ((format: string, ...args: unknown[]) => void) | undefined
   clock: RelayClock
   summarySync: SessionSummarySync
+  sessionLists: SessionListRequests
+  watchListRefresh(refresh: () => void): () => void
   getRemoteDefault: (serverId: string) => unknown
   onSessionStatus?: (serverId: string, sessionId: string, running: boolean) => void
 }
@@ -2117,6 +2122,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
   const channel = createFrameChannel()
   let alive = true
   let currentController: AbortController | undefined
+  const listLifetime = new AbortController()
   let legServerId: string | undefined
   let shownEvents = new Set<string>()
   let localOpened = false
@@ -2224,7 +2230,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
     const servingPeriod = summaryServingPeriod
     askingNow = [...triggerIds]
     for (const id of askingNow) askAttempts.set(id, (askAttempts.get(id) ?? 0) + 1)
-    void relay.invoke('session', 'list', { _request: {} }, undefined).then(
+    void deps.sessionLists.read(relay, identity.serverId, { _request: {} }, ['summary'], listLifetime.signal).then(
       (value) => {
         summarySyncInFlight = false
         if (!alive) return
@@ -2289,7 +2295,6 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         summarySyncInFlight = false
         midFlightBatches = []
         askingNow = []
-        recordFailure('session/list', error instanceof RelayError ? error.code : 'internal')
         if (summaryFullPending) {
           summaryFullPending = false
           runSummarySync()
@@ -2337,7 +2342,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
     // outrank the snapshot (anything older predates the fetch and is stale
     // relative to it).
     const startSeq = ++statusSeq
-    void relay.invoke('session', 'list', { _request: {} }, undefined).then(
+    void deps.sessionLists.read(relay, identity.serverId, { _request: {} }, ['status'], listLifetime.signal).then(
       (value) => {
         statusSyncInFlight = false
         if (!alive) return
@@ -2353,7 +2358,6 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
       (error: unknown) => {
         statusSyncInFlight = false
         if (!alive) return
-        recordFailure('session/list', error instanceof RelayError ? error.code : 'internal')
         if (pendingStatusSync) {
           pendingStatusSync = false
           runStatusSync()
@@ -2428,12 +2432,21 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
 
   const onExternalAbort = (): void => {
     alive = false
+    listLifetime.abort()
     currentController?.abort()
     flushWaiters()
     channel.end()
   }
   if (signal !== undefined) signal.addEventListener('abort', onExternalAbort)
+  const offList = deps.watchListRefresh(() => {
+    if (!summarySyncInFlight) runSummarySync()
+    if (!statusSyncInFlight) runStatusSync()
+  })
   const offSyncRequest = deps.summarySync.onForwardedSessionIds(handleForwardedBatch)
+  if (relay.state === 'online' && deps.incremental) {
+    deferredSummarySync = true
+    deferredStatusSync = true
+  }
 
   const waitOnline = async (): Promise<void> => {
     await new Promise<void>((resolve) => {
@@ -2573,6 +2586,8 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
     alive = false
     if (retryTimer !== undefined) clock.clearTimeout(retryTimer)
     offState()
+    listLifetime.abort()
+    offList()
     offSyncRequest()
     if (signal !== undefined) signal.removeEventListener('abort', onExternalAbort)
     currentController?.abort()
@@ -3507,9 +3522,8 @@ interface PoolEventSlot {
   displayName: string
   notedIdentity: string | undefined
   stateSeen: RelayState | undefined
-  statusInFlight: boolean
-  statusPending: boolean
-  statusDeferred: boolean
+  listPairing: object | undefined
+  pendingList?: { period: number; queued: Set<string>; changed: Set<string>; reconcile: boolean }
   summaryServingPeriod: number
 }
 
@@ -3521,6 +3535,10 @@ interface MergedEventsStreamMultiDeps {
   log: ((format: string, ...args: unknown[]) => void) | undefined
   clock: RelayClock
   summarySync: SessionSummarySync
+  sessionLists: SessionListRequests
+  listedRows: Map<string, Set<string>>
+  incremental: boolean
+  watchListRefresh(refresh: () => void): () => void
   getRemoteDefault: (serverId: string) => unknown
   watchPool(fn: () => void): () => void
   isServerTransientOffline?: (serverId: string) => boolean
@@ -3609,18 +3627,14 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   const ASK_RETRY_FIRST_MS = 2_000
   const ASK_RETRY_SECOND_MS = 10_000
   let retryTimer: unknown = undefined
-  let midFlightBatches: string[] = []
-  let askingNow: string[] = []
-  let summarySyncInFlight = false
-  let summaryFullPending = false
-  let deferredSummarySync = false
+  const listLifetime = new AbortController()
+  // Workspace membership and status events alone do not prove the UI had a row.
+  const previousRows = new Set(deps.incremental ? [...deps.listedRows.values()].flatMap(ids => [...ids]) : [])
   const latestLiveStatus = new Map<string, boolean>()
   // The DSH client treats an idle status event before roster hydration as a
   // completion. Only announce a snapshot's idle flag after known running.
   const deliveredRunning = new Map<string, boolean>()
   const activity = new Map<string, number>()
-  // A later status pull can finish before an older summary pull. Keep its
-  // flags for the initial added frames as well as already delivered rows.
   const statusSnapshots = new Map<string, RemoteRunningSnapshot>()
   let statusSeq = 0
   const liveStatusSeq = new Map<string, number>()
@@ -3646,172 +3660,119 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         }
       }
       if (due.length > 0) runSummarySync(due)
+      scheduleRetry()
     }, Math.max(0, earliest - clock.now()))
   }
-  const runSummarySync = (triggerIds: readonly string[] = []): void => {
-    if (!alive) return
-    if (!localOpened) {
-      deferredSummarySync = true
+  // A slow Host must never delay publication, retry or reconnection of a sibling.
+  const syncSlot = (slot: PoolEventSlot, ids: string[], reconcile: boolean): void => {
+    if (!alive || !localOpened || slot.removed || slot.client.state !== 'online') return
+    const { serverId, summaryServingPeriod: period } = slot
+    if (slot.pendingList?.period === period) {
+      for (const id of ids) slot.pendingList.queued.add(id)
+      slot.pendingList.reconcile ||= reconcile
       return
     }
-    if (summarySyncInFlight) {
-      if (triggerIds.length === 0) summaryFullPending = true
-      else midFlightBatches.push(...triggerIds)
-      return
-    }
-    const rounds: { slot: PoolEventSlot; ids: string[]; period: number }[] = []
-    if (triggerIds.length === 0) {
-      for (const slot of [...slots.values()]) {
-        if (slot.client.state === 'online') rounds.push({ slot, ids: [], period: slot.summaryServingPeriod })
+    const round = { period, queued: new Set<string>(), changed: new Set<string>(), reconcile }
+    slot.pendingList = round
+    const seq = ++statusSeq
+    void deps.sessionLists.read(slot.client, serverId, { _request: {} },
+      reconcile ? ['summary', 'status'] : ['summary'], listLifetime.signal).then(value => {
+      if (slot.pendingList !== round) return
+      delete slot.pendingList
+      if (!alive || slot.removed || slots.get(serverId) !== slot || slot.client.state !== 'online' ||
+        slot.summaryServingPeriod !== period || !isPlainObject(value) || !Array.isArray(value.items)) return
+      // An add, removal or authorization change delivered during this pull
+      // owns that identity until the next fresh read.
+      const snapshot = round.changed.size === 0 ? value : {
+        ...value, items: value.items.filter(row => !isPlainObject(row) || typeof row.sessionId !== 'string' ||
+          !round.changed.has(toVirtual(serverId, row.sessionId))),
       }
-    } else {
-      for (const id of triggerIds) {
-        const parts = fromVirtual(id)
-        if (parts === undefined) continue
-        const slot = slots.get(parts.serverId)
-        if (slot === undefined || slot.client.state !== 'online') continue
-        let round = rounds.find((candidate) => candidate.slot === slot)
-        if (round === undefined) {
-          round = { slot, ids: [], period: slot.summaryServingPeriod }
-          rounds.push(round)
+      if (round.reconcile) {
+        reconcileRemoteRunning(snapshot, serverId, seq, statusSnapshots, deliveredRunning,
+          latestLiveStatus, liveStatusSeq, announced, activity, summaryTitles, channel.push)
+        const status = statusSnapshots.get(serverId)
+        if (status?.complete && status.seq === seq) {
+          // The previous stream may have missed a removal while disconnected.
+          for (const id of previousRows) {
+            if (fromVirtual(id)?.serverId !== serverId) continue
+            previousRows.delete(id)
+            if (!status.running.has(id) && !round.changed.has(id) && (liveStatusSeq.get(id) ?? 0) <= seq) {
+              channel.push({ type: 'emit', event: 'api-session/removed', args: [id] })
+            }
+          }
         }
-        round.ids.push(id)
       }
-    }
-    if (rounds.length === 0) return
-    summarySyncInFlight = true
-    const summarySeq = ++statusSeq
-    askingNow = [...triggerIds]
-    for (const round of rounds) {
-      for (const id of round.ids) askAttempts.set(id, (askAttempts.get(id) ?? 0) + 1)
-    }
-    void Promise.all(
-      rounds.map((round) =>
-        round.slot.client
-          .invoke('session', 'list', { _request: {} }, undefined)
-          .then(
-            (value) => ({ round, value, error: undefined as unknown }),
-            (error: unknown) => ({ round, value: undefined, error }),
-          ),
-      ),
-    ).then((results) => {
-      summarySyncInFlight = false
-      if (!alive) return
-      askingNow = []
-      for (const result of results) {
-        const { slot, period } = result.round
-        if (slot.removed || slots.get(slot.serverId) !== slot || slot.client.state !== 'online' || slot.summaryServingPeriod !== period) continue
-        if (result.error !== undefined) {
-          recordFailure('session/list', result.error instanceof RelayError ? result.error.code : 'internal')
+      const status = statusSnapshots.get(serverId)
+      const listed = status?.seq === seq && status.complete ? new Set<string>() : deps.listedRows.get(serverId) ?? new Set<string>()
+      deps.listedRows.set(serverId, listed)
+      const returned = new Set<string>()
+      for (const frame of sessionSummaryAddedFrames(snapshot, serverId, deps.getRemoteDefault(serverId))) {
+        const row = (frame as { args: unknown[] }).args[0]
+        if (!isPlainObject(row) || typeof row.sessionId !== 'string') continue
+        const id = row.sessionId
+        noteSessionSeen(id)
+        previousRows.delete(id)
+        returned.add(id)
+        listed.add(id)
+        const known = announced.has(id)
+        announced.set(id, seq)
+        publishSummaryTitle(id, row, summaryTitles, channel.push, known)
+        if (known) continue
+        rememberRemoteActivity(activity, id, row.updatedAt)
+        const updatedAt = activity.get(id) ?? row.updatedAt
+        const running = (liveStatusSeq.get(id) ?? 0) > seq ? latestLiveStatus.get(id) === true : row.running === true
+        deliveredRunning.set(id, running)
+        channel.push({ type: 'emit', event: 'api-session/added', args: [{
+          ...row, running, ...(updatedAt === undefined ? {} : { updatedAt }),
+        }] })
+      }
+      for (const id of new Set(ids)) {
+        if (returned.has(id) || round.changed.has(id)) {
+          retryAt.delete(id)
           continue
         }
-        const snapshot = statusSnapshots.get(result.round.slot.serverId)
-        const frames = sessionSummaryAddedFrames(
-          result.value,
-          result.round.slot.serverId,
-          deps.getRemoteDefault(result.round.slot.serverId),
-        )
-        const returned = new Set<string>()
-        for (const frame of frames) {
-          const row = (frame as { args: unknown[] }).args[0]
-          const rowId = isPlainObject(row) && typeof row.sessionId === 'string' ? row.sessionId : undefined
-          if (rowId === undefined || !isPlainObject(row)) continue
-          noteSessionSeen(rowId)
-          returned.add(rowId)
-          const newerSnapshot = snapshot !== undefined && snapshot.seq > summarySeq
-            && (liveStatusSeq.get(rowId) ?? 0) <= snapshot.seq ? snapshot : undefined
-          const newerRunning = newerSnapshot?.running.get(rowId)
-          if (newerSnapshot?.complete === true && newerRunning === undefined) continue
-          const alreadyAnnounced = announced.has(rowId)
-          announced.set(rowId, summarySeq)
-          publishSummaryTitle(rowId, row, summaryTitles, channel.push, alreadyAnnounced)
-          if (alreadyAnnounced) continue
-          rememberRemoteActivity(activity, rowId, row.updatedAt)
-          const updatedAt = activity.get(rowId) ?? row.updatedAt
-          const running = newerRunning ?? latestLiveStatus.get(rowId)
-          deliveredRunning.set(rowId, running ?? row.running === true)
-          channel.push({ type: 'emit', event: 'api-session/added', args: [{
-            ...row,
-            ...(running === undefined ? {} : { running }),
-            ...(updatedAt === undefined ? {} : { updatedAt }),
-          }] })
-        }
-        for (const id of result.round.ids) {
-          if (returned.has(id)) {
-            retryAt.delete(id)
-            continue
-          }
-          const attempts = askAttempts.get(id) ?? 0
-          if (attempts >= MAX_ASK_ATTEMPTS) askedForGood.add(id)
-          else retryAt.set(id, clock.now() + (attempts <= 1 ? ASK_RETRY_FIRST_MS : ASK_RETRY_SECOND_MS))
-        }
+        const attempts = (askAttempts.get(id) ?? 0) + 1
+        askAttempts.set(id, attempts)
+        if (attempts >= MAX_ASK_ATTEMPTS) askedForGood.add(id)
+        else retryAt.set(id, clock.now() + (attempts <= 1 ? ASK_RETRY_FIRST_MS : ASK_RETRY_SECOND_MS))
       }
       scheduleRetry()
-      const queued = midFlightBatches
-      midFlightBatches = []
-      if (summaryFullPending) {
-        summaryFullPending = false
-        midFlightBatches.push(...queued)
-        runSummarySync()
-      } else if (queued.length > 0) runSummarySync(queued)
+      // The snapshot can predate a create notification. Only re-read if the
+      // requested row was still missing when this Host answered.
+      if (round.queued.size) runSummarySync([...round.queued])
+    }, () => {
+      if (slot.pendingList !== round) return
+      delete slot.pendingList
+      if (slot.summaryServingPeriod === period && round.queued.size) runSummarySync([...round.queued])
     })
   }
-  const handleForwardedBatch = (ids: readonly string[]): void => {
-    if (!ids.some((id) => !announced.has(id) && !askedForGood.has(id) && !retryAt.has(id))) return
-    runSummarySync(ids)
-  }
-  /** T75 per slot: reconcile this server's running flags on reconnect. */
-  const runStatusSync = (slot: PoolEventSlot): void => {
-    if (!alive) return
-    if (!localOpened) {
-      slot.statusDeferred = true
-      return
+  const runSummarySync = (ids: readonly string[]): void => {
+    for (const slot of slots.values()) {
+      const requested = ids.filter(id => fromVirtual(id)?.serverId === slot.serverId &&
+        !announced.has(id) && !askedForGood.has(id) && !retryAt.has(id))
+      if (requested.length) syncSlot(slot, requested, false)
     }
-    if (slot.statusInFlight) {
-      slot.statusPending = true
-      return
-    }
-    if (slot.client.state !== 'online') return
-    slot.statusInFlight = true
-    const startSeq = ++statusSeq
-    void slot.client.invoke('session', 'list', { _request: {} }, undefined).then(
-      (value) => {
-        slot.statusInFlight = false
-        if (!alive || slot.removed || slots.get(slot.serverId) !== slot) return
-        if (slot.client.state === 'online' && !slot.statusPending) {
-          reconcileRemoteRunning(value, slot.serverId, startSeq, statusSnapshots, deliveredRunning,
-            latestLiveStatus, liveStatusSeq, announced, activity, summaryTitles, channel.push)
-          for (const id of statusSnapshots.get(slot.serverId)?.running.keys() ?? []) noteSessionSeen(id)
-        }
-        if (slot.statusPending) {
-          slot.statusPending = false
-          runStatusSync(slot)
-        }
-      },
-      (error: unknown) => {
-        slot.statusInFlight = false
-        if (!alive) return
-        recordFailure('session/list', error instanceof RelayError ? error.code : 'internal')
-        if (slot.statusPending) {
-          slot.statusPending = false
-          runStatusSync(slot)
-        }
-      },
-    )
   }
   const noteFirstOnline = (slot: PoolEventSlot): void => {
-    askedForGood.clear()
-    askAttempts.clear()
-    retryAt.clear()
-    for (const id of latestLiveStatus.keys()) {
-      if (fromVirtual(id)?.serverId === slot.serverId) latestLiveStatus.delete(id)
+    for (const collection of [askedForGood, askAttempts, retryAt, latestLiveStatus]) {
+      for (const id of collection.keys()) if (fromVirtual(id)?.serverId === slot.serverId) collection.delete(id)
     }
-    if (retryTimer !== undefined) {
-      clock.clearTimeout(retryTimer)
-      retryTimer = undefined
-    }
-    runStatusSync(slot)
-    runSummarySync()
+    syncSlot(slot, [], true)
+  }
+  const forgetRow = (slot: PoolEventSlot, id: string): void => {
+    slot.pendingList?.changed.add(id)
+    slot.pendingList?.queued.delete(id)
+    deps.listedRows.get(slot.serverId)?.delete(id)
+    previousRows.delete(id)
+    announced.delete(id)
+    deliveredRunning.delete(id)
+    latestLiveStatus.delete(id)
+    liveStatusSeq.delete(id)
+    activity.delete(id)
+    summaryTitles.delete(id)
+    askAttempts.delete(id)
+    askedForGood.delete(id)
+    retryAt.delete(id)
   }
 
   const historySignals = new WeakSet<object>()
@@ -4041,6 +4002,10 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       return true
     }
     const { authorization: cacheAuthorization } = observation
+    if (previous !== undefined && typeof frame.sessionId === 'string') {
+      deps.sessionLists.unshare(slot.serverId, frame.sessionId)
+      forgetRow(slot, toVirtual(slot.serverId, frame.sessionId))
+    }
     if (previous !== undefined && localOpened && typeof frame.sessionId === 'string') {
       channel.push({ type: 'emit', event: 'api-session/history-unshared', args: [{
         serverId: slot.serverId, routeEpoch: previous.epoch, sessionId: toVirtual(slot.serverId, frame.sessionId),
@@ -4111,7 +4076,12 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
                 isPlainObject(rewritten.args[0]) &&
                 typeof rewritten.args[0].sessionId === 'string'
               ) {
-                noteSessionSeen(rewritten.args[0].sessionId)
+                const id = rewritten.args[0].sessionId
+                slot.pendingList?.changed.add(id)
+                previousRows.delete(id)
+                announced.set(id, ++statusSeq)
+                deliveredRunning.set(id, rewritten.args[0].running === true)
+                noteSessionSeen(id)
               } else if (rewritten.event !== 'api-session/removed' && typeof rewritten.args[0] === 'string') {
                 noteSessionSeen(rewritten.args[0])
               }
@@ -4129,14 +4099,14 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
                 liveStatusSeq.set(virtualId, ++statusSeq)
                 latestLiveStatus.set(virtualId, running)
                 deliveredRunning.set(virtualId, running)
-                if (!announced.has(virtualId)) handleForwardedBatch([virtualId])
+                if (!announced.has(virtualId)) runSummarySync([virtualId])
               }
             }
             if (isPlainObject(rewritten) && rewritten.type === 'emit' && Array.isArray(rewritten.args)) {
               const [id, updatedAt] = rewritten.args
               if (typeof id === 'string') {
                 if (rewritten.event === 'api-session/activity') rememberRemoteActivity(activity, id, updatedAt)
-                else if (rewritten.event === 'api-session/removed') activity.delete(id)
+                else if (rewritten.event === 'api-session/removed') forgetRow(slot, id)
               }
             }
             const eventId =
@@ -4244,8 +4214,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     for (const id of liveStatusSeq.keys()) {
       if (belongsHere(id)) liveStatusSeq.delete(id)
     }
-    midFlightBatches = midFlightBatches.filter((id) => !belongsHere(id))
-    askingNow = askingNow.filter((id) => !belongsHere(id))
+    for (const id of previousRows) if (belongsHere(id)) previousRows.delete(id)
     if (toRemove.size === 0) return
     if (!localOpened) {
       for (const id of toRemove) pendingRemovedIds.add(id)
@@ -4263,13 +4232,13 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       if (serverId === undefined) continue
       seen.add(serverId)
       const existing = slots.get(serverId)
-      if (deps.history !== undefined && entry.historyPairingReplacing === true) {
+      if (entry.historyPairingReplacing === true) {
         if (existing !== undefined) retireSlot(serverId, existing)
         continue
       }
       const historyPairing = deps.history !== undefined && entry.client.handshakeInfo?.supportsVerifiedHistoryWindow === true
         ? entry.historyPairing : undefined
-      if (existing !== undefined && (existing.client !== entry.client || existing.historyPairing !== historyPairing)) {
+      if (existing !== undefined && (existing.client !== entry.client || existing.listPairing !== entry.historyPairing || existing.historyPairing !== historyPairing)) {
         retireSlot(serverId, existing)
       } else if (existing !== undefined) {
         if (existing.displayName !== entry.displayName) {
@@ -4291,9 +4260,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         displayName: entry.displayName,
         notedIdentity: undefined,
         stateSeen: undefined,
-        statusInFlight: false,
-        statusPending: false,
-        statusDeferred: false,
+        listPairing: entry.historyPairing,
         summaryServingPeriod: 0,
       }
       slot.offState = slot.client.subscribe((state) => {
@@ -4364,7 +4331,10 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     }
   }
 
-  const offSyncRequest = deps.summarySync.onForwardedSessionIds(handleForwardedBatch)
+  const offSyncRequest = deps.summarySync.onForwardedSessionIds(runSummarySync)
+  const offList = deps.watchListRefresh(() => {
+    for (const slot of slots.values()) syncSlot(slot, [], true)
+  })
   const offPool = deps.watchPool(() => {
     try {
       scanSlots()
@@ -4396,6 +4366,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       slot.controller?.abort()
     }
     alive = false
+    listLifetime.abort()
     if (!transient) suspendedContinuity?.clear()
     flushWaiters()
     channel.end()
@@ -4438,9 +4409,8 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
             channel.push(catalogRefreshFrame())
           }
           const pendingBatch = deps.summarySync.consumePendingRequest()
-          if (deferredSummarySync || pendingBatch.length > 0) {
-            deferredSummarySync = false
-            runSummarySync(pendingBatch)
+          for (const slot of slots.values()) {
+            syncSlot(slot, pendingBatch.filter(id => fromVirtual(id)?.serverId === slot.serverId), true)
           }
           // The history-route replay waits for the Core's own
           // `api-session/history-owner` frame (next local frame after `ready`,
@@ -4449,12 +4419,6 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
           // authorization once it knows whose it is. Fallback if the Core
           // never sends one (older Host): the short timer below.
           scheduleHistoryReplay()
-          for (const slot of [...slots.values()]) {
-            if (slot.statusDeferred) {
-              slot.statusDeferred = false
-              runStatusSync(slot)
-            }
-          }
         }
         // Core's Host emits `ready` then `api-session/history-owner` as the
         // first two frames of its `$events` stream (gateway index.ts). That
@@ -4498,6 +4462,8 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       clock.clearTimeout(historyReplayTimer)
       historyReplayTimer = undefined
     }
+    listLifetime.abort()
+    offList()
     offSyncRequest()
     offPool()
     offCacheRevocation?.()
@@ -4696,6 +4662,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   type RemoteSessionCwd = { serverId: string; sessionId: string; cwd: string }
   const remoteSessionCwds = new Map<string, RemoteSessionCwd>()
   const knownVirtualSessionsByServer = new Map<string, Set<string>>()
+  const listedRows = new Map<string, Set<string>>()
   const MAX_KNOWN_VIRTUAL_SESSIONS_PER_SERVER = 2000
   const rememberVirtualSessionId = (virtualId: unknown): void => {
     if (typeof virtualId !== 'string') return
@@ -4878,6 +4845,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     foregroundBusyListeners.add((sid, busy) => prewarmScheduler.notifyForegroundBusy(sid, busy))
   }
   const purgeRemovedServer = (oldServerId: string): void => {
+    sessionLists.invalidate(oldServerId)
+    listedRows.delete(oldServerId)
     revokeCacheAuthorization(oldServerId)
     const drained = new Set<string>()
     const known = knownVirtualSessionsByServer.get(oldServerId)
@@ -5097,6 +5066,24 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     incompatible.push({ time: Date.now(), endpoint, code })
   }
   const sharedReads = new SharedReadStreams(clock, recordFailure)
+  let incrementalRequested = false
+  const sessionLists = new SessionListRequests(clock, (client, serverId) => {
+    if (!installed || client.state !== 'online') return undefined
+    const identity = client.authenticatedCredentialsIdentity ?? client
+    if (!pool) return relayIdentityOf(client)?.serverId === serverId ? identity : undefined
+    const entry = pool.getByServerId(serverId)
+    return entry?.client === client && !entry.historyPairingReplacing ? entry.historyPairing ?? identity : undefined
+  }, (serverId, value, fromList) => {
+    // An events-only legacy consumer never asked to prewarm history.
+    if (!fromList && !incrementalRequested) return
+    noteRemoteSessionListCwds(value, serverId)
+    prewarmScheduler?.noteSessionList(serverId, value)
+  }, recordFailure)
+  const listRefresh = new Set<() => void>()
+  const watchListRefresh = (refresh: () => void): (() => void) => {
+    listRefresh.add(refresh)
+    return () => { listRefresh.delete(refresh) }
+  }
 
   const failEnvelope = (
     endpoint: string,
@@ -6132,25 +6119,39 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     if (!isPlainObject(localEnvelope) || localEnvelope.ok !== true) return localEnvelope
     const request = isPlainObject(args) ? args._request : undefined
     if (isPlainObject(request) && request.cursor !== undefined) return localEnvelope
+    // The caller explicitly consumes $events. Its stream can open AFTER the
+    // speculative PWA fetch, in which case ready initiates the first sync.
+    if (installed && isPlainObject(request) && request.incrementalRelay === true && Object.keys(request).length === 1 &&
+      isPlainObject(localEnvelope.value) && Array.isArray(localEnvelope.value.items)) {
+      incrementalRequested = true
+      const servers = new Set(transientOfflineServers)
+      if (pool) {
+        for (const { serverId, client, historyPairingReplacing } of pool.entries()) {
+          if (serverId && !historyPairingReplacing && client.state !== 'unpaired' && client.state !== 'revoked') servers.add(serverId)
+        }
+      } else {
+        const id = singleGetServerId()
+        if (id && singleRelay.state !== 'unpaired' && singleRelay.state !== 'revoked') servers.add(id)
+      }
+      if (installed && !signal?.aborted) for (const refresh of listRefresh) refresh()
+      return { ...localEnvelope, value: { ...localEnvelope.value, deferredRelayServers: [...servers] } }
+    }
     if (pool !== undefined) {
       const online = pool.entries().filter((entry) => entry.serverId !== undefined && entry.client.state === 'online')
       if (online.length === 0) return localEnvelope
       const settled = await Promise.all(
-        online.map((entry) =>
-          entry.client.invoke('session', 'list', isPlainObject(args) ? args : {}, signal).then(
-            (value) => ({ ok: true as const, value, serverId: entry.serverId as string }),
-            (error: unknown) => ({ ok: false as const, error, serverId: entry.serverId as string }),
-          ),
-        ),
+        online.map((entry) => {
+          const pairing = sessionLists.pairingOf(entry.client, entry.serverId as string)
+          return sessionLists.read(entry.client, entry.serverId as string, isPlainObject(args) ? args : {}, ['list'], signal).then(
+            (value) => ({ ok: true as const, value, serverId: entry.serverId as string, pairing, client: entry.client }),
+            () => ({ ok: false as const }),
+          )
+        }),
       )
       let value = localEnvelope.value
       for (const result of settled) {
-        if (!result.ok) {
-          recordFailure(endpoint, result.error instanceof RelayError ? result.error.code : 'internal')
-          continue
-        }
-        noteRemoteSessionListCwds(result.value, result.serverId)
-        prewarmScheduler?.noteSessionList(result.serverId, result.value)
+        if (!result.ok || signal?.aborted || !installed ||
+          sessionLists.pairingOf(result.client, result.serverId) !== result.pairing) continue
         value = mergeSessionList(value, result.value, result.serverId, remoteDefaultOf(result.serverId))
       }
       return { ok: true, value }
@@ -6158,12 +6159,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     const identity = relayIdentityOf(singleRelay)
     if (identity === undefined || singleRelay.state !== 'online') return localEnvelope
     try {
-      const remote = await singleRelay.invoke('session', 'list', isPlainObject(args) ? args : {}, signal)
-      noteRemoteSessionListCwds(remote, identity.serverId)
-      prewarmScheduler?.noteSessionList(identity.serverId, remote)
+      const remote = await sessionLists.read(singleRelay, identity.serverId, isPlainObject(args) ? args : {}, ['list'], signal)
       return { ok: true, value: mergeSessionList(localEnvelope.value, remote, identity.serverId, remoteDefaultOf(identity.serverId)) }
-    } catch (error) {
-      recordFailure(endpoint, error instanceof RelayError ? error.code : 'internal')
+    } catch {
       return localEnvelope
     }
   }
@@ -6740,6 +6738,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             log,
             clock,
             summarySync,
+            sessionLists, watchListRefresh,
+            listedRows, incremental: incrementalRequested,
             getRemoteDefault: remoteDefaultOf,
             watchPool,
             isServerTransientOffline: (sid) => transientOfflineServers.has(sid),
@@ -6817,11 +6817,13 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         return mergedEventsStream({
           local,
           relay: singleRelay,
+          incremental: incrementalRequested,
           signal,
           recordFailure,
           log,
           clock,
           summarySync,
+          sessionLists, watchListRefresh,
           getRemoteDefault: remoteDefaultOf,
           onSessionStatus: (sid, sessId, running) => prewarmScheduler?.noteSessionStatus(sid, sessId, running),
         })
@@ -7179,6 +7181,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     uninstall() {
       if (!installed) return
       installed = false
+      sessionLists.invalidate()
+      listRefresh.clear()
       for (const serverId of cacheAuthorizations.keys()) revokeCacheAuthorization(serverId)
       for (const route of historyRoutes.values()) route.controller.abort()
       historyRoutes.clear()
@@ -7216,6 +7220,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         shape,
         ...(selfCheck !== undefined ? { selfCheck } : {}),
         recentFailures: [...failures],
+        recentSessionLists: [...sessionLists.recent],
         incompatibleCalls: [...incompatible],
         closedSessions: [...closedSessions].map(([sessionId, reason]) => ({ sessionId, reason })),
       }
@@ -7234,6 +7239,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (virtualIds.length > 0) summarySync.noteForwardedSessionIds(virtualIds)
     },
     notePoolEvent(detail?: PoolEventDetail) {
+      sessionLists.checkPairings()
       if (detail?.transientOfflineServerId !== undefined) {
         const stillLive = pool?.entries().some((entry) => entry.serverId === detail.transientOfflineServerId) === true
         if (!stillLive) transientOfflineServers.add(detail.transientOfflineServerId)

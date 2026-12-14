@@ -120,7 +120,7 @@
         type: 'client-request',
         rpcId: 'dsh-boot-prefetch-session-list',
         method: 'session/list',
-        payload: { args: { _request: {} } }
+        payload: { args: { _request: { incrementalRelay: true } } }
       })
     }).then(function (res) {
       if (!res || !res.ok) return null
@@ -154,7 +154,7 @@
         return null
       }
       var args = reqBody.payload && reqBody.payload.args
-      if (!args || !args._request || typeof args._request !== 'object' || Object.keys(args._request).length !== 0) {
+      if (!args || !args._request || typeof args._request !== 'object' || args._request.incrementalRelay !== true || Object.keys(args._request).length !== 1) {
         return null
       }
       var entry = sessionListPrefetch

@@ -632,6 +632,157 @@ test('MS-3 control merge: local baseline before peer joins pool still forwards l
   handle.uninstall()
 })
 
+function listFixture(t) {
+  const { relayA, relayB } = bothRelays()
+  const pool = bothPool(relayA, relayB)
+  const { gateway, localGate } = createMergeGateway()
+  gateway.spec.rpc = { 'session/list': { ok: true, value: { items: [{ sessionId: 'local1' }] } } }
+  const peer = gateway.operatorPeer()
+  relayA.handshakeInfo.supportsVerifiedHistoryWindow = true
+  pool.views[0].historyPairing = {}
+  let eventsGate = localGate
+  gateway.openWireStream = async () => eventsGate.iterable
+  const handle = installIntercept({ raw: gateway, pool, getHistoryBrowserPeer: () => peer })
+  const signal = new AbortController()
+  t.after(() => { signal.abort(); handle.uninstall() })
+  const list = (_request = { incrementalRelay: true }, controller) =>
+    gateway.rpcBridge('session/list', { args: { _request } }, controller?.signal, peer)
+  const start = async (gate = localGate) => {
+    eventsGate = gate
+    const stream = await gateway.wireTap('$events', { args: {} }, undefined, peer, undefined, { signal: signal.signal })
+    const iterator = stream[Symbol.asyncIterator]()
+    gate.push({ type: 'ready' })
+    const [ready, catalog] = await readSome(iterator, 2)
+    assert.equal(ready.type, 'ready')
+    assert.equal(catalog.event, 'llm/adapters-updated')
+    return iterator
+  }
+  return { relayA, relayB, pool, list, start, handle, localGate }
+}
+
+const nextLoop = () => new Promise(resolve => setImmediate(resolve))
+const listCalls = relay => relay.invokes.filter(call => call.method === 'list')
+
+test('incremental list before ready returns local rows, each peer publishes without waiting for siblings', async t => {
+  const { relayA, relayB, list, start, handle } = listFixture(t)
+  const slow = Promise.withResolvers()
+  relayA.invokeValues['session/list'] = slow.promise
+  relayB.invokeValues['session/list'] = { items: [{ sessionId: 'fast' }] }
+  const local = await list()
+  assert.deepEqual(local.value, { items: [{ sessionId: 'local1' }], deferredRelayServers: [SID_A, SID_B] })
+  assert.equal(listCalls(relayA).length, 0)
+  const iterator = await start()
+  assert.equal((await readSome(iterator, 1))[0].args[0].sessionId, VB('fast'))
+  const legacy = list({})
+  await nextLoop()
+  assert.equal(listCalls(relayA).length, 1)
+  const value = { items: [{ sessionId: 'slow', title: '不应出现在诊断中' }] }
+  slow.resolve(value)
+  assert.deepEqual((await legacy).value.items.map(row => row.sessionId), ['local1', VA('slow'), VB('fast')])
+  assert.equal((await readSome(iterator, 1))[0].args[0].sessionId, VA('slow'))
+  const [trace] = handle.diagnostics().recentSessionLists.filter(row => row.serverId === SID_A)
+  assert.deepEqual(trace.sources.sort(), ['list', 'status', 'summary'])
+  assert.equal(trace.count, 1)
+  assert.equal(trace.bytes, Buffer.byteLength(JSON.stringify(value)))
+  assert.ok(trace.elapsedMs >= 0)
+  assert.equal(JSON.stringify(trace).includes('不应'), false)
+  relayB.invokeValues['session/list'] = { items: [], hasMore: true }
+  await list()
+  await nextLoop()
+  relayB.invokeValues['session/list'] = { items: [] }
+  await list()
+  assert.deepEqual(await readSome(iterator, 1), [{ type: 'emit', event: 'api-session/removed', args: [VB('fast')] }])
+  await iterator.return()
+})
+
+test('a new events stream reconciles rows withdrawn while the browser was disconnected', async t => {
+  const { relayA, relayB, list, start } = listFixture(t)
+  relayA.invokeValues['session/list'] = { items: [{ sessionId: 'withdrawn' }] }
+  relayB.invokeValues['session/list'] = { items: [] }
+  await list()
+  const first = await start()
+  assert.equal((await readSome(first, 1))[0].args[0].sessionId, VA('withdrawn'))
+  await first.return()
+  relayA.invokeValues['session/list'] = { items: [] }
+  const second = await start(createGate(undefined))
+  assert.deepEqual(await readSome(second, 1), [
+    { type: 'emit', event: 'api-session/removed', args: [VA('withdrawn')] },
+  ])
+  await second.return()
+})
+
+test('list cancellation detaches a reader and aborts only the final identical request', async t => {
+  const { relayA, relayB, list } = listFixture(t)
+  relayB.transition('offline')
+  const slow = Promise.withResolvers()
+  relayA.invokeValues['session/list'] = slow.promise
+  const controllers = [new AbortController(), new AbortController(), new AbortController()]
+  const readers = controllers.map((controller, i) => list(i === 2 ? { limit: 2 } : {}, controller))
+  await nextLoop()
+  const calls = listCalls(relayA)
+  assert.equal(calls.length, 2)
+  controllers[0].abort()
+  assert.equal((await readers[0]).value.items.length, 1)
+  assert.equal(calls[0].signal.aborted, false)
+  controllers[2].abort()
+  assert.equal(calls[1].signal.aborted, true)
+  slow.resolve({ items: [{ sessionId: 'ok' }] })
+  assert.equal((await readers[1]).value.items[1].sessionId, VA('ok'))
+  await readers[2]
+})
+
+test('a late list cannot re-add a row removed during the read', async t => {
+  const { relayA, relayB, list, start, localGate } = listFixture(t)
+  const slow = Promise.withResolvers()
+  relayA.invokeValues['session/list'] = slow.promise
+  relayB.invokeValues['session/list'] = { items: [] }
+  const iterator = await start()
+  await list()
+  localGate.push({ type: 'emit', event: 'api-session/history-owner', args: [{}] })
+  await readSome(iterator, 1)
+  const { gate } = relayA.streams[0]
+  gate.push({ type: 'history-ready', leg: 'a'.repeat(32), shareEpoch: 'b'.repeat(32) })
+  assert.equal((await readSome(iterator, 1))[0].event, 'api-session/history-route')
+  gate.push({ type: 'history-unshared', leg: 'c'.repeat(32), shareEpoch: 'd'.repeat(32), sessionId: 'gone' })
+  const [revocation, unshared, close, open] = await readSome(iterator, 4)
+  assert.equal(revocation.event, 'api-session/history-route')
+  assert.equal(unshared.event, 'api-session/history-unshared')
+  assert.equal(close.event, 'api-session/history-route')
+  assert.equal(open.event, 'api-session/history-route')
+  slow.resolve({ items: [{ sessionId: 'gone' }] })
+  await nextLoop()
+  localGate.push({ type: 'marker' })
+  assert.deepEqual(await readSome(iterator, 1), [{ type: 'marker' }])
+  await iterator.return()
+})
+
+test('replacing a pairing on the same client isolates old requests and readers', async t => {
+  const { relayA, relayB, list, pool, handle } = listFixture(t)
+  relayB.transition('offline')
+  const old = Promise.withResolvers()
+  relayA.invokeValues['session/list'] = old.promise
+  const first = list({})
+  await nextLoop()
+  pool.views[0].historyPairing = {}
+  handle.notePoolEvent()
+  assert.equal(listCalls(relayA)[0].signal.aborted, true)
+  relayA.invokeValues['session/list'] = { items: [{ sessionId: 'current' }] }
+  assert.equal((await list({})).value.items[1].sessionId, VA('current'))
+  old.resolve({ items: [{ sessionId: 'obsolete' }] })
+  assert.equal((await first).value.items.length, 1)
+})
+
+test('timeouts are attributed to one Host, and list diagnostics stay bounded', async t => {
+  const { relayA, relayB, list, handle } = listFixture(t)
+  relayB.transition('offline')
+  relayA.invokeThrow = new RelayError('request-timeout', 'sensitive body')
+  for (let i = 0; i < 65; i++) await list({})
+  const traces = handle.diagnostics().recentSessionLists
+  assert.equal(traces.length, 64)
+  assert.ok(traces.every(trace => trace.serverId === SID_A && trace.code === 'request-timeout'))
+  assert.equal(JSON.stringify(traces).includes('sensitive'), false)
+})
+
 test('MS-3 session/list: every online server is fetched concurrently and merged in pairing order', async () => {
   const { relayA, relayB } = bothRelays()
   const pool = bothPool(relayA, relayB)

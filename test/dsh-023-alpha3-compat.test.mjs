@@ -771,12 +771,19 @@ test('inject.js: speculative t=0 /api/session/list prefetch rewrites rpcId once 
   assert.equal(networkCalls.length, 2, 'filtered query bypasses prefetch and hits network')
   assert.equal((await filteredRes.json()).rpcId, 'dsh-boot-prefetch-session-list')
 
-  // Unfiltered startup query consumes prefetch once and rewrites rpcId
+  assert.deepEqual(JSON.parse(networkCalls[0].body).payload.args._request, { incrementalRelay: true })
+  await win.fetch('/api/session/list', {
+    method: 'POST',
+    body: JSON.stringify({ type: 'client-request', rpcId: 'legacy', method: 'session/list', payload: { args: { _request: {} } } }),
+  })
+  assert.equal(networkCalls.length, 3, 'legacy clients still receive the merged list')
+
+  // Only the matching incremental request consumes the prefetch and rewrites rpcId
   const fastRes = await win.fetch('/api/session/list', {
     method: 'POST',
-    body: JSON.stringify({ type: 'client-request', rpcId: 'dsh-real-rpc-99', method: 'session/list', payload: { args: { _request: {} } } }),
+    body: JSON.stringify({ type: 'client-request', rpcId: 'dsh-real-rpc-99', method: 'session/list', payload: { args: { _request: { incrementalRelay: true } } } }),
   })
-  assert.equal(networkCalls.length, 2, 'consumed prefetched response without a new network call')
+  assert.equal(networkCalls.length, 3, 'consumed prefetched response without a new network call')
   const fastJson = await fastRes.json()
   assert.equal(fastJson.rpcId, 'dsh-real-rpc-99')
   assert.equal(fastJson.result.value.items[0].sessionId, 's-1')
@@ -784,9 +791,9 @@ test('inject.js: speculative t=0 /api/session/list prefetch rewrites rpcId once 
   // Subsequent refresh after consumption goes to network normally
   await win.fetch('/api/session/list', {
     method: 'POST',
-    body: JSON.stringify({ type: 'client-request', rpcId: 'dsh-real-rpc-100', method: 'session/list', payload: { args: { _request: {} } } }),
+    body: JSON.stringify({ type: 'client-request', rpcId: 'dsh-real-rpc-100', method: 'session/list', payload: { args: { _request: { incrementalRelay: true } } } }),
   })
-  assert.equal(networkCalls.length, 3, 'second unfiltered request hits network after prefetch is consumed')
+  assert.equal(networkCalls.length, 4, 'second unfiltered request hits network after prefetch is consumed')
 })
 
 

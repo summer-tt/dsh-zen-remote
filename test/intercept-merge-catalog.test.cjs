@@ -639,9 +639,10 @@ test('session/list merges the relay first page into the local one; cursor, offli
       nextCursor: 'tok',
     },
   })
+  assert.ok(relay.invokes[1].signal instanceof AbortSignal)
   assert.deepEqual(relay.invokes, [
     { namespace: 'session', method: 'modelCatalog', args: {}, signal: undefined },
-    { namespace: 'session', method: 'list', args: { _request: {} }, signal: undefined },
+    { namespace: 'session', method: 'list', args: { _request: {} }, signal: relay.invokes[1].signal },
   ])
 
   const paged = await gateway.rpcBridge('session/list', { args: { _request: { cursor: 'tok' } } }, undefined, undefined)
@@ -908,9 +909,8 @@ test('T63-fix: session/list answered offline at page load, then the relay serves
     args: [{ sessionId: toVirtual(SERVER_ID, 'session-shared'), updatedAt: 5 }],
   })
   const listInvokes = relay.invokes.filter((call) => call.namespace === 'session' && call.method === 'list')
-  assert.equal(listInvokes.length, 2, 'one pull for the announce, one for the T75 status re-sync')
+  assert.equal(listInvokes.length, 1, 'the announcement and running status share one pull')
   assert.deepEqual(listInvokes[0].args, { _request: {} })
-  assert.deepEqual(listInvokes[1].args, { _request: {} })
 
   // The pull the announce stands in for: with the relay serving, the merged
   // list route folds the remote session in.
@@ -1065,7 +1065,7 @@ function createMultiEventsGateway() {
 const T65_SECOND_ROW = { sessionId: 'session-second', updatedAt: 6 }
 const T65_THIRD_ROW = { sessionId: 'session-third', updatedAt: 7 }
 
-test('T65 sync: every live $events stream receives the nudge and announces for itself — two streams, two syncs, both quiet afterwards', async () => {
+test('T65 sync: every live $events stream receives the nudge and announces for itself — two streams, one shared read, both quiet afterwards', async () => {
   const { gateway, gates } = createMultiEventsGateway()
   const relay = createControllableRelay()
   relay.invokeValues = {
@@ -1101,14 +1101,14 @@ test('T65 sync: every live $events stream receives the nudge and announces for i
   assert.deepEqual(added1.args, [{ sessionId: toVirtual(SERVER_ID, 'session-shared'), updatedAt: 5 }])
   assert.deepEqual(added2.args, [{ sessionId: toVirtual(SERVER_ID, 'session-shared'), updatedAt: 5 }])
   const listCount = () => relay.invokes.filter((call) => call.namespace === 'session' && call.method === 'list').length
-  assert.equal(listCount(), 2, 'each stream syncs for itself')
+  assert.equal(listCount(), 1, 'each stream announces independently from the shared read')
 
   // a second workspace frame with the SAME id: both streams' sets have it —
   // neither re-syncs, neither re-pushes
   relay.streams[2].gate.push({ type: 'upsert', workspace: T63_WORKSPACE })
   await readSome(workspacesIterator, 1)
   await flushAsync()
-  assert.equal(listCount(), 2)
+  assert.equal(listCount(), 1)
   await events1.return?.(undefined)
   await events2.return?.(undefined)
   await workspacesIterator.return?.(undefined)
@@ -1437,13 +1437,13 @@ test('T65-fix sync: a fresh serving period clears the ask bookkeeping — an exh
   await flushAsync()
   relay.transition('online')
   await flushAsync()
-  assert.equal(listCount(), 5, 'the fresh serving period announces again — announce + status re-sync')
+  assert.equal(listCount(), 4, 'the new serving period shares the status and summary read')
   // and the exhausted id has its chances back: one frame with it nudges a
   // fresh round (which still cannot return it — it re-enters the schedule).
   relay.streams[1].gate.push({ type: 'upsert', workspace: { ...T63_WORKSPACE, sessionIds: ['session-shared', 'session-tomb'] } })
   await readSome(workspacesIterator, 1)
   await flushAsync()
-  assert.equal(listCount(), 6, 'the cleared bookkeeping lets the id be asked again')
+  assert.equal(listCount(), 5, 'the cleared bookkeeping lets the id be asked again')
   await eventsIterator.return?.(undefined)
   await workspacesIterator.return?.(undefined)
 })
@@ -1638,23 +1638,18 @@ test('T75: a reconnect snapshot corrects an older first summary without fabricat
   await readSome(iterator, 1)
   relay.transition('online')
   await readSome(iterator, 1)
-  await waitUntil(() => pending.length === 2)
-  pending[0]({ items: T75_ROWS })
+  assert.equal(pending.length, 1)
   relay.transition('offline')
   relay.transition('online')
   await readSome(iterator, 1)
-  await waitUntil(() => pending.length === 3)
-
-  // Discard the delayed first summary across reconnect. The new serving
-  // period pulls a new summary and still respects status arriving mid-pull.
-  pending[2]({ items: T75_ROWS.map(row => ({ ...row, running: true, updatedAt: 20 })) })
+  await waitUntil(() => pending.length === 2)
+  // A transport may still resolve the cancelled read after reconnection.
+  pending[0]({ items: T75_ROWS })
   await flushAsync()
-  pending[1]({ items: T75_ROWS })
-  await waitUntil(() => pending.length === 4)
   await waitForStream(relay, 1)
   for (const row of T75_ROWS) relay.streams.at(-1).gate.push({ type: 'emit', event: 'api-session/status', args: [row.sessionId, true] })
   await readSome(iterator, 2)
-  pending[3]({ items: T75_ROWS })
+  pending[1]({ items: T75_ROWS.map(row => ({ ...row, updatedAt: 20, running: false })) })
   const added = await readSome(iterator, 2)
   assert.deepEqual(added.map(frame => [frame.event, frame.args[0].running, frame.args[0].updatedAt]), [
     ['api-session/added', true, 20], ['api-session/added', true, 20],

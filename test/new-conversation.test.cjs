@@ -502,11 +502,8 @@ for (const mode of ['single relay', 'relay pool']) {
     assert.deepEqual(await readSome(iterator, 1), [READY])
     relay.transition('online')
     assert.equal((await readSome(iterator, 1))[0].event, 'llm/adapters-updated')
-    await waitUntil(() => pendingLists.length >= 2)
-    // Leave the pre-creation status list in flight. Complete the parallel
-    // summary list so the create notification can request a fresh one.
-    pendingLists[1]()
-    await flushAsync()
+    // The shared status/summary snapshot predates the new conversation.
+    assert.equal(pendingLists.length, 1)
 
     const result = await fetch(`${base}${NEW_CONVERSATION_ROUTE}`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
@@ -521,8 +518,10 @@ for (const mode of ['single relay', 'relay pool']) {
     assert.equal(stored.has(id), true)
     assert.deepEqual(log.filter(([event]) => event === 'prompt').map(([, , prompt]) => prompt.content), [[{ type: 'text', text }]])
 
-    await waitUntil(() => pendingLists.length >= 3)
-    pendingLists[2]()
+    assert.equal(pendingLists.length, 1)
+    pendingLists[0]()
+    await waitUntil(() => pendingLists.length === 2)
+    pendingLists[1]()
     const [added] = await readSome(iterator, 1)
     assert.equal(added.event, 'api-session/added')
     const assertTitle = row => {
@@ -537,19 +536,17 @@ for (const mode of ['single relay', 'relay pool']) {
       localGate.push(sentinel)
       assert.deepEqual(await readSome(iterator, 1), [sentinel])
     }
-    pendingLists[0]()
     await assertNoRemoval()
 
     relay.transition('offline')
     relay.transition('online')
     assert.equal((await readSome(iterator, 1))[0].event, 'llm/adapters-updated')
-    await waitUntil(() => pendingLists.length >= 5)
-    pendingLists[3]()
-    pendingLists[4]()
+    await waitUntil(() => pendingLists.length === 3)
+    pendingLists[2]()
     await assertNoRemoval()
     const merged = gateway.rpcBridge('session/list', { args: { _request: {} } }, controller.signal, gateway.operatorPeer())
-    await waitUntil(() => pendingLists.length >= 6)
-    pendingLists[5]()
+    await waitUntil(() => pendingLists.length === 4)
+    pendingLists[3]()
     const mergedResult = await merged
     assertTitle(mergedResult.value.items.find(row => row.sessionId === virtualId))
 
@@ -557,9 +554,8 @@ for (const mode of ['single relay', 'relay pool']) {
     relay.transition('offline')
     relay.transition('online')
     assert.equal((await readSome(iterator, 1))[0].event, 'llm/adapters-updated')
-    await waitUntil(() => pendingLists.length >= 8)
-    pendingLists[6]()
-    pendingLists[7]()
+    await waitUntil(() => pendingLists.length === 5)
+    pendingLists[4]()
     assert.deepEqual(await readSome(iterator, 1), [
       { type: 'emit', event: 'api-session/removed', args: [virtualId] },
     ])
