@@ -1,0 +1,260 @@
+'use strict'
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const { once } = require('node:events')
+const { mkdtempSync, rmSync } = require('node:fs')
+const http = require('node:http')
+const { join } = require('node:path')
+const { tmpdir } = require('node:os')
+const { generatePeerIdentity } = require('../lib/peer/crypto.js')
+const { PeerMux } = require('../lib/peer/mux.js')
+const { createRelayHandler } = require('../lib/relay-server.js')
+const { createRelayPool } = require('../lib/relay-pool.js')
+const { createShareStore } = require('../lib/share-store.js')
+const { installIntercept } = require('../lib/intercept.js')
+const { toVirtual } = require('../lib/virtual-id.js')
+const { SECRET, FOLLOW_ARGS, makeEventsGate, makeLocalGate, LocalEventsGateway, collectFrames, waitFor } = require('./helpers/relay-e2e-harness.cjs')
+
+const id = FOLLOW_ARGS.request.address.sessionId
+const relayId = '0123abcd'
+const version = 'host-version'
+
+// Exchange real encrypted gateway frames. Only the gateway transport and the Core service are test doubles.
+async function peerHistory(t, { legacy = false } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'zr-peer-history-'))
+  const store = createShareStore({ file: join(root, 'shares.json'), idleHours: 48 })
+  store.share(id)
+  const reads = []
+  const service = {
+    async readRelayHistoryPage(request, _signal, authorized) {
+      reads.push({ method: 'page', request, authorized: authorized() })
+      return { historyVersion: version, header: { id }, records: [] }
+    },
+    async *followRelayHistory(request, _signal, authorized) {
+      reads.push({ method: 'follow', request, authorized: authorized() })
+      yield { type: 'snapshot', historyVersion: version, header: { id }, records: [], cursor: 8 }
+    },
+    isCurrentRelayHistoryVersion: (sessionId, value) => sessionId === id && value === version,
+  }
+  const handler = createRelayHandler({
+    secret: SECRET, store,
+    serverInfo: { serverId: relayId, serverName: () => 'Host', dshVersion: 'test' },
+    getHistoryWindowService: () => legacy ? undefined : service,
+    supportsQueueActions: () => true, supportsExpectedPromptTurn: () => true,
+    gateway: {
+      wireStream: { open: async (_endpoint, _payload, _uplink, _peer, signal) => makeEventsGate(signal).iterable },
+      invoke: async ({ method }) => method === 'page' ? { records: [], legacy: true } : { items: [] },
+    },
+  })
+  const a = generatePeerIdentity()
+  const b = generatePeerIdentity()
+  const common = { networkId: '0123456789abcdef', relaySecret: () => SECRET }
+  const A = new PeerMux({ ...common, identity: a, relayHandler: () => undefined,
+    sendGatewayBinary: bytes => setImmediate(() => B.handleGatewayFrame(bytes)) })
+  const B = new PeerMux({ ...common, identity: b, relayHandler: () => handler,
+    sendGatewayBinary: bytes => setImmediate(() => A.handleGatewayFrame(bytes)) })
+  const controller = new AbortController()
+  const { signal } = controller
+  let handle
+  const pool = createRelayPool({ stateFile: join(root, 'state.json'), computeOwnFingerprints: () => ({}),
+    onStateChange: () => handle?.notePoolEvent(), onServerRemoved: () => handle?.notePoolEvent() })
+  t.after(() => {
+    controller.abort()
+    handle?.uninstall()
+    pool.stop()
+    handler.closeAll()
+    A.close()
+    B.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  const connectMux = () => {
+    A.ensureSession(b.nodeId, b.publicKeyHex, 'B')
+    B.ensureSession(a.nodeId, a.publicKeyHex, 'A')
+    A.enableRelayPath(b.nodeId)
+  }
+  const replaceMuxSession = () => {
+    B.dropSession(a.nodeId)
+    A.dropSession(b.nodeId)
+    connectMux()
+  }
+  connectMux()
+  const mount = () => pool.mountVirtual({ entryId: b.nodeId, serverId: b.nodeId, serverName: 'B',
+    fetchImpl: A.createFetchForPeer(b.nodeId) }).client
+  const client = mount()
+  const info = await client.connect()
+  assert.equal(info.serverId, relayId)
+  assert.equal(pool.isVirtual(b.nodeId), true)
+  assert.equal(pool.getByServerId(b.nodeId).client, client)
+  const openBrowser = async () => {
+    const peer = { principal: { kind: 'owner' } }
+    const gate = makeLocalGate(signal)
+    const gateway = new LocalEventsGateway(gate)
+    handle = installIntercept({ raw: gateway, pool, getHistoryBrowserPeer: () => peer, prewarm: false })
+    gate.push({ type: 'ready', clientId: 'browser' })
+    gate.push({ type: 'emit', event: 'api-session/history-owner', args: [{ ownerEpoch: 'owner', supportsHistoryWindowStart: true }] })
+    const frames = []
+    const events = await gateway.wireStream.open('$events', { args: {} }, undefined, peer, signal)
+    const reading = (async () => { for await (const frame of events) frames.push(frame) })()
+    t.after(() => reading)
+    const address = { kind: 'session', sessionId: toVirtual(b.nodeId, id) }
+    const page = fields => gateway.rpcBridge('session/page', { args: { request: {
+      address, beforeSeq: 3, throughSeq: 8, ...fields,
+    } } }, signal, peer)
+    const follow = fields => gateway.wireStream.open('session/follow', { args: { request: { address, ...fields } } }, undefined, peer, signal)
+    return { frames, address, page, follow, handle }
+  }
+  return { handler, device: `peer:${a.nodeId}`, nodeId: b.nodeId, store, client, pool, info, signal, reads, mount, openBrowser, replaceMuxSession }
+}
+
+// The same relay handler also receives ordinary authenticated gateway HTTP. A device string alone is not a mux identity.
+async function httpRelay(t, handler) {
+  const server = http.createServer((req, res) => handler(req, res).catch(() => res.destroy()))
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { server.closeAllConnections(); server.close() })
+  return (device, endpoint, body) => fetch(`http://127.0.0.1:${server.address().port}/_dsh/zen-remote/relay/v1/${endpoint}`, {
+    method: 'POST', signal: AbortSignal.timeout(3000), body: JSON.stringify(body), headers: {
+      'x-zen-remote-secret': SECRET, 'x-zen-remote-via': 'gateway', 'x-zen-remote-role': 'desktop-client',
+      'x-zen-remote-device': device,
+    },
+  })
+}
+
+function historyEvents(env) {
+  return env.client.openStream('$zr', 'events', {}, env.signal, { historyEvents: true })[Symbol.asyncIterator]()
+}
+
+test('history handshake distinguishes paired desktop, HTTP peer header and authenticated mux', async t => {
+  const env = await peerHistory(t)
+  const post = await httpRelay(t, env.handler)
+  const paired = await (await post('desktop-1', 'handshake', {})).json()
+  assert.equal(paired.supportsVerifiedHistoryWindow, true)
+  assert.equal(paired.supportsExpectedPromptTurn, true)
+  assert.equal(paired.queueActionsVersion, 2)
+  const forged = await (await post(env.device, 'handshake', {})).json()
+  assert.equal(forged.ok, true)
+  assert.equal(forged.supportsVerifiedHistoryWindow, undefined)
+  assert.equal(forged.supportsExpectedPromptTurn, undefined)
+  assert.equal(forged.queueActionsVersion, undefined)
+  const stream = await post(env.device, 'stream', { namespace: '$zr', method: 'events', args: {}, historyEvents: true })
+  const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader()
+  try {
+    let line = ''
+    while (!line.includes('\n')) {
+      const part = await reader.read()
+      assert.equal(part.done, false)
+      line += part.value
+    }
+    assert.equal(JSON.parse(line.split('\n')[0]).frame.type, 'ready')
+  } finally { await reader.cancel() }
+  assert.equal(env.info.supportsExpectedPromptTurn, undefined)
+  assert.equal(env.info.queueActionsVersion, undefined)
+  assert.equal(env.info.supportsVerifiedHistoryWindow, true)
+})
+
+test('mux history leg authorizes shared v4 reads only, never HTTP replay, staged prompt or advanced queue', async t => {
+  const env = await peerHistory(t)
+  const [ready] = await collectFrames(historyEvents(env), 1)
+  assert.equal(ready.type, 'history-ready')
+  assert.equal(ready.historyPageVersion, 4)
+  assert.match(ready.leg, /^[a-f0-9]{32}$/)
+  assert.match(ready.shareEpoch, /^[a-f0-9]{32}$/)
+  const read = () => env.client.invoke('session', 'page', FOLLOW_ARGS, env.signal, ready.leg, ready.shareEpoch)
+  assert.equal((await read()).historyVersion, version)
+  const post = await httpRelay(t, env.handler)
+  const fields = { namespace: 'session', args: FOLLOW_ARGS, historyEventLeg: ready.leg }
+  for (const [endpoint, args] of [['invoke', { method: 'page', historyPageVersion: 4, historyShareEpoch: ready.shareEpoch }],
+    ['stream', { method: 'follow' }]]) {
+    const reply = await post(env.device, endpoint, { ...fields, ...args })
+    assert.equal(reply.status, 403)
+    assert.equal((await reply.json()).error.code, 'history-route-changed')
+  }
+  const invoke = (method, request) => env.client.invoke('session', method, { request }, env.signal, ready.leg)
+  const prompt = { sessionId: id, requestId: 'test-id', mode: 'queue', content: [{ type: 'text', text: 'test' }] }
+  await assert.rejects(invoke('prompt', prompt), { code: 'prompt-route-mismatch' })
+  await assert.rejects(invoke('promptQueueEdit', { ...prompt, queueEditDelivery: 'check' }), { code: 'queue-route-mismatch' })
+  await assert.rejects(invoke('updateQueueCompatible', { sessionId: id, itemId: 'a',
+    action: { kind: 'move', anchorItemId: 'b', position: 'after', expectedQueueRevision: 0 } }), { code: 'queue-route-mismatch' })
+  env.store.unshare(id, 'manual')
+  env.store.share(id)
+  await assert.rejects(read(), { code: 'history-route-changed' })
+  assert.equal(env.reads.length, 1)
+})
+
+test('virtual peer publishes an owner-bound v4 route, verifies follow/page and rejects the old mount after removal', async t => {
+  const env = await peerHistory(t)
+  const pairing = env.pool.getByServerId(env.nodeId).historyPairing
+  assert.ok(pairing, 'authenticated virtual mount needs a history pairing')
+  const { frames, address, page, follow, handle } = await env.openBrowser()
+  const next = async old => {
+    const find = () => frames.find(f => f.event === 'api-session/history-route' && f.args[0].available && f.args[0].routeEpoch !== old)?.args[0]
+    await waitFor(() => find() !== undefined)
+    return find()
+  }
+  const route = await next()
+  const ownerIndex = frames.findIndex(f => f.event === 'api-session/history-owner')
+  assert.ok(ownerIndex >= 0 && ownerIndex < frames.findIndex(f => f.event === 'api-session/history-route'))
+  assert.equal(route.serverId, env.nodeId)
+  assert.equal(route.historyPageVersion, 4)
+  assert.equal(route.supportsExpectedPromptTurn, undefined)
+  assert.equal(route.queueActionsVersion, undefined)
+  assert.ok(route.cacheEpoch && Number.isSafeInteger(route.cacheRevision) && route.continuityEpoch)
+  const scope = { serverId: route.serverId, cacheEpoch: route.cacheEpoch, cacheRevision: route.cacheRevision }
+  const web = { verifiedHistoryWindow: true, historyRouteEpoch: route.routeEpoch }
+  const request = { ...web, remoteHistoryPageVersion: 4 }
+  for (const fields of [web, request]) {
+    const stream = await follow({ ...fields, historyWindowStart: 1 })
+    const iterator = stream[Symbol.asyncIterator]()
+    const [opening] = await collectFrames(iterator, 1)
+    assert.equal(opening.header.id, address.sessionId)
+    assert.equal(opening.historyVersion, version)
+    await iterator.return()
+  }
+  assert.equal((await page(request)).value.historyVersion, version)
+  const desktopRead = () => handle.readDesktopHistoryPage(address.sessionId, scope, 8, 3, env.signal)
+  assert.equal((await desktopRead()).header.id, address.sessionId)
+  assert.equal(env.reads[0].request.historyWindowStart, 1)
+  assert.deepEqual(env.reads.map(r => [r.method, r.authorized, r.request.address.sessionId]),
+    [['follow', true, id], ['follow', true, id], ['page', true, id], ['page', true, id]])
+  assert.equal(env.pool.unmountVirtual(env.nodeId), true)
+  assert.equal(await desktopRead(), undefined)
+  await env.mount().connect()
+  const fresh = await next(route.routeEpoch)
+  assert.notEqual(env.pool.getByServerId(env.nodeId).historyPairing, pairing)
+  assert.notEqual(fresh.cacheEpoch, route.cacheEpoch)
+  assert.notEqual(fresh.continuityEpoch, route.continuityEpoch)
+  assert.equal((await page(request)).error.code, 'history-route-changed')
+  assert.equal(await desktopRead(), undefined)
+  assert.equal(env.reads.length, 4)
+  assert.equal((await page({ ...request, historyRouteEpoch: fresh.routeEpoch })).value.historyVersion, version)
+})
+
+test('a new authenticated mux session with the same node id cannot reuse the previous history leg', async t => {
+  const env = await peerHistory(t)
+  const [old] = await collectFrames(historyEvents(env), 1)
+  assert.equal(old.type, 'history-ready')
+  const read = (client, leg) => client.invoke('session', 'page', FOLLOW_ARGS, env.signal, leg.leg, leg.shareEpoch)
+  assert.equal((await read(env.client, old)).historyVersion, version)
+  env.pool.unmountVirtual(env.nodeId)
+  env.replaceMuxSession()
+  const client = env.mount()
+  await client.connect()
+  const [fresh] = await collectFrames(historyEvents({ client, signal: env.signal }), 1)
+  assert.equal(fresh.type, 'history-ready')
+  assert.notEqual(fresh.leg, old.leg)
+  await assert.rejects(read(client, old), { code: 'history-route-changed' })
+  assert.equal((await read(client, fresh)).historyVersion, version)
+  assert.equal(env.reads.length, 2)
+})
+
+test('virtual peer without the Host history service retains ordinary pages but cannot claim a verified route', async t => {
+  const env = await peerHistory(t, { legacy: true })
+  assert.equal(env.info.supportsVerifiedHistoryWindow, undefined)
+  const [first] = await collectFrames(historyEvents(env), 1)
+  assert.equal(first.type, 'ready')
+  const { page, frames } = await env.openBrowser()
+  assert.equal((await page({})).value.legacy, true)
+  assert.equal((await page({ verifiedHistoryWindow: true, historyRouteEpoch: 'old' })).error.code, 'history-route-changed')
+  assert.equal(frames.some(frame => frame.event === 'api-session/history-route'), false)
+  assert.deepEqual(env.reads, [])
+})
