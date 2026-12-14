@@ -42,6 +42,7 @@ import { promisify } from 'node:util'
 import { gzip } from 'node:zlib'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { NewConversationError, isManagedConversation } from './new-conversation/index.js'
+import { authenticatedRelaySession } from './peer/mux.js'
 import { DRAFT_SKILL_CANDIDATES_METHOD, draftSkillRows, draftSkillsUnsupported, parseDraftSkillRequest, type ListDraftSkillCandidates } from './new-conversation/draft-skill-candidates.js'
 import {
   DRAFT_FILE_CANDIDATES_METHOD, draftFileCandidateRows, draftFileCandidatesUnsupported, parseDraftFileCandidatesRequest,
@@ -1220,6 +1221,7 @@ interface EventsSubscription {
   events: Map<string, string>
   pendingShares: Map<string, ForwardableWaterfallFrame>
   historyService?: object
+  muxIdentity?: symbol
   historyLeg?: string
   historyPageVersion?: 4
   historySignal?: AbortSignal
@@ -1476,12 +1478,14 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
    * onward, when the gateway re-delivers still-pending events to the fresh
    * subscription.
    */
-  // The leg identifier is relay-internal, bound to the authenticated device
-  // and the live Core service instance. An old leg cannot authorize a new read.
-  const currentHistoryLeg = (device: string, leg: unknown): EventsSubscription | undefined => {
+  // Bind a peer leg to its exact live mux session. Neither the device header
+  // nor a new session for the same node can stand in for that session.
+  const currentHistoryLeg = (req: IncomingMessage, device: string, leg: unknown): EventsSubscription | undefined => {
     if (device === '' || typeof leg !== 'string') return undefined
+    const identity = authenticatedRelaySession(req)
+    if (device.startsWith('peer:') && identity === undefined) return undefined
     for (const sub of liveEventSubscriptions) {
-      if (sub.device !== device || sub.historyLeg !== leg || sub.historyActive?.() !== true) continue
+      if (sub.device !== device || sub.muxIdentity !== identity || sub.historyLeg !== leg || sub.historyActive?.() !== true) continue
       if (sub.historyService === options.getHistoryWindowService?.()) return sub
       sub.closeHistoryLeg?.()
     }
@@ -1562,7 +1566,8 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       }
       const deviceHeader = headerValue(req, 'x-zen-remote-device') ?? ''
       const ordinaryDevice = deviceHeader !== '' && !deviceHeader.startsWith('peer:')
-      const verifiedHistory = ordinaryDevice && options.getHistoryWindowService?.() !== undefined
+      const verifiedHistory = (ordinaryDevice || authenticatedRelaySession(req) !== undefined)
+        && options.getHistoryWindowService?.() !== undefined
       let plugins: Record<string, ServerPluginEntry> = {}
       try {
         plugins = serverInfo.plugins?.(deviceHeader) ?? {}
@@ -1581,7 +1586,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         ...(options.supportsWorkspaceAdd?.() === true ? { supportsWorkspaceAdd: true } : {}),
         ...(verifiedHistory ? { supportsVerifiedHistoryWindow: true } : {}),
         ...(ordinaryDevice && options.supportsExpectedPromptTurn?.() === true ? { supportsExpectedPromptTurn: true } : {}),
-        ...(verifiedHistory && options.supportsQueueActions?.() === true ? { queueActionsVersion: 2 } : {}),
+        ...(ordinaryDevice && verifiedHistory && options.supportsQueueActions?.() === true ? { queueActionsVersion: 2 } : {}),
         // Async compact is gated on ANY authenticated device, peers included:
         // the admission below keeps the share check, so `peer:<nodeId>` gets
         // the same capability a paired desktop does (see supportsAsyncCompact).
@@ -1752,7 +1757,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       if (namespace === 'session' && method === 'page') {
         const pageShareEpoch = shareEpoch
         const eventLeg = body.historyEventLeg
-        const leg = eventLeg === undefined ? undefined : currentHistoryLeg(device, eventLeg)
+        const leg = eventLeg === undefined ? undefined : currentHistoryLeg(req, device, eventLeg)
         if (eventLeg !== undefined && leg === undefined) {
           responseJson(res, 403, { ok: false, error: { code: 'history-route-changed' } })
           return
@@ -1791,7 +1796,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         authorizeHistoryPage = () => {
           if (!decideInvoke(namespace, method, args, isAccessible).allow) return 'not-shared'
           if (historyPageInvalidated) return 'history-version-changed'
-          if (shareEpoch !== pageShareEpoch || (leg !== undefined && currentHistoryLeg(device, eventLeg) !== leg)) {
+          if (shareEpoch !== pageShareEpoch || (leg !== undefined && currentHistoryLeg(req, device, eventLeg) !== leg)) {
             return 'history-route-changed'
           }
           return undefined
@@ -2108,7 +2113,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         }
         if (advancedQueue || queueEditDelivery) {
           hangUp.signal.throwIfAborted()
-          if (device === '' || device.startsWith('peer:') || currentHistoryLeg(device, body.historyEventLeg) === undefined) {
+          if (device === '' || device.startsWith('peer:') || currentHistoryLeg(req, device, body.historyEventLeg) === undefined) {
             responseJson(res, 403, { ok: false, error: { code: 'queue-route-mismatch' } })
             return
           }
@@ -2144,7 +2149,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             responseJson(res, 409, { ok: false, error: { code: 'expected-turn-unsupported' } })
             return
           }
-          if (device.startsWith('peer:') || currentHistoryLeg(device, body.historyEventLeg) === undefined) {
+          if (device.startsWith('peer:') || currentHistoryLeg(req, device, body.historyEventLeg) === undefined) {
             responseJson(res, 403, { ok: false, error: { code: 'prompt-route-mismatch' } })
             return
           }
@@ -3071,7 +3076,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         }
       }
       const device = headerValue(req, 'x-zen-remote-device') ?? ''
-      const historyLeg = verifiedFollow ? currentHistoryLeg(device, body.historyEventLeg) : undefined
+      const historyLeg = verifiedFollow ? currentHistoryLeg(req, device, body.historyEventLeg) : undefined
       if (verifiedFollow && historyLeg === undefined) {
         responseJson(res, 403, { ok: false, error: { code: 'history-route-changed' } })
         return
@@ -3264,7 +3269,9 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             ? { device, token: randomBytes(8).toString('hex'), clientId: undefined, events: new Map(), pendingShares: new Map() }
             : undefined
         if (eventsSub !== undefined) {
-          if (body.historyEvents === true && device !== '' && !device.startsWith('peer:')) {
+          const muxIdentity = authenticatedRelaySession(req)
+          if (body.historyEvents === true && device !== '' && (!device.startsWith('peer:') || muxIdentity !== undefined)) {
+            if (muxIdentity !== undefined) eventsSub.muxIdentity = muxIdentity
             eventsSub.historyService = options.getHistoryWindowService?.()
             if (supportsAttestedHistory(eventsSub.historyService)) eventsSub.historyPageVersion = 4
             eventsSub.historySignal = hangUp.signal
@@ -3272,9 +3279,9 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             eventsSub.publishHistoryRewind = (sessionId) => {
               const leg = eventsSub.historyLeg
               const epoch = shareEpoch
-              if (leg === undefined || !isAccessible(sessionId) || currentHistoryLeg(device, leg) !== eventsSub) return
+              if (leg === undefined || !isAccessible(sessionId) || currentHistoryLeg(req, device, leg) !== eventsSub) return
               void writeLine({ type: 'frame', frame: { type: 'history-rewound', sessionId, leg, shareEpoch: epoch } }, false,
-                frame => shareEpoch === epoch && currentHistoryLeg(device, leg) === eventsSub && isAccessible(sessionId) ? frame : null)
+                frame => shareEpoch === epoch && currentHistoryLeg(req, device, leg) === eventsSub && isAccessible(sessionId) ? frame : null)
             }
             eventsSub.closeHistoryLeg = () => {
               closeWith({ type: 'error', error: { code: 'history-route-changed' } })
@@ -3294,7 +3301,10 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         const followService = historyLeg?.historyService
         const followId = isPlainObject(followAddress) && followAddress.kind === 'session' && typeof followAddress.sessionId === 'string'
           ? followAddress.sessionId : undefined
-        const attestedFollow = historyLeg?.historyPageVersion === 4 && followRequest?.remoteHistoryPageVersion === 4
+        // A verified Web follow on a v4 peer leg also needs the Host's
+        // historyVersion, even without a Desktop page request or cache claim.
+        const attestedFollow = historyLeg?.historyPageVersion === 4
+          && (historyLeg.muxIdentity !== undefined || followRequest?.remoteHistoryPageVersion === 4)
           && followId !== undefined && supportsAttestedHistory(followService)
           && 'followRelayHistory' in followService && typeof followService.followRelayHistory === 'function'
           ? followService.followRelayHistory.bind(followService) as (
@@ -3302,10 +3312,10 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           ) => AsyncIterable<unknown> : undefined
         const followShareEpoch = shareEpoch
         const followAuthorized = (): boolean => followId !== undefined && isAccessible(followId)
-          && followShareEpoch === shareEpoch && currentHistoryLeg(device, body.historyEventLeg) === historyLeg
+          && followShareEpoch === shareEpoch && currentHistoryLeg(req, device, body.historyEventLeg) === historyLeg
         const prepareVerifiedFrame = historyLeg === undefined ? undefined : (frame: unknown): unknown | null => {
           const snapshot = isPlainObject(frame) && isPlainObject(frame.frame) && frame.frame.type === 'snapshot' ? frame.frame : undefined
-          if (currentHistoryLeg(device, body.historyEventLeg) !== historyLeg
+          if (currentHistoryLeg(req, device, body.historyEventLeg) !== historyLeg
             || (attestedFollow !== undefined && snapshot !== undefined && !followAuthorized())) {
             historyRouteChanged()
             return null
@@ -3623,11 +3633,11 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
               }
               await writeLine({ type: 'frame', frame: outFrame }, false, prepareVerifiedFrame ?? sessionStatusPrepare)
             }
-            if (historyLeg !== undefined && currentHistoryLeg(device, body.historyEventLeg) !== historyLeg) historyRouteChanged()
+            if (historyLeg !== undefined && currentHistoryLeg(req, device, body.historyEventLeg) !== historyLeg) historyRouteChanged()
             else closeWith({ type: 'end' })
           }
         } catch (error) {
-          if (historyLeg !== undefined && currentHistoryLeg(device, body.historyEventLeg) !== historyLeg) {
+          if (historyLeg !== undefined && currentHistoryLeg(req, device, body.historyEventLeg) !== historyLeg) {
             historyRouteChanged()
           } else if (hangUp.signal.aborted || clientGone) {
             // The abort a hang-up (or an unshare kill) sends into the

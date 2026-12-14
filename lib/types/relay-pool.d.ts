@@ -51,7 +51,7 @@ export interface RelayPoolEntryView {
     confirmedPairingId?: string;
     pairingDeviceId?: string;
     identityPending?: true;
-    /** In-memory identity for a persisted pairing, after its current credentials handshake. */
+    /** In-memory identity after handshake, scoped to one pairing or virtual mount. */
     historyPairing?: object;
     historyPairingReplacing?: true;
     /** The handshake's server name; the persisted name until one lands. */

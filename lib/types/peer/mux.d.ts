@@ -40,6 +40,7 @@ import type { PeerIdentityKeyPair } from './crypto.js';
 import type { PunchFrameSender } from './punch.js';
 import type { PeerFrameHeader } from './wire.js';
 export type PeerPath = 'none' | 'udp' | 'ws';
+export declare function authenticatedRelaySession(req: IncomingMessage): symbol | undefined;
 export interface PeerMuxOptions {
     networkId: string;
     identity: PeerIdentityKeyPair;

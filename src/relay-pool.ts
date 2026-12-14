@@ -85,7 +85,7 @@ export interface RelayPoolEntryView {
   confirmedPairingId?: string
   pairingDeviceId?: string
   identityPending?: true
-  /** In-memory identity for a persisted pairing, after its current credentials handshake. */
+  /** In-memory identity after handshake, scoped to one pairing or virtual mount. */
   historyPairing?: object
   historyPairingReplacing?: true
   /** The handshake's server name; the persisted name until one lands. */
@@ -249,11 +249,12 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
   const handleHandshake = (entry: PoolEntry): void => {
     const info = entry.client.handshakeInfo
     if (info === undefined || entry.replacingPairing === true) return
-    // Virtual entries (PG-8): the handshake still happens over the mux (the
-    // peer's relayHandler answers it) and refreshes the DISPLAY name only —
-    // the serverId half stays the mounted peer nodeId, and nothing is
-    // written to disk or deduped there.
+    // The TOFU-checked virtual mount owns the pairing, not the advertised
+    // relay serverId. A transient disconnect keeps the mount, whereas an
+    // unmount (including identity replacement) retires its pairing for good.
     if (entry.virtual) {
+      if (info.supportsVerifiedHistoryWindow === true) entry.historyPairing ??= {}
+      else delete entry.historyPairing
       entry.record = {
         ...entry.record,
         ...(info.deviceName !== undefined && info.deviceName !== '' ? { deviceName: info.deviceName } : {}),

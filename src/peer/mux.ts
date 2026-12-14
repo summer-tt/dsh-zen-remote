@@ -122,7 +122,17 @@ interface MuxStream {
   captureChunkState: 'idle' | 'size' | 'data' | 'crlf' | 'done'
 }
 
+// Only virtual requests materialized by this mux can carry a session identity.
+// Keep it out of request headers and return only an opaque token, never keys.
+const relaySessions = new WeakMap<Readable, MuxSession>()
+
+export function authenticatedRelaySession(req: IncomingMessage): symbol | undefined {
+  const session = relaySessions.get(req)
+  return session?.authenticated && !session.closed ? session.relayIdentity : undefined
+}
+
 interface MuxSession {
+  readonly relayIdentity: symbol
   nodeId: string
   peerPublicKeyHex: string
   peerFingerprint: string
@@ -234,6 +244,7 @@ export class PeerMux {
       throw new TypeError('peerNodeId is not the self-certifying hash of peerPublicKeyHex')
     }
     const session: MuxSession = {
+      relayIdentity: Symbol(),
       nodeId: id,
       peerPublicKeyHex,
       peerFingerprint: fingerprintPeerPublicKey(peerPublicKeyHex),
@@ -1240,6 +1251,7 @@ export class PeerMux {
       }
       return
     }
+    if (session.authenticated && !session.closed) relaySessions.set(req, session)
     const handler = this.options.relayHandler()
     if (handler !== undefined) {
       dispatch(handler)
