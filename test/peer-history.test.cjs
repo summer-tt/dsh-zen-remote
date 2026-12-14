@@ -2,6 +2,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const { once } = require('node:events')
+const { createHash } = require('node:crypto')
 const { mkdtempSync, rmSync } = require('node:fs')
 const http = require('node:http')
 const { join } = require('node:path')
@@ -20,7 +21,7 @@ const relayId = '0123abcd'
 const version = 'host-version'
 
 // Exchange real encrypted gateway frames. Only the gateway transport and the Core service are test doubles.
-async function peerHistory(t, { legacy = false, browserVersion = false, v4 = true, cold = false, gatewayPage } = {}) {
+async function peerHistory(t, { legacy = false, browserVersion = false, v4 = true, cold = false, gatewayPage, attestedPage } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'zr-peer-history-'))
   const store = createShareStore({ file: join(root, 'shares.json'), idleHours: 48 })
   store.share(id)
@@ -30,6 +31,7 @@ async function peerHistory(t, { legacy = false, browserVersion = false, v4 = tru
     async readRelayHistoryPage(request, _signal, authorized) {
       reads.push({ method: 'page', request, authorized: authorized() })
       if (cold) return undefined
+      if (attestedPage) return attestedPage(request)
       return { historyVersion: version, header: { id }, records: [] }
     },
     async *followRelayHistory(request, _signal, authorized) {
@@ -47,6 +49,11 @@ async function peerHistory(t, { legacy = false, browserVersion = false, v4 = tru
     gateway: {
       wireStream: { open: async (_endpoint, _payload, _uplink, _peer, signal) => makeEventsGate(signal).iterable },
       invoke: async ({ method, args }) => method === 'page' ? gatewayPage?.(args.request) ?? { records: [], legacy: true } : { items: [] },
+      async *stream({ method, args }) {
+        assert.equal(method, 'follow')
+        reads.push({ method, request: args.request })
+        yield { type: 'snapshot', header: { id }, records: [], cursor: 8 }
+      },
     },
   })
   const a = generatePeerIdentity()
@@ -231,6 +238,120 @@ test('virtual peer publishes an owner-bound v4 route, verifies follow/page and r
   assert.equal(env.reads.length, 4)
   assert.equal((await page({ ...request, historyRouteEpoch: fresh.routeEpoch })).value.historyVersion, version)
 })
+
+async function desktopReader(env) {
+  const { address, handle, next } = await env.openBrowser()
+  const { serverId, cacheEpoch, cacheRevision } = await next()
+  const scope = { serverId, cacheEpoch, cacheRevision }
+  return {
+    sessionId: address.sessionId,
+    read: (chunk, ifVersion, grant = scope) =>
+      handle.readDesktopHistoryPage(address.sessionId, grant, 8, 3, env.signal, ifVersion, chunk),
+    scope,
+  }
+}
+
+test('private v4 keeps the Host byte slices intact across PeerMux and virtualizes only the header', async t => {
+  const records = [0, 1, 2].map(seq => ({ type: 'event', event: { seq, time: seq, type: 'tool/result',
+    data: { text: seq === 2 ? '历史🙂'.repeat(30000) : 'small' } } }))
+  const bytes = Buffer.from(JSON.stringify(records))
+  assert.ok(bytes.length > 256 * 1024)
+  const sha256 = createHash('sha256').update(bytes).digest('hex')
+  const split = bytes.indexOf('历史') + 150001 // Mid-codepoint: a receiver must not decode individual chunks as text.
+  const base = { historyVersion: version, header: { id, createdAt: 42 }, cursor: 8, hasMore: false,
+    previousHistoryVersion: 'before-rewind', unchangedBeforeSeq: 2 }
+  const env = await peerHistory(t, { attestedPage(request) {
+    if (!request.historyChunk) return undefined
+    const { offset } = request.historyChunk
+    const data = bytes.subarray(offset, offset === 0 ? split : bytes.length).toString('base64')
+    return { ...base, historyChunk: { offset, totalBytes: bytes.length, data, sha256 } }
+  } })
+  const { read, sessionId } = await desktopReader(env)
+  const parts = []
+  for (const chunk of [{ offset: 0 }, { offset: split, version }]) {
+    const first = chunk.offset === 0
+    const reply = await read(chunk, first ? 'before-rewind' : undefined)
+    assert.deepEqual(env.reads.at(-1), { method: 'page', authorized: true, request: {
+      ...FOLLOW_ARGS.request, throughSeq: 8, beforeSeq: 3, remoteHistoryPageVersion: 4,
+      ...(first ? { ifRemoteHistoryVersion: 'before-rewind' } : {}), historyChunk: chunk,
+    } })
+    const { historyChunk, ...meta } = reply
+    assert.deepEqual(meta, { ...base, header: { ...base.header, id: sessionId } })
+    const { data, ...info } = historyChunk
+    assert.deepEqual(info, { offset: chunk.offset, totalBytes: bytes.length, sha256 })
+    parts.push(Buffer.from(data, 'base64'))
+  }
+  assert.equal(env.reads.length, 2)
+  assert.ok(Buffer.concat(parts).equals(bytes))
+})
+
+test('private v4 accepts an unsplit response from an older Host and omits the chunk field for older readers', async t => {
+  const env = await peerHistory(t)
+  const { read, sessionId } = await desktopReader(env)
+  const expected = { historyVersion: version, header: { id: sessionId }, records: [] }
+  assert.deepEqual(await read(), expected)
+  assert.equal(Object.hasOwn(env.reads[0].request, 'historyChunk'), false)
+  assert.deepEqual(await read({ offset: 0 }), expected)
+  assert.deepEqual(env.reads[1].request.historyChunk, { offset: 0 })
+})
+
+test('private v4 chunk publication still checks the scope, Session id, live version and sharing', async t => {
+  const env = await peerHistory(t, { attestedPage: () => response })
+  const { read, scope } = await desktopReader(env)
+  const chunk = { offset: 1, version }
+  const response = { historyVersion: version, header: { id: 'different' }, cursor: 8, hasMore: false,
+    historyChunk: { offset: 1, totalBytes: 2, data: 'XQ==', sha256: createHash('sha256').update('[]').digest('hex') } }
+  assert.equal(await read(chunk, undefined, { ...scope, cacheRevision: scope.cacheRevision + 1 }), undefined)
+  assert.equal(env.reads.length, 0)
+  assert.equal(await read(chunk), undefined)
+  response.header.id = id
+  response.historyVersion = 'retired'
+  await assert.rejects(read(chunk), { code: 'history-version-changed' })
+  env.store.unshare(id, 'manual')
+  assert.equal(await read(chunk), undefined)
+  assert.equal(env.reads.length, 2)
+})
+
+test('private v4 withholds a pending chunk after the Session is unshared and shared again', async t => {
+  const entered = Promise.withResolvers()
+  const pending = Promise.withResolvers()
+  const env = await peerHistory(t, { attestedPage() { entered.resolve(); return pending.promise } })
+  const { read } = await desktopReader(env)
+  const result = read({ offset: 1, version })
+  await Promise.race([entered.promise, result])
+  env.store.unshare(id, 'manual')
+  env.store.share(id)
+  pending.resolve({ historyVersion: version, header: { id }, cursor: 8, hasMore: false,
+    historyChunk: { offset: 1, totalBytes: 2, data: 'XQ==', sha256: createHash('sha256').update('[]').digest('hex') } })
+  assert.equal(await result, undefined)
+  assert.equal(env.reads.length, 1)
+})
+
+for (const method of ['page', 'follow']) {
+  for (const mode of ['ordinary', 'verified', 'v4']) {
+    test(`UI ${mode} session/${method} cannot forward a private historyChunk`, async t => {
+      let ordinaryPage
+      const env = await peerHistory(t, { gatewayPage(request) { ordinaryPage = request } })
+      const browser = await env.openBrowser()
+      const route = await browser.next()
+      const fields = {
+        historyChunk: { offset: 11, version: 'from-ui' },
+        ...(mode === 'ordinary' ? {} : { verifiedHistoryWindow: true, historyRouteEpoch: route.routeEpoch }),
+        ...(mode === 'v4' ? { remoteHistoryPageVersion: 4 } : {}),
+      }
+      if (method === 'page') {
+        assert.equal((await browser.page(fields)).ok, true)
+      } else {
+        const iterator = (await browser.follow(fields))[Symbol.asyncIterator]()
+        try { assert.equal((await iterator.next()).value.header.id, browser.address.sessionId) }
+        finally { await iterator.return() }
+      }
+      const request = ordinaryPage ?? env.reads[0]?.request
+      assert.equal(request?.address.sessionId, id)
+      assert.equal(Object.hasOwn(request, 'historyChunk'), false)
+    })
+  }
+}
 
 for (const { label, browserVersion, v4 } of [
   { label: 'capable v4 Host', browserVersion: true, v4: true },
