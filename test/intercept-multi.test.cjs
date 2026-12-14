@@ -945,6 +945,98 @@ test('PAS-5: removing server A before local ready defers api-session/removed unt
   handle.uninstall()
 })
 
+test('pool reload: two windows reconnect through the new module without reusing retired workspace IDs', async (t) => {
+  const gateway = new FakeTypertGateway()
+  const locals = []
+  gateway.openWireStream = async function (endpoint, payload, uplink, peer, signal, control) {
+    const local = createGate(signal)
+    locals.push(local)
+    return local.iterable
+  }
+  const { relayA, relayB } = bothRelays()
+  const pool = bothPool(relayA, relayB)
+  const { handle } = installPool(gateway, pool)
+  const caller = new AbortController()
+  t.after(() => { caller.abort(); handle.uninstall() })
+  const follow = async () => {
+    const stream = await gateway.wireTap('workspace/follow', { args: {} }, undefined, undefined, caller.signal, caller)
+    locals.at(-1).push(workspaceBaseline('local', 'general', ['s']))
+    const iterator = stream[Symbol.asyncIterator]()
+    assert.equal((await readSome(iterator, 1))[0].type, 'baseline')
+    return iterator
+  }
+  const windows = [await follow(), await follow()]
+  await settle()
+  const push = (relay, title) => relay.streams.find(leg => leg.namespace === 'workspace').gate.push(workspaceBaseline('w', title, ['s']))
+  push(relayA, 'rund-event')
+  push(relayB, 'build-containers')
+  for (const window of windows) {
+    const frames = await readSome(window, 8)
+    assert.deepEqual(frames.filter(f => f.type === 'upsert').map(f => f.workspace.workspaceId), [VA('w'), VB('w')])
+  }
+  // Peer engine stop precedes interceptor disposal. Also exercise disposal
+  // with a remaining slot, as happens when only the gateway dependency restarts.
+  pool.remove(`entry-${SID_A}`)
+  handle.notePoolEvent({ removedServerId: SID_A })
+  handle.uninstall()
+  const unrelated = installPool(new FakeTypertGateway(), createFakePool())
+  unrelated.handle.uninstall()
+  for (const [i, window] of windows.entries()) {
+    const removed = await readSome(window, 8)
+    assert.deepEqual(removed.filter(f => f.type === 'remove').map(f => f.workspaceId), [VA('w'), VB('w')])
+    locals[i].push({ type: 'order', workspaceIds: ['local'] })
+    assert.deepEqual((await readSome(window, 1))[0].workspaceIds, ['local'])
+  }
+  const next = await import('../lib/intercept.js?reload')
+  assert.notEqual(next.installIntercept, installIntercept)
+  const fresh = bothRelays()
+  const replacement = next.installIntercept({ raw: gateway, pool: bothPool(fresh.relayA, fresh.relayB) })
+  t.after(() => replacement.uninstall())
+  for (const window of windows) assert.equal((await window.next()).done, true)
+  assert.ok(locals.every(local => local.aborted))
+  assert.equal(caller.signal.aborted, false)
+  const reopened = await follow()
+  await settle()
+  push(fresh.relayA, 'rund-event')
+  push(fresh.relayB, 'build-containers')
+  const frames = await readSome(reopened, 8)
+  const rows = frames.filter(f => f.type === 'upsert').map(f => f.workspace)
+  assert.deepEqual(rows.map(w => [w.workspaceId, w.sessionIds, w.originalTitle]), [
+    [VA('#1~w'), [VA('s')], 'rund-event'], [VB('#1~w'), [VB('s')], 'build-containers'],
+  ])
+  assert.deepEqual(frames.at(-3).workspaceIds, ['local', VA('#1~w'), VB('#1~w')])
+  fresh.relayA.invokeValues['workspace/insertSessionBefore'] = { workspace: { workspaceId: 'w', sessionIds: ['s'] } }
+  const move = await gateway.rpcBridge('workspace/insertSessionBefore', { args: { request: { workspaceId: VA('#1~w'), sessionId: VA('s') } } })
+  assert.equal(move.value.workspace.workspaceId, VA('#1~w'))
+  assert.deepEqual(fresh.relayA.invokes.at(-1).args.request, { workspaceId: 'w', sessionId: 's' })
+  fresh.relayA.invokeThrow = new RelayError('session/workspace-attach-failed', 'attach failed', 200, undefined, { sessionId: 'child', workspaceId: 'w' })
+  const create = await gateway.rpcBridge('session/create', { args: { request: { workspaceId: VA('#1~w') } } })
+  assert.deepEqual(create.error.details, { workspaceId: VA('#1~w'), sessionId: VA('child') })
+  await reopened.return()
+})
+
+test('pool reload during opening waits for a baseline and never reopens a retired relay', async (t) => {
+  for (const endpoint of ['workspace/follow', 'session/control']) {
+    const { gateway, localGate } = createMergeGateway()
+    const { relayA, relayB } = bothRelays()
+    const { handle } = installPool(gateway, bothPool(relayA, relayB))
+    const stream = await gateway.wireTap(endpoint, { args: {} }, undefined, undefined, undefined, { signal: undefined })
+    const iterator = stream[Symbol.asyncIterator]()
+    const first = endpoint === 'session/control' ? iterator.next() : undefined
+    await settle()
+    handle.uninstall()
+    const replacement = installPool(gateway, createFakePool())
+    t.after(() => replacement.handle.uninstall())
+    const baseline = endpoint === 'session/control' ? { type: 'baseline', value: { projections: {} } } : workspaceBaseline('local', 'general', [])
+    localGate.push(baseline)
+    assert.deepEqual((await (first ?? iterator.next())).value, baseline)
+    assert.equal((await iterator.next()).done, true)
+    assert.ok(relayA.streams.every(leg => leg.aborted))
+    assert.ok(relayB.streams.every(leg => leg.aborted))
+    if (first === undefined) assert.equal(relayA.streams.length, 0)
+  }
+})
+
 test('PAS-5: re-adding the same serverId preserves incremented workspaceEpochs and re-announces sessions', async () => {
   const relayA1 = createMultiRelay(SID_A)
   relayA1.invokeValues['session/list'] = { items: [{ sessionId: 's-rejoin', updatedAt: 10, running: false }], hasMore: false }

@@ -121,6 +121,7 @@ import {
   virtualizeModelSelectionValue,
   virtualizeProjectionValues,
   virtualizeWorkspace,
+  virtualWorkspaceId,
 } from './merge-streams.js'
 export { virtualizeProjectionValues }
 import type { ControlMerger, MergerAnnotation, MergerIdentity, MergerLang, RemoteWorkspaceContribution, WorkspaceMerger } from './merge-streams.js'
@@ -2580,8 +2581,29 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
   }
 }
 
+// A renderer can outlive multiple Cordis module instances. Keep the workspace
+// counters and a one-shot restart signal scoped to the original gateway, never
+// to a particular connection, page or relay. No pairing or workspace data here.
+interface PoolGeneration {
+  workspaceEpochs: Map<string, number>
+  replaced: AbortController
+}
+const poolGenerationsKey = Symbol.for('dsh-zen-remote.poolGenerations')
+function installPoolGeneration(raw: object): PoolGeneration {
+  const host = globalThis as typeof globalThis & { [poolGenerationsKey]?: WeakMap<object, PoolGeneration> }
+  const generations = host[poolGenerationsKey] ??= new WeakMap<object, PoolGeneration>()
+  const previous = generations.get(raw)
+  const next = { workspaceEpochs: previous?.workspaceEpochs ?? new Map<string, number>(), replaced: new AbortController() }
+  generations.set(raw, next)
+  // Core immediately reopens a completed snapshot stream. Only wake it once
+  // the replacement wrappers are live, or it can subscribe to local data alone.
+  previous?.replaced.abort()
+  return next
+}
+
 interface PoolGlobalSlot {
   kind: 'workspace' | 'control'
+  workspaceEpoch: number
   serverId: string
   entryId: string
   client: RelayClient
@@ -2612,7 +2634,9 @@ interface MergedGlobalStreamMultiDeps {
   createSessionInventorySlot?: (serverId?: string) => SessionInventorySlot
   watchPool(fn: () => void): () => void
   isServerTransientOffline?: (serverId: string) => boolean
-  workspaceEpochs?: Map<string, number>
+  generation: PoolGeneration
+  isInstalled(): boolean
+  localStop: AbortController
   onRemoteFrame?: (serverId: string, endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   lang?: InterceptLang | (() => InterceptLang) | undefined
 }
@@ -2630,6 +2654,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
   const { endpoint, local, pool, signal, recordFailure, log, clock } = deps
   if (signal?.aborted === true) return
   const isWorkspace = endpoint === 'workspace/follow'
+  const { workspaceEpochs, replaced } = deps.generation
   const onDiagnostic = (message: string): void => {
     log?.('client multi merge dropped a frame on %s: %s', endpoint, message)
   }
@@ -2752,8 +2777,9 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     const merger = slot.merger as WorkspaceMerger
     const gone = merger.onRemoteGone()
     const removes = gone.filter((frame) => isPlainObject(frame) && frame.type === 'remove')
-    if (removes.length > 0 && deps.workspaceEpochs !== undefined) {
-      deps.workspaceEpochs.set(serverId, (deps.workspaceEpochs.get(serverId) ?? 0) + 1)
+    // Every subscribed window sees the same removal. Retire its ID only once.
+    if (removes.length > 0 && (workspaceEpochs.get(serverId) ?? 0) === slot.workspaceEpoch) {
+      workspaceEpochs.set(serverId, slot.workspaceEpoch + 1)
     }
     pushOut(removes)
     pushCanonicalTrio()
@@ -2876,6 +2902,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
   }
 
   const scanSlots = (): void => {
+    if (!alive || !deps.isInstalled()) return
     const seen = new Set<string>()
     for (const entry of pool.entries()) {
       const serverId = entry.serverId
@@ -2902,11 +2929,12 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
       const inventory = isWorkspace && deps.createSessionInventorySlot !== undefined
         ? deps.createSessionInventorySlot(serverId)
         : undefined
+      const workspaceEpoch = workspaceEpochs.get(serverId) ?? 0
       const merger = isWorkspace
         ? createWorkspaceMerger({
             serverId,
             serverName: entry.displayName,
-            workspaceEpoch: deps.workspaceEpochs?.get(serverId) ?? 0,
+            workspaceEpoch,
             onDiagnostic,
             now: clock.now,
             lang: deps.lang,
@@ -2915,6 +2943,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
         : createControlMerger({ serverId, serverName: entry.displayName, onDiagnostic })
       const slot: PoolGlobalSlot = {
         kind: isWorkspace ? 'workspace' : 'control',
+        workspaceEpoch,
         serverId,
         entryId: entry.entryId,
         client: entry.client,
@@ -3027,18 +3056,10 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
 
   const offCurrentSession = deps.watchCurrentSession(informCurrentSession)
   const offUninstall = deps.watchUninstall(() => {
-    try {
-      const read = deps.getCurrentSession()
-      for (const slot of [...slots.values()]) {
-        slot.merger.setCurrentSession(read.kind === 'open' ? read.sessionId : undefined)
-        applySlotAnnotation(slot, 'unpaired')
-        slot.merger.onRemoteDown()
-        slot.controller?.abort()
-      }
-    } catch {
-    } finally {
-      flushWaiters()
-    }
+    // The peer engine may already have removed some or all slots. Release
+    // any remaining subscriptions, keeping local updates alive across the gap.
+    for (const [serverId, slot] of slots) removeSlot(serverId, slot)
+    flushWaiters()
   })
   const offPool = deps.watchPool(() => {
     try {
@@ -3089,10 +3110,19 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     while (true) {
       const result = await channel.next()
       if (result.done === true) break
-      if (result.current?.() !== false) yield result.value
+      if (result.current?.() === false) continue
+      // Ending before the first baseline is terminal in Core. Arm the restart
+      // only once that snapshot is available, including opens racing uninstall.
+      if (isPlainObject(result.value) && result.value.type === 'baseline') {
+        if (replaced.signal.aborted) onExternalAbort()
+        else replaced.signal.addEventListener('abort', onExternalAbort, { once: true })
+      }
+      yield result.value
     }
   } finally {
     alive = false
+    replaced.signal.removeEventListener('abort', onExternalAbort)
+    deps.localStop.abort()
     if (sessionPoll !== undefined) clock.clearTimeout(sessionPoll)
     offCurrentSession()
     offUninstall()
@@ -4624,7 +4654,6 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   }
   const createSessionInventorySlot = options.createSessionInventorySlot
   const poolListeners = new Set<() => void>()
-  const workspaceEpochs = new Map<string, number>()
   const transientOfflineServers = new Set<string>()
   const watchPool = (fn: () => void): (() => void) => {
     poolListeners.add(fn)
@@ -5361,7 +5390,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           { serverId, serverName: serverDisplayNameOf(serverId) ?? serverId },
           workspaceAnnotation(client),
           resolveInterceptLang(options.lang),
-          workspaceEpochs.get(serverId) ?? 0,
+          generation?.workspaceEpochs.get(serverId),
         )
         return { ok: true, value: { ...restored, workspace: ws } }
       }
@@ -5397,7 +5426,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           ...rawDetails,
           sessionId: virtualChild,
           ...(typeof rawDetails.workspaceId === 'string' && rawDetails.workspaceId !== ''
-            ? { workspaceId: toVirtual(serverId, rawDetails.workspaceId) }
+            ? { workspaceId: virtualWorkspaceId(serverId, rawDetails.workspaceId, generation?.workspaceEpochs.get(serverId)) }
             : {}),
         }
       } else if (
@@ -6869,10 +6898,17 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         // promise of the merged iterable, the shape the real method returns.
         const open = chainTarget.openWireStream as (this: unknown, ...callArgs: unknown[]) => unknown
         return (async (): Promise<unknown> => {
-          const local = await open.call(raw, endpoint, payload, uplink, peer, signal, control, uplinkWindow)
-          if (!isAsyncIterable(local)) return local
-          if (pool !== undefined) {
+          if (pool !== undefined && generation !== undefined) {
+            // End the old gateway's pending local next() without cancelling the
+            // outer carrier, which must see normal completion to reconnect.
+            const localStop = new AbortController()
+            const localSignal = signal === undefined ? localStop.signal : AbortSignal.any([signal, localStop.signal])
+            const local = await open.call(raw, endpoint, payload, uplink, peer, localSignal, control, uplinkWindow)
+            if (!isAsyncIterable(local)) return local
             return mergedGlobalStreamMulti({
+              localStop,
+              generation,
+              isInstalled: () => installed,
               sharedReads,
               endpoint,
               local,
@@ -6888,7 +6924,6 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               createSessionInventorySlot,
               watchPool,
               isServerTransientOffline: (sid) => transientOfflineServers.has(sid),
-              workspaceEpochs,
               lang: options.lang,
               onRemoteFrame: (sid, ep, frame) => {
                 if (ep === 'workspace/follow') prewarmScheduler?.noteWorkspaceFrame(sid, frame)
@@ -6896,6 +6931,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               },
             })
           }
+          const local = await open.call(raw, endpoint, payload, uplink, peer, signal, control, uplinkWindow)
+          if (!isAsyncIterable(local)) return local
           return mergedGlobalStream({
             sharedReads,
             endpoint,
@@ -7108,6 +7145,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   gateway.dispatchRpc = wrappedDispatch as unknown
   wrappers.openWireStream = wrappedOpen
   wrappers.dispatchRpc = wrappedDispatch
+  const generation = pool === undefined ? undefined : installPoolGeneration(raw)
   log?.('intercept installed (shape notes: %s)', shape.ok ? shape.notes.join('; ') || 'none' : 'n/a')
 
   return {

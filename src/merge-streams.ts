@@ -47,6 +47,10 @@ function idList(value: unknown): string[] {
   return ids
 }
 
+export function virtualWorkspaceId(serverId: string, id: string, epoch = 0): string {
+  return toVirtual(serverId, epoch > 0 ? `#${epoch}~${id}` : id)
+}
+
 export function virtualizeWorkspace(
   record: Record<string, unknown>,
   identity: MergerIdentity,
@@ -55,9 +59,8 @@ export function virtualizeWorkspace(
   workspaceEpoch = 0,
 ): Record<string, unknown> {
   const virtualize = (id: string): string => toVirtual(identity.serverId, id)
-  const virtualizeWs = (id: string): string => toVirtual(identity.serverId, workspaceEpoch > 0 ? `#${workspaceEpoch}~${id}` : id)
   const out: Record<string, unknown> = { ...record }
-  if (typeof record.workspaceId === 'string') out.workspaceId = virtualizeWs(record.workspaceId)
+  if (typeof record.workspaceId === 'string') out.workspaceId = virtualWorkspaceId(identity.serverId, record.workspaceId, workspaceEpoch)
   if (typeof record.title === 'string') {
     const statusLabel = annotation === 'none' ? undefined : ANNOTATION_LABEL_BY_LANG[lang][annotation]
     const suffix = statusLabel === undefined ? '' : lang === 'en' ? ` (${statusLabel})` : `（${statusLabel}）`
@@ -176,8 +179,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
     : 0
 
   const virtualize = (id: string): string => toVirtual(identity.serverId, id)
-  const virtualizeWorkspaceId = (id: string): string =>
-    toVirtual(identity.serverId, workspaceEpoch > 0 ? `#${workspaceEpoch}~${id}` : id)
+  const virtualizeWorkspaceId = (id: string): string => virtualWorkspaceId(identity.serverId, id, workspaceEpoch)
   const remoteIds = (): string[] => [...remote.keys()].filter((id) => shown.has(id)).map(virtualizeWorkspaceId)
   const remoteArchivedVirtual = (): string[] => remoteArchived.map(virtualize)
   const remotePinnedVirtual = (): string[] => remotePinned.map(virtualize)
