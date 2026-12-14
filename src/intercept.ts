@@ -797,7 +797,8 @@ export interface PoolEventDetail {
 
 export interface InterceptHandle {
   readDesktopHistoryPage(id: string, scope: { serverId: string; cacheEpoch: string; cacheRevision: number },
-    throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string): Promise<unknown>
+    throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string,
+    historyChunk?: { readonly offset: number; readonly version?: string }): Promise<unknown>
   /** Remove both own properties, restoring exactly what was installed over
    * (another wrapper's value, or nothing). Idempotent. */
   uninstall(): void
@@ -5266,6 +5267,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         delete pageRequest.localHistoryVersion
         delete pageRequest.remoteHistoryPageVersion
         delete pageRequest.ifRemoteHistoryVersion
+        delete pageRequest.historyChunk
       }
       const pageBeforeSeq = pageRequest?.beforeSeq
       const pageThroughSeq = pageRequest?.throughSeq
@@ -7028,6 +7030,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (fields !== undefined) restoreRegisteredFields(fields, clone)
 
       const followRequest = historyRequest(endpoint, clone)
+      // Chunk offsets belong only to the private Desktop reader, never to a renderer follow.
+      if (followRequest !== undefined) delete followRequest.historyChunk
       const rawFollowAddress = followRequest?.address as SessionAddressInput | undefined
       const followAddressValid = rawFollowAddress !== undefined && normalizeSessionAddress(rawFollowAddress) !== undefined
 
@@ -7107,7 +7111,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   log?.('intercept installed (shape notes: %s)', shape.ok ? shape.notes.join('; ') || 'none' : 'n/a')
 
   return {
-    async readDesktopHistoryPage(id, scope, throughSeq, beforeSeq, signal, ifVersion) {
+    async readDesktopHistoryPage(id, scope, throughSeq, beforeSeq, signal, ifVersion, historyChunk) {
       signal.throwIfAborted()
       const target = fromVirtual(id)
       if (target?.serverId !== scope.serverId) return undefined
@@ -7119,6 +7123,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         const page = await route.client.invoke('session', 'page', { request: {
           address: { kind: 'session', sessionId: target.id }, throughSeq, beforeSeq,
           ...(ifVersion === undefined ? {} : { ifRemoteHistoryVersion: ifVersion }),
+          ...(historyChunk === undefined ? {} : { historyChunk }),
         } }, historyRouteSignal(route, signal), route.leg, route.shareEpoch)
         signal.throwIfAborted()
         if (!isCurrentHistoryRoute(route)) return undefined

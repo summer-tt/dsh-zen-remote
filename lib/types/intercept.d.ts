@@ -357,7 +357,10 @@ export interface InterceptHandle {
         serverId: string;
         cacheEpoch: string;
         cacheRevision: number;
-    }, throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string): Promise<unknown>;
+    }, throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string, historyChunk?: {
+        readonly offset: number;
+        readonly version?: string;
+    }): Promise<unknown>;
     /** Remove both own properties, restoring exactly what was installed over
      * (another wrapper's value, or nothing). Idempotent. */
     uninstall(): void;
