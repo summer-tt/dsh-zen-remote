@@ -599,8 +599,8 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     const request = ++catalogRequest
     const { hostId } = target.state.getSnapshot()
     try {
-      const remote = ctx.get('remote') as { session?: { modelCatalog(): Promise<{ ok: boolean; value: Catalog }> } } | undefined
-      const result = hostId === 'local' ? await remote?.session?.modelCatalog() : { ok: true, value: await call<Catalog>(HOST, { operation: 'modelCatalog', hostId }) }
+      const remote = ctx.get('remote') as { models?: { catalog(): Promise<{ ok: boolean; value: Catalog }> } } | undefined
+      const result = hostId === 'local' ? await remote?.models?.catalog() : { ok: true, value: await call<Catalog>(HOST, { operation: 'modelCatalog', hostId }) }
       if (!result?.ok) throw new Error('model-catalog-unavailable')
       if (disposed || request !== catalogRequest) return
       catalog = hostId !== 'local' ? result.value : { ...result.value, groups: result.value.groups.filter(group => fromVirtual(group.id) === undefined) }

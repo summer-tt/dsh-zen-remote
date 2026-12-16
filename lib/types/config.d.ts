@@ -128,6 +128,8 @@ export interface ZenRemoteConfig {
     /** Authorize paired remote clients to inspect and select this host's remote
      * execution environments (`environmentOption/*`). Default: false. */
     allowRemoteEnvironments: boolean;
+    /** Anonymous diagnostics require an explicit opt-in. ZR_TELEMETRY=0 and DO_NOT_TRACK=1 override this setting. */
+    telemetryEnabled: boolean;
 }
 /** Defaults, one per field — exactly what layer 4 hands back. */
 export declare const DEFAULTS: ZenRemoteConfig;
@@ -258,6 +260,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     legacySessionHostBindings: z<any, any, "volatile">;
     recentConversationHost: z<any, any, "volatile">;
     sessionHostAppearance: z<any, any, "volatile">;
+    telemetryEnabled: z<any, any, "volatile">;
     serverUrl: z<any, any, "volatile">;
     deviceToken: z<string, string, "volatile">;
     turnFoldDesktop: z<any, any, "volatile">;
@@ -300,6 +303,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     legacySessionHostBindings: z<any, any, "volatile">;
     recentConversationHost: z<any, any, "volatile">;
     sessionHostAppearance: z<any, any, "volatile">;
+    telemetryEnabled: z<any, any, "volatile">;
     serverUrl: z<any, any, "volatile">;
     deviceToken: z<string, string, "volatile">;
     turnFoldDesktop: z<any, any, "volatile">;

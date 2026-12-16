@@ -9,6 +9,8 @@
  * `request.workspaceId` must merely be present (its validation is the relay
  * route's workspace probe, not this table).
  */
+import { isPlainObject } from './plain-object.js'
+
 type SessionField =
   | 'request.sessionId'
   | 'request.address'
@@ -93,6 +95,8 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'session/create': { fields: ['request.workspaceId'] },
   'session/fork': { fields: ['request.sessionId'] },
   'sidechat/fork': { fields: ['request.sessionId'] },
+  'sidechat/archiveUnused': { fields: ['request.sessionId'] },
+  'rewind/rewind': { fields: ['request.sessionId'] },
   // subagents (T31, both ids since T41a) — the parent locates the call and
   // DSH re-validates the parent-child link on every path; the child id is
   // ALSO share-checked through the parentOf inheritance, so a foreign child
@@ -131,6 +135,7 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'zenConversationSearch/sessionHits': { fields: ['sessionId'] },
   'zenConversationSearch/message': { fields: ['sessionId'] },
   'agentPresets/select': { fields: ['agentId'] },
+  'agentPresets/composed': { fields: ['agentId'] },
   // The @ resolver's answer lists EVERY server session with title, cwd and a
   // ready-made mention — it travels only through the row filter that drops
   // inaccessible sessions (relay-server.ts), like session/list.
@@ -196,6 +201,7 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'terminal/write': { fields: ['agentId'] },
   'terminal/resize': { fields: ['agentId'] },
   'terminal/rename': { fields: ['agentId'] },
+  'terminal/handBack': { fields: ['agentId'] },
   'terminal/close': { fields: ['agentId'] },
   'terminal/follow': { fields: ['agentId'], stream: true },
   'terminal/attach': { fields: ['agentId'], stream: true, uplink: true },
@@ -299,6 +305,13 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'environmentOption/listDirectories': { fields: [] },
   'environmentOption/setSelection': { fields: ['sessionId'] },
   'environmentOption/clearSelection': { fields: ['sessionId'] },
+  // DSH 0.3.0-alpha.1 renamed the environment option package to execution hosts
+  // (`execHostOption/*`) and changed state/refusal shapes, so both namespaces
+  // stay registered under the same allowRemoteEnvironments + zero-share gates.
+  'execHostOption/state': { fields: ['sessionId'] },
+  'execHostOption/listDirectories': { fields: [] },
+  'execHostOption/setSelection': { fields: ['sessionId'] },
+  'execHostOption/clearSelection': { fields: ['sessionId'] },
   '$zr/events': { fields: [], stream: true, events: true },
 }
 
@@ -316,10 +329,6 @@ export type InvokeDecision = { allow: true; filter?: InvokeFilter } | { allow: f
 export type StreamDecision =
   | { allow: true; filter?: StreamFilter; sessionIds: string[]; events?: true; uplink?: true }
   | { allow: false; reason: InvokeDenyReason }
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 /** An OWNED session id: present and a non-empty string, anything else means
  * "the field does not locate a session" (an empty id is garbage, not one). */

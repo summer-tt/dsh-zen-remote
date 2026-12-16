@@ -393,7 +393,7 @@ function Picker(props: {
   readonly onClose: () => void
   readonly items: readonly MenuEntry[]
   readonly footer?: readonly MenuEntry[]
-  readonly triggerRef?: RefObject<HTMLButtonElement>
+  readonly triggerRef?: RefObject<HTMLButtonElement | null>
   readonly selectedId: string | undefined
   readonly onSelect: (id: string) => void
   readonly disabled: boolean
@@ -784,7 +784,7 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
   }, [])
   const references = useMemo(() => draftSessionReferenceSpans(text), [text])
   const imagePicker = useRef<HTMLInputElement>(null)
-  const imagePickerTarget = useRef<number>()
+  const imagePickerTarget = useRef<number | undefined>(undefined)
   const composition = useRef<ReturnType<typeof observeComposition> | undefined>(undefined)
   useEffect(() => {
     const document = editorSurface.current?.ownerDocument

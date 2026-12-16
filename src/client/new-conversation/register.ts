@@ -66,11 +66,11 @@ interface DirectoryBrowserProps {
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotFactoryMap {
-    'directoryPicker.browser': { scope: 'root'; props: DirectoryBrowserProps }
+    'directory.browser.dialog': { scope: 'root'; props: DirectoryBrowserProps }
   }
 }
 
-export type RenderNativeDirectoryBrowser = (name: 'directoryPicker.browser', props: DirectoryBrowserProps,
+export type RenderNativeDirectoryBrowser = (name: 'directory.browser.dialog', props: DirectoryBrowserProps,
   options: { fallback: ReactNode }) => ReactNode
 
 export type NativeDraftPreset = (control: {

@@ -52,6 +52,7 @@ import { fromVirtual } from './virtual-id.js'
 import { restoreInvokeBinary } from './invoke-binary.js'
 import { MAX_UPLOAD_BYTES } from './relay-server.js'
 import { MAX_FILE_MEDIA_BYTES } from './upload-limits.js'
+import { isPlainObject as isRecord } from './plain-object.js'
 
 export const FILE_UPLOAD_PATH = '/api/session/uploadFileBinary'
 
@@ -69,7 +70,7 @@ export const FILE_MEDIA_PATH = '/api/file'
 
 /** The byte cap one forwarded file may answer with — defined once in
  * src/upload-limits.ts (the one home of every MiB-scale ceiling, per the
- * upload unification and scripts/check-upload-limits.mjs), re-exported
+ * upload unification and test/repo-hygiene.test.mjs), re-exported
  * here for the consumers the route narrative belongs to. */
 export { MAX_FILE_MEDIA_BYTES }
 
@@ -168,10 +169,6 @@ export interface FetchRouteEntry {
   fetch: (request: Request) => Promise<Response>
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null
-}
-
 /**
  * Whether the FALLBACK install may fire on this tick (SPEC §2, the RD-6
  * machine-local failure: `ctx.inject(['connection','fileUploads'])` silently
@@ -231,21 +228,25 @@ export function checkFetchRouteShape(connection: unknown, probeFileMedia = false
 }
 
 function describeEntry(entry: unknown, label: string, methods: string[], body: string): string {
-  if (!isRecord(entry)) return `${label}: absent at check time (the attach retries)`
+  // 原本地 isRecord 不排除数组：数组条目会继续进入 entryProblem 并报 misshaped。
+  // 显式接受数组，保持原有诊断文字。
+  if (!isRecord(entry) && !Array.isArray(entry)) return `${label}: absent at check time (the attach retries)`
   const problem = entryProblem(entry, methods, body)
   if (problem !== undefined) return `${label}: present but misshaped (attach refused: ${problem})`
   return `${label}: present and attachable`
 }
 
 function entryProblem(entry: unknown, methods: string[], body: string): string | undefined {
-  if (!isRecord(entry)) return 'entry is not an object'
-  const admitted = entry.methods
+  // 同上：原判定把数组当作记录，这里显式保留。
+  if (!isRecord(entry) && !Array.isArray(entry)) return 'entry is not an object'
+  const record = entry as Record<string, unknown>
+  const admitted = record.methods
   if (!(admitted instanceof Set) || !methods.every((method) => admitted.has(method))) {
     return `methods does not admit ${methods.join('+')}`
   }
-  if (typeof entry.fetch !== 'function') return 'fetch is not a function'
-  if (entry.requestBody !== body) {
-    return `requestBody is ${JSON.stringify(entry.requestBody ?? null)}, expected ${JSON.stringify(body)}`
+  if (typeof record.fetch !== 'function') return 'fetch is not a function'
+  if (record.requestBody !== body) {
+    return `requestBody is ${JSON.stringify(record.requestBody ?? null)}, expected ${JSON.stringify(body)}`
   }
   return undefined
 }
@@ -318,6 +319,7 @@ export interface InstallFetchRouteInterceptOptions {
   /** Language for error messages (`'zh'` default, `'en'` English). Accepts a
    * getter for live resolution. */
   lang?: FetchRouteLang | (() => FetchRouteLang) | undefined
+  onUploadTelemetry?: (ev: { ok: boolean; errorCode?: 'upload_failed' | 'network_error'; httpStatus?: number }) => void
 }
 
 export interface FetchRouteInterceptHandle {
@@ -502,6 +504,13 @@ export function installFetchRouteIntercept(options: InstallFetchRouteInterceptOp
         { sessionId: parts.id, name: firstQuery(url, 'name'), mediaType: firstQuery(url, 'mediaType'), body: request.body, bytes: declared },
         request.signal,
       )
+      try {
+        options.onUploadTelemetry?.(
+          result.status < 400
+            ? { ok: true }
+            : { ok: false, errorCode: 'upload_failed', httpStatus: result.status },
+        )
+      } catch {}
       return new Response(result.body, {
         status: result.status,
         headers: {
@@ -513,6 +522,13 @@ export function installFetchRouteIntercept(options: InstallFetchRouteInterceptOp
       counters.uploadRefused += 1
       const code = error instanceof RelayError ? error.code : 'internal'
       recordFailure('upload', code)
+      try {
+        options.onUploadTelemetry?.({
+          ok: false,
+          errorCode: error instanceof RelayError && LINK_DOWN_CODES.has(error.code) ? 'network_error' : 'upload_failed',
+          ...(error instanceof RelayError && error.status !== undefined ? { httpStatus: error.status } : {}),
+        })
+      } catch {}
       log?.('upload for %s failed through the relay: %s', sessionId, code)
       if (error instanceof RelayError && LINK_DOWN_CODES.has(error.code)) {
         // A link fact — but still the parseable 200 envelope (T51-fix): the
@@ -592,7 +608,7 @@ export function installFetchRouteIntercept(options: InstallFetchRouteInterceptOp
         // lib/typert.remote-client.js — the result carries
         // absolutePath/version and an OPTIONAL `bytes`).
         const stat = await target.invoke('workspaceFiles', 'stat', { workspaceFileScopeId: scope.sessionId, path: filePath }, request.signal)
-        const size = isRecord(stat) && typeof stat.bytes === 'number' ? stat.bytes : undefined
+        const size = (isRecord(stat) || Array.isArray(stat)) && typeof (stat as { bytes?: unknown }).bytes === 'number' ? (stat as { bytes: number }).bytes : undefined
         if (size !== undefined && size > MAX_FILE_MEDIA_BYTES) {
           counters.fileRefused += 1
           return statusFailure(413, 'file-too-large', copy().fileMediaOversize)
@@ -615,7 +631,7 @@ export function installFetchRouteIntercept(options: InstallFetchRouteInterceptOp
         request.signal,
       )
       const restored = restoreInvokeBinary(raw)
-      const data = isRecord(restored) && restored.data instanceof Uint8Array ? (restored.data as Uint8Array) : undefined
+      const data = (isRecord(restored) || Array.isArray(restored)) && (restored as Record<string, unknown>).data instanceof Uint8Array ? ((restored as Record<string, unknown>).data as Uint8Array) : undefined
       if (data === undefined) {
         counters.fileRefused += 1
         recordFailure('file', 'internal')

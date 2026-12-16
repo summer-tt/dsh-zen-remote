@@ -8,6 +8,8 @@ import type { RelayGateway } from './relay-server.js'
 import { restoreBusy } from './share-ops.js'
 import type { AgentStatusLike } from './share-ops.js'
 import type { ShareStore } from './share-store.js'
+import type { HostedPwaGuidance } from './hosted-pwa/guidance.js'
+import type { PeerEngineStatus } from './peer/engine.js'
 
 /** Prefix all admin routes live under (one webServer prefix registration). */
 export const ADMIN_ROUTE_PREFIX = '/_dsh/zen-remote/admin'
@@ -154,6 +156,9 @@ export interface AdminHandlerOptions {
   getDshVersion?: () => string
   /** Whether the running DSH host supports remote execution environments (`environmentOption/*`). */
   getRemoteEnvironmentsSupported?: () => boolean | undefined
+  /** Synchronized hosted / gateway-tls PWA diagnostic guidance for peer mode. */
+  getHostedGuidance?: () => HostedPwaGuidance | null
+  getPeerStatus?: () => PeerEngineStatus | undefined
   pluginBridge?: {
     registry: BridgeRegistry
     getConsent: () => Record<string, boolean>
@@ -284,9 +289,26 @@ function testPushPayload(lang: ZenRemoteConfig['lang']): { title: string; body: 
   return { ...(lang === 'en' ? TEST_PUSH_COPY.en : TEST_PUSH_COPY.zh), tag: TEST_PUSH_TAG }
 }
 
+// The browser can see connection counts. Identities, network IDs, endpoints
+// and the roster stay on the local-only peer/status route.
+export function peerOverview({ gatewayState, peers, relayQuotaExhausted }: PeerEngineStatus) {
+  const active = peers.filter(peer => peer.state === 'eligible')
+  // The engine keeps its last paths during reconnect. Direct links can
+  // survive that interval, while relays need an authorized gateway.
+  const relayAvailable = gatewayState === 'authorized' && !relayQuotaExhausted
+  return {
+    gatewayState,
+    peerCount: peers.length,
+    directCount: active.filter(peer => peer.path === 'lan' || peer.path === 'p2p').length,
+    relayCount: relayAvailable ? active.filter(peer => peer.path === 'relay').length : 0,
+    mountedCount: peers.filter(peer => peer.mounted).length,
+  }
+}
+
 async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const viaGateway = req.headers['x-zen-remote-via'] !== undefined
-  const config = publicConfigSnapshot(options.getConfig())
+  const rawConfig = options.getConfig()
+  const config = publicConfigSnapshot(rawConfig)
   let gateway: unknown = null
   let gatewayStatus: number | null = null
   let gatewayReachable = false
@@ -311,6 +333,8 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
     ;(gateway as { pairing?: unknown }).pairing = null
     ;(gateway as { lastForwardedSource?: unknown }).lastForwardedSource = null
     ;(gateway as { lastWebClaim?: unknown }).lastWebClaim = null
+    // The local boot history can contain request paths from other devices.
+    delete (gateway as { pwaDiag?: unknown }).pwaDiag
     const hostedObj = (gateway as { hosted?: unknown }).hosted
     if (hostedObj !== null && typeof hostedObj === 'object') {
       ;(hostedObj as { pendingApprovals?: unknown }).pendingApprovals = []
@@ -318,6 +342,8 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
   }
   const dshVersion = options.getDshVersion?.()
   const remoteEnvironmentsSupported = options.getRemoteEnvironmentsSupported?.()
+  const hostedGuidance = options.getHostedGuidance?.() ?? null
+  const peer = viaGateway && config.values.role === 'peer' ? options.getPeerStatus?.() : undefined
   responseJson(res, 200, {
     ok: true,
     gateway,
@@ -325,8 +351,11 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
     gatewayStatus,
     config,
     viaGateway,
+    ...(!viaGateway ? { ingressMode: rawConfig.values.ingressMode } : {}),
+    ...(peer !== undefined ? { peerOverview: peerOverview(peer) } : {}),
     ...(typeof dshVersion === 'string' && dshVersion !== '' ? { dshVersion } : {}),
     ...(typeof remoteEnvironmentsSupported === 'boolean' ? { remoteEnvironmentsSupported } : {}),
+    ...(hostedGuidance !== null ? { hostedGuidance } : {}),
   })
 }
 

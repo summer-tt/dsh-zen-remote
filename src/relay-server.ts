@@ -53,6 +53,7 @@ import {
 } from './magpie-controls.js'
 import { DRAFT_MODEL_CONTROLS_METHOD, parseDraftControlsAddress, type DraftControlsAddress, type DraftModelControls } from './new-conversation/model-controls.js'
 import type { ShareStore } from './share-store.js'
+import { createDeferredRewindTracker, type DeferredRewindTracker } from './share-ops.js'
 import { ensureServerIdMigrated, readStateFile, STATE_FILE_NAME, writeStateFile } from './state-store.js'
 import { decideHttpRoute, decideInvoke, decideStream, decideUploadQuery, parseEventResultBody } from './relay-access.js'
 import { isEndpointMissingError } from './catalog-compat.js'
@@ -88,6 +89,7 @@ import { IF_VERSION_HEADER } from './preview-cache.js'
 import { MAX_INVOKE_BODY_BYTES, MAX_UPLOAD_BYTES } from './upload-limits.js'
 import type { NormalizedAdapter, AdapterVerdict } from './plugin-adapter-core.js'
 import { matchAdapterRoute, adapterTailShapeViolation, locateAdapterIds, adapterOwnsRegistryEntry, AdapterMultiValueQueryError } from './plugin-adapter-core.js'
+import { isPlainObject } from './plain-object.js'
 
 /** Relay-only preset catalog for composing a new remote session. */
 export const DRAFT_AGENT_PRESETS_METHOD = 'draftAgentPresets'
@@ -281,6 +283,9 @@ export interface RelayHandlerOptions {
   listDraftSkillCandidates?: ListDraftSkillCandidates
   /** Ancestor lookup for subagent reachability; defaults to "no parent". */
   parentOf?: (id: string) => string | undefined
+  /** Shared coordinator pausing `onSessionCreated` while relay `rewind/rewind` awaits. */
+  deferredRewinds?: DeferredRewindTracker
+  hasRewind?: () => boolean
   /** Live volatile toggle authorizing paired remote clients to inspect and
    * select this host's remote execution environments (`environmentOption/*`).
    * Defaults to `false` (off). */
@@ -865,10 +870,6 @@ function pumpUploadBody(
   }
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function isEventId(value: unknown): value is string {
   return typeof value === 'string' && value !== ''
 }
@@ -1253,6 +1254,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
   const drainDeadlineMs = options.drainDeadlineMs ?? DRAIN_DEADLINE_MS
   const drainSlackBytes = options.drainSlackBytes ?? DRAIN_SLACK_BYTES
   const parentOf = options.parentOf ?? (() => undefined)
+  const deferredRewinds = options.deferredRewinds ?? createDeferredRewindTracker()
   const compressFrame = options.compressFrame ?? ((input: Buffer) => gzipAsync(input, { level: 1 }))
   const isAccessible = (sessionId: string): boolean => store.isAccessible(sessionId, parentOf)
   const asyncCompact = createAsyncCompact((agentId, signal) => gateway.invoke(withPeer({
@@ -1834,6 +1836,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       }
       res.on('close', onClientGone)
       if (res.destroyed) onClientGone()
+      let unsharedDuringRewind: Set<string> | undefined
       try {
         if (conversationSearch !== undefined) {
           if (hangUp.signal.aborted) return
@@ -2079,7 +2082,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             return
           }
         }
-        if (namespace === 'environmentOption') {
+        if (namespace === 'environmentOption' || namespace === 'execHostOption') {
           if (options.getAllowRemoteEnvironments?.() !== true) {
             responseJson(res, 403, { ok: false, error: { code: 'forbidden-method' } })
             return
@@ -2177,6 +2180,28 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             if (!isEndpointMissingError(error)) throw error
             value = await gateway.invoke({ ...invocation, ...alt })
           }
+        } else if (namespace === 'rewind' && method === 'rewind') {
+          if (options.hasRewind?.() === false) {
+            responseJson(res, 200, { ok: false, error: { code: 'gateway/invocation-unavailable' } })
+            return
+          }
+          const rewindSourceId =
+            isPlainObject(args) && isPlainObject(args.request) && typeof args.request.sessionId === 'string'
+              ? args.request.sessionId
+              : ''
+          const releaseRewind = deferredRewinds.acquire(rewindSourceId)
+          const unshared = new Set<string>()
+          unsharedDuringRewind = unshared
+          const unsubRewind = store.subscribe((ev) => {
+            if (ev.type === 'unshared') unshared.add(ev.sessionId)
+            else if (ev.type === 'shared') unshared.delete(ev.sessionId)
+          })
+          try {
+            value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+          } finally {
+            unsubRewind()
+            releaseRewind()
+          }
         } else {
           value = await (readAttestedPage === undefined ? gateway.invoke(invocation) : readAttestedPage(hangUp.signal))
           // A cold Session has no live version. Keep the same pending read and
@@ -2197,6 +2222,28 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         ) {
           const created = isPlainObject(value) && typeof value.sessionId === 'string' ? value.sessionId : undefined
           if (created !== undefined) store.share(created)
+        } else if (namespace === 'rewind' && method === 'rewind') {
+          if (!decideInvoke(namespace, method, args, isAccessible).allow) {
+            responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+            return
+          }
+          const created =
+            isPlainObject(value) && typeof value.newSessionId === 'string' && value.newSessionId !== ''
+              ? value.newSessionId
+              : undefined
+          if (created === undefined) {
+            await responseCompressedJson(req, res, 200, { ok: false, error: { code: 'gateway/internal' } })
+            return
+          }
+          if (unsharedDuringRewind?.has(created)) {
+            responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+            return
+          }
+          store.share(created)
+          if (!isAccessible(created)) {
+            responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+            return
+          }
         }
         const travels =
           decision.filter === 'session-list'
@@ -2247,6 +2294,31 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         const wire = isBinaryMethod ? markInvokeBinary(travels) : travels
         await responseCompressedJson(req, res, 200, { ok: true, value: wire }, authorizeHistoryPage)
       } catch (error) {
+        if (namespace === 'rewind' && method === 'rewind') {
+          if (!decideInvoke(namespace, method, args, isAccessible).allow) {
+            responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+            return
+          }
+          const env = errorEnvelopeOf(error)
+          if (env.error.code === 'session/workspace-attach-failed') {
+            const partialChild =
+              isPlainObject(env.error.details) &&
+              typeof env.error.details.sessionId === 'string' &&
+              env.error.details.sessionId !== ''
+                ? env.error.details.sessionId
+                : undefined
+            if (partialChild !== undefined && unsharedDuringRewind?.has(partialChild)) {
+              responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+              return
+            }
+            if (partialChild === undefined || !isAccessible(partialChild)) {
+              await responseCompressedJson(req, res, 200, { ok: false, error: { code: 'gateway/internal' } })
+              return
+            }
+          }
+          await responseCompressedJson(req, res, 200, env)
+          return
+        }
         // The gateway's own failures (unknown namespace, absent service) are
         // business answers, not transport errors: they ride a 200 envelope
         // like every other result, with the gateway's string code preserved.

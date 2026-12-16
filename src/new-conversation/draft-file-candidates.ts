@@ -1,3 +1,4 @@
+import { isPlainObject as isRecord } from '../plain-object.js'
 import { isDraftPermissionName, type DraftPermissionPolicy } from './draft-permissions.js'
 import { lstat, realpath } from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -51,10 +52,6 @@ interface FileSearch {
 
 export function draftFileCandidatesUnsupported(cause?: unknown): NewConversationError {
   return new NewConversationError(409, 'draft-file-candidates-unsupported', 'The selected Host does not support draft file candidates', { cause })
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function isWorkspaceRelative(path: string): boolean {

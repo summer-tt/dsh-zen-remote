@@ -1,4 +1,4 @@
-import type { ClientContext, JobsLike, SessionId, WorkspaceId } from './compat/types.ts'
+import type { ClientContext, ConnectionLike, ConnectionStateLike, JobsLike, SessionId, WorkspaceId } from './compat/types.ts'
 import { mountNewConversation } from './new-conversation-wiring.tsx'
 import { isDesktopShell, usesNativeDesktopUi } from './compat/desktop.ts'
 import { MobileNavToggle } from './MobileNavToggle.tsx'
@@ -45,6 +45,7 @@ import { RemoteComposerBanner } from './RemoteComposerBanner.tsx'
 import { registerRemoteStatusUi } from './remote-status-register.ts'
 import { mountCurrentSessionReporter } from './current-session-report.ts'
 import { startSessionSync } from './session-sync.ts'
+import { isPwaGatewayContext } from './pwa-install-guide.ts'
 import { mountRemoteDropGuard } from './effects/remote-drop.ts'
 import { mountRemoteGroupExpansionKeeper } from './remote-group-expansion.ts'
 import { installRemoteApiFetch } from './remote-fetch.ts'
@@ -56,6 +57,8 @@ import { mountLegacyGatewayUpgradePrompt } from './effects/legacy-gateway-prompt
 import { DeliverableDownload, DocumentDownload } from './RemoteFileDownload.tsx'
 import { createSaveRemoteFile } from './remote-file-save.ts'
 import { registerAsyncCompact } from './async-compact.ts'
+import { DESKTOP_ONBOARDING_CSS, DesktopOnboardingPill } from './DesktopOnboardingPill.tsx'
+import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -111,6 +114,25 @@ function activityInject(ctx: ClientContext) {
   }
 }
 
+const NO_CONNECTION_SOURCE = {
+  getSnapshot: (): ConnectionStateLike | undefined => undefined,
+  subscribe: (): (() => void) => () => {},
+}
+
+function connectionInject(ctx: ClientContext) {
+  const conn = ctx.get('connection') as ConnectionLike | undefined
+  return {
+    hooks: {
+      connectionState: conn === undefined ? NO_CONNECTION_SOURCE : conn.state,
+    },
+    reconnectHost: () => {
+      const live = ctx.get('connection') as ConnectionLike | undefined
+      if (live !== undefined && typeof live.reconnect === 'function') live.reconnect()
+      else if (typeof window !== 'undefined' && typeof window.location?.reload === 'function') window.location.reload()
+    },
+  }
+}
+
 /**
  * Mobile-adaptive shell, browser half: injects the mobile stylesheet, then
  * contributes the directory toggle to the session header and the backdrop +
@@ -120,7 +142,7 @@ function activityInject(ctx: ClientContext) {
 export function apply(ctx: ClientContext): void {
   const nativeDesktopUi = usesNativeDesktopUi()
   let openNewConversation: ReturnType<typeof mountNewConversation>
-  ctx.inject(['uiWorkspace', 'remote', 'remote.session', 'remote.agentPresets'], (scope: ClientContext) => {
+  ctx.inject(['uiWorkspace', 'remote', 'remote.models', 'remote.agentPresets'], (scope: ClientContext) => {
     openNewConversation = mountNewConversation(scope, nativeDesktopUi)
     scope.effect(() => () => { openNewConversation = undefined })
   })
@@ -162,7 +184,10 @@ export function apply(ctx: ClientContext): void {
   // 会话」在值变化时 POST 给后台路由。同样在桌面门之前挂载：client 角色
   // 的桌面端 App 正是远程会话所在；只在探测出的子客户端角色下运行，主
   // 服务端的页面探测一次后就静默。
-  mountCurrentSessionReporter(ctx)
+  // Both management endpoints reject requests through the gateway, including
+  // auto-detected phones that have no data-lan-device attribute.
+  const viaGateway = typeof window !== 'undefined' && isPwaGatewayContext(window)
+  if (!viaGateway) mountCurrentSessionReporter(ctx)
   ctx.effect(() => startSessionSync(ctx.sessions), 'dsh-zen-remote: foreground session sync')
   // 远程会话拖拽附件（RD-2）：document 级 capture 阶段的 drop 拦截。桌面端
   // 的同机零拷贝会把拖入的文件变成 `@本机绝对路径` chip，远程会话里服务端
@@ -215,7 +240,7 @@ export function apply(ctx: ClientContext): void {
   // 内的子客户端 / 节点端同样生效；新建会话选工作区菜单（role="menu"）
   // 不受影响，仍可见全部工作区。
   installRemoteWorkspaceVisibility(ctx)
-  mountLegacyGatewayUpgradePrompt(ctx)
+  if (!viaGateway) mountLegacyGatewayUpgradePrompt(ctx)
 
   // 2.2.6 远程会话产物下载：子客户端最常见的诉求是「把服务端工作区里刚产出的
   // 文件拿到本机」。DSH 官方的产物卡片只有预览，打开类动作（present.open /
@@ -252,6 +277,44 @@ export function apply(ctx: ClientContext): void {
     ),
   )
 
+  if (!viaGateway) {
+    ctx.effect(() => {
+      const tag = document.createElement('style')
+      tag.dataset.plugin = 'dsh-zen-remote-desktop-onboarding'
+      tag.textContent = DESKTOP_ONBOARDING_CSS
+      document.head.appendChild(tag)
+      return () => {
+        tag.remove()
+      }
+    }, 'dsh-zen-remote: desktop onboarding css')
+    ctx.slots.inject('sidebar.footer.action', () =>
+      ctx.slots.register(
+        {
+          name: 'sidebar.footer.action',
+          id: 'zr-desktop-onboarding',
+          order: 1,
+          locale: NS,
+          inject: () => ({
+            openPluginsPanel: () => {
+              try {
+                ctx.layout.selectPanel('plugins' as MainPanelId)
+              } catch {
+              }
+            },
+          }),
+        },
+        DesktopOnboardingPill,
+      ),
+    )
+  }
+
+  // Desktop gate (DSH 0.1.7): the official Electron shell can be dragged
+  // down to ~520px wide, where every width-based gate would flip the phone
+  // shell on inside the desktop app. Inside that shell this plugin is a
+  // complete no-op — no stylesheet, no effects, no slot entries, which is
+  // bit-for-bit "not installed" and also retires the desktop-fold knobs
+  // there (they exist for narrow desktop *browsers*, which never carry the
+  // dshDesktop bridge). See compat/desktop.ts for the marker's provenance.
   if (isDesktopShell()) return
   // Desktop browsers keep DSH chrome and can still opt into turn folding.
   installTurnFold(ctx, nativeDesktopUi)
@@ -453,6 +516,7 @@ export function apply(ctx: ClientContext): void {
     locale: NS,
     store: nav,
     inject: () => ({
+      ...connectionInject(ctx),
       // Same uiWorkspace.openSession binding as the session-info sheet above.
       openSession: (id: SessionId) => {
         const ui = ctx.get('uiWorkspace') as UiWorkspaceLike | undefined

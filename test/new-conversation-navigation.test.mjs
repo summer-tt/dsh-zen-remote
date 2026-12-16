@@ -31,12 +31,12 @@ function observable(initial) {
 const wrapped = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
 const entry = '__modules["client/index.js"](__localRequire, module, module.exports);'
 assert.ok(wrapped.includes(entry))
-const wiring = wrapped.replace(entry, 'module.exports = { ...__localRequire("./client/new-conversation-wiring.js"), ...__localRequire("./client/new-conversation/NewConversationPanel.js"), ...__localRequire("./client/new-conversation/DraftPermissionPicker.js") };')
+const wiring = wrapped.replace(entry, 'module.exports = { ...__localRequire("./client/new-conversation-wiring.js"), ...__localRequire("./client/new-conversation/NewConversationPanel.js"), ...__localRequire("./client/new-conversation/DraftPermissionPicker.js"), ...__localRequire("./client/new-conversation/NativeRemoteWorkspaceDialog.js") };')
 
 async function bench(t, {
   legacy = false, permissionOptions = [], defaultPreset, noWorkspace = false, oldHost = false, secondary = false,
   nativeDesktopUi = false, desktop = true, preference, legacyLastHost = HOST, hostsGate, skipOpen = false,
-  remoteWorkspaces = async () => [], localInput,
+  remoteWorkspaces = async () => [], localInput, remote, catalogRequests = [],
 } = {}) {
   const posts = []
   const lookups = []
@@ -101,7 +101,7 @@ async function bench(t, {
     effect(register) { effects.push(register()) },
     provide() { return () => {} },
     inject() {},
-    get: name => name === 'uiWorkspace' ? workspace : name === 'uiSession' ? { current: { value: mainSession === undefined ? undefined : { key: mainSession } } } : undefined,
+    get: name => name === 'remote' ? remote : name === 'uiWorkspace' ? workspace : name === 'uiSession' ? { current: { value: mainSession === undefined ? undefined : { key: mainSession } } } : undefined,
   }
   let timerId = 0
   const timeout = (callback) => { timers.set(++timerId, callback); return timerId }
@@ -110,7 +110,7 @@ async function bench(t, {
     ...(desktop ? { dshDesktop: { isSecondaryWindow: secondary } } : {}),
     __ModuleLoader__: { load({ factory }) {
       const element = (type, props) => ({ type, props })
-      components = api = factory(() => ({ createElement: element, jsx: element, jsxs: element, useState: value => [value, () => {}], useEffect() {} }))
+      components = api = factory(() => ({ createElement: element, jsx: element, jsxs: element, useState: value => [value, () => {}], useRef: current => ({ current }), useCallback: fn => fn, useEffect() {} }))
     } },
     setInterval: () => 1,
     clearInterval() {},
@@ -145,7 +145,7 @@ async function bench(t, {
         return { json: () => receipt.promise }
       }
       if (body.operation === 'workspaces') return response(await remoteWorkspaces(body.hostId, init.signal))
-      if (body.operation === 'modelCatalog') return response(catalog)
+      if (body.operation === 'modelCatalog') { catalogRequests.push(body.hostId); return response(catalog) }
       if (body.operation === 'agentPresets') return response({ presets: [] })
       throw new Error(`Unexpected fixture request: ${url}`)
     },
@@ -167,6 +167,7 @@ async function bench(t, {
   return {
     list, workspaces, storage, posts, opens, starts, panels, openDraft, view, actions, generation, lookups, target,
     permissionPicker: props => components.DraftPermissionPicker(props),
+    workspaceDialog: props => components.NativeRemoteWorkspaceDialog(props),
     setMain(id) { mainSession = id; list.set({ ...list.getSnapshot() }) },
     renderTarget(id, renderWorkspace, renderNativeTarget) {
       return components.NativeDraftTarget({ useView: select => select(view.getSnapshot()), useActive: select => select(active.getSnapshot()),
@@ -813,4 +814,56 @@ test('a preference naming a Host without a workspace record stays unselected wha
   await tick()
   assert.equal(b.target().workspaceId, undefined, 'no stored record for the Host means nothing to restore; the first listed workspace is not chosen in its place')
   assert.equal(b.view.getSnapshot().workspaces.length, 2, 'the picker still offers the Host\'s workspaces for a manual choice')
+})
+
+
+test('rc.2 draft reads models.catalog for local choices and requests a remote catalog by Host ID', async t => {
+  let localReads = 0
+  const catalogRequests = []
+  const local = { provider: 'local-provider', model: 'local-model' }
+  const remote = { models: { async catalog() {
+    localReads++
+    return { ok: true, value: { default: local, groups: [{ id: local.provider, models: [{ id: local.model }] }] } }
+  } } }
+  const b = await bench(t, { nativeDesktopUi: true, desktop: false, skipOpen: true, legacyLastHost: 'local', remote, catalogRequests })
+  b.seed([ROW('local', 'lws', 'Local'), ROW(HOST, WORKSPACE, 'remote')])
+  assert.equal(b.nativeOpen(), true)
+  await tick()
+  assert.ok(localReads > 0)
+  assert.deepEqual(catalogRequests, [])
+  assert.deepEqual(b.view.getSnapshot().selection, local)
+  const reads = localReads
+  b.openDraft(HOST)
+  await tick()
+  assert.deepEqual([...new Set(catalogRequests)], [HOST])
+  assert.equal(localReads, reads)
+  assert.deepEqual(b.view.getSnapshot().selection, MODEL)
+})
+
+test('rc.2 remote workspace uses the directory.browser.dialog Factory and its supplied actions', async t => {
+  const b = await bench(t, { skipOpen: true })
+  const signal = new AbortController().signal
+  const calls = []
+  let props
+  b.workspaceDialog({
+    host: HOST, zh: false, available: true, onClose: () => calls.push('closed'),
+    actions: {
+      async list(path, abort) { calls.push(['list', path, abort]) },
+      async createDirectory(path, name) { calls.push(['create', path, name]) },
+      async add(path) { calls.push(['add', path]) },
+    },
+    renderFactorySlot(name, input, options) {
+      assert.equal(name, 'directory.browser.dialog')
+      props = input
+      assert.ok(options.fallback)
+    },
+  })
+  assert.equal(props.open, true)
+  assert.equal(props.busy, false)
+  await props.listDirectory('/remote', signal)
+  await props.createDirectory('/remote', 'new')
+  props.onOpen('/remote/new')
+  props.onOpen('/remote/duplicate')
+  await tick()
+  assert.deepEqual(calls, [['list', '/remote', signal], ['create', '/remote', 'new'], ['add', '/remote/new'], 'closed'])
 })

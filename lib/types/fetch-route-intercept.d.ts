@@ -60,7 +60,7 @@ export declare const SESSION_EXPORT_PATH = "/api/session.export";
 export declare const FILE_MEDIA_PATH = "/api/file";
 /** The byte cap one forwarded file may answer with — defined once in
  * src/upload-limits.ts (the one home of every MiB-scale ceiling, per the
- * upload unification and scripts/check-upload-limits.mjs), re-exported
+ * upload unification and test/repo-hygiene.test.mjs), re-exported
  * here for the consumers the route narrative belongs to. */
 export { MAX_FILE_MEDIA_BYTES };
 export type FetchRouteLang = 'zh' | 'en';
@@ -184,6 +184,11 @@ export interface InstallFetchRouteInterceptOptions {
     /** Language for error messages (`'zh'` default, `'en'` English). Accepts a
      * getter for live resolution. */
     lang?: FetchRouteLang | (() => FetchRouteLang) | undefined;
+    onUploadTelemetry?: (ev: {
+        ok: boolean;
+        errorCode?: 'upload_failed' | 'network_error';
+        httpStatus?: number;
+    }) => void;
 }
 export interface FetchRouteInterceptHandle {
     /** Restore every attached entry — each ONLY while it still holds our

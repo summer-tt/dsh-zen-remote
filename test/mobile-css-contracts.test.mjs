@@ -11,13 +11,14 @@ import { HOME_CSS } from '../src/client/styles/home.css.ts'
 import { INFO_CSS } from '../src/client/styles/info.css.ts'
 import { LAYOUT_CSS } from '../src/client/styles/layout.css.ts'
 import { MISC_CSS } from '../src/client/styles/misc.css.ts'
+import { MOBILE_CSS } from '../src/client/styles/index.ts'
 import { en, zh } from '../src/client/locales.ts'
 
 const ruleBody = (css, selector, label) => {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const match = new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`).exec(css)
   assert.ok(match, `${label}: rule \`${selector}\` is gone`)
-  return match[1]
+  return match[1].replace(/\/\*[\s\S]*?\*\//g, '')
 }
 
 test('tablet safe-area: >=1024px standalone rule and ungated :root variables', () => {
@@ -49,19 +50,50 @@ test('iOS status-bar cap and sticky opaque top bars on phone', () => {
   assert.match(capRule, /background:\s*var\(--dsw-alias-bg-base,\s*#ffffff\);/)
   assert.match(capRule, /pointer-events:\s*none;/)
   const capZ = Number(/z-index:\s*(\d+)/.exec(capRule)?.[1])
-  assert.ok(Number.isFinite(capZ) && capZ > 30, 'status-bar-cap must stack above [data-mobile-nav="home"] (z-index: 30)')
 
-  const headerRule = ruleBody(phoneBlock, '[data-phase] header', 'HEADER_CSS phone header')
+  const headerRule = ruleBody(phoneBlock, '[data-slot="conversation.header"] header', 'HEADER_CSS phone header')
   assert.match(headerRule, /position:\s*sticky;/)
-  assert.match(headerRule, /top:\s*var\(--mnav-sat\);/)
+  // The host's overflow-hidden conversation begins at the frame's padded edge.
+  const frame = ruleBody(LAYOUT_CSS, '[data-mobile-nav="frame"]', 'LAYOUT_CSS frame')
+  assert.match(frame, /padding-top:\s*var\(--mnav-sat\)/)
+  assert.match(headerRule, /top:\s*0;/)
   assert.match(headerRule, /background:\s*var\(--dsw-alias-bg-base,\s*#ffffff\);/)
 
   const homePhoneStart = HOME_CSS.indexOf('@media (max-width: 767px)')
   assert.ok(homePhoneStart > 0)
+  // rc.3 let the previous session show through the top of the list.
+  // Check against the installed host when the DSH dependency is updated.
+  const appFrame = fs.readFileSync(new URL('../node_modules/@deepseek-ai/dsh-client-ui-layout/src/client/AppFrame.module.css', import.meta.url), 'utf8')
+  const overlay = ruleBody(appFrame, '.overlayLayer', 'DSH AppFrame')
+  const home = ruleBody(HOME_CSS.slice(homePhoneStart), '[data-mobile-nav="home"]', 'HOME_CSS phone')
+  const overlayZ = Number(/z-index:\s*(\d+)/.exec(overlay)?.[1])
+  const homeZ = Number(/z-index:\s*(\d+)/.exec(home)?.[1])
+  assert.ok(overlayZ < homeZ && homeZ < capZ,
+    `Check the top strip in AppFrame and keep overlayLayer (${overlayZ}) < home (${homeZ}) < status-bar-cap (${capZ})`)
+
   const homeTopRule = ruleBody(HOME_CSS.slice(homePhoneStart), '[data-mobile-nav="home-top"]', 'HOME_CSS phone home-top')
   assert.match(homeTopRule, /position:\s*sticky;/)
   assert.match(homeTopRule, /top:\s*var\(--mnav-sat\);/)
   assert.match(homeTopRule, /background:\s*var\(--dsw-alias-bg-base,\s*#ffffff\);/)
+})
+
+test('standalone phone keeps an opaque sample at the top even with zero safe-area inset', () => {
+  const phone = HEADER_CSS.slice(HEADER_CSS.indexOf('@media (max-width: 767px)'))
+  const standalone = /@media\s*\(display-mode:\s*standalone\)\s*\{\s*\[data-mobile-nav="status-bar-cap"\]\s*\{([^}]+)\}/.exec(phone)
+  assert.ok(standalone, 'zero-inset standalone needs a nonempty fixed backing above the shell overlay')
+  const height = Number(/min-height:\s*(\d+)px/.exec(standalone[1])?.[1])
+  assert.ok(height >= 6 && height <= 8, 'cover WebKit’s 4–6px sample without covering the title')
+})
+
+test('the message fade belongs to the active session header', () => {
+  const fade = ruleBody(HEADER_CSS, '[data-mobile-view="session"] [data-phase="active"] [data-slot="conversation.header"] header:not([class$="_headerBlank"])::after', 'active session fade')
+  assert.match(fade, /content:\s*['"]{2}/)
+  assert.match(fade, /position:\s*absolute/)
+  assert.match(fade, /height:\s*20px\b/)
+  assert.match(fade, /bottom:\s*auto/)
+  assert.match(fade, /top:\s*100%/)
+  assert.match(fade, /background:\s*linear-gradient\(/)
+  assert.match(fade, /pointer-events:\s*none/)
 })
 
 test('composer bar bottom clearance in phone browser and standalone PWA', () => {
@@ -82,7 +114,7 @@ test('info-sheet stacking promotion and UI-1 turn-tail clock + info-card stat ke
   const HOST_COMPOSER_SEAT = 7
   const HOST_SCROLL_TO_BOTTOM = 8
 
-  const promotion = /\[data-phase\]\s*header:has\(\[data-mobile-nav="info-layer"\]\)\s*\{([^}]*)\}/.exec(INFO_CSS)
+  const promotion = /\[data-slot="conversation\.header"\]\s*header:has\(\[data-mobile-nav="info-layer"\]\)\s*\{([^}]*)\}/.exec(INFO_CSS)
   assert.ok(promotion, 'header-promotion rule missing in INFO_CSS')
   const z = Number(/z-index:\s*(\d+)/.exec(promotion[1])?.[1])
   assert.ok(Number.isFinite(z) && z > HOST_SCROLL_TO_BOTTOM && z > HOST_COMPOSER_SEAT)
@@ -244,6 +276,19 @@ test('phone hides floating better-sidebar dock-fallback and bottom-toggle button
   assert.match(dockRule[1], /display:\s*none\s*!important;/)
 })
 
+test('mobile PWA hides only the inspector launcher in the shell overlay', () => {
+  // rc.1 renders an empty data-slot-item. The plugin name and button class survive locale changes.
+  const phoneStart = MISC_CSS.indexOf('@media (max-width: 767px)')
+  assert.ok(phoneStart > 0)
+  const launcher = ruleBody(
+    MISC_CSS.slice(0, phoneStart),
+    'html:has(link[rel="manifest"]) [data-slot="shell.overlay"] [data-plugin="@deepseek-ai/dsh-experimental-inspector"] button[class$="_launcher"]',
+    'MISC_CSS <=1023px PWA inspector launcher',
+  )
+  assert.match(launcher, /display:\s*none\s*!important;/)
+  assert.doesNotMatch(MISC_CSS.slice(phoneStart), /dsh-experimental-inspector/)
+})
+
 test('alpha.4 cleanup: dead textarea rules removed; RecoveryCard, SessionPanelToggle, and phone Hero chips handled', () => {
   assert.doesNotMatch(LAYOUT_CSS, /:has\(textarea|textarea:placeholder-shown/)
   assert.doesNotMatch(MISC_CSS, /:has\(textarea|textarea:placeholder-shown/)
@@ -279,7 +324,7 @@ test('alpha.4 cleanup: dead textarea rules removed; RecoveryCard, SessionPanelTo
   assert.doesNotMatch(HEADER_CSS.slice(0, headerPhoneStart), /data-session-panel-toggle/)
   const phoneToggle = ruleBody(
     HEADER_CSS.slice(headerPhoneStart),
-    '[data-phase] header [data-session-panel-toggle]',
+    '[data-slot="conversation.header"] header [data-session-panel-toggle]',
     'HEADER_CSS phone SessionPanelToggle',
   )
   assert.match(phoneToggle, /display:\s*none\s*!important;/)
@@ -287,7 +332,7 @@ test('alpha.4 cleanup: dead textarea rules removed; RecoveryCard, SessionPanelTo
   // Tablet hides only the redundant .title inside SessionPanelToggle (icon + count stay visible).
   const tabletToggleTitle = ruleBody(
     tabletMiscBlock,
-    '[data-phase] header [data-session-panel-toggle] :is([class*="_title_"], [class$="_title"], [class*="_title "])',
+    '[data-slot="conversation.header"] header [data-session-panel-toggle] :is([class*="_title_"], [class$="_title"], [class*="_title "])',
     'MISC_CSS tablet SessionPanelToggle title',
   )
   assert.match(tabletToggleTitle, /display:\s*none\s*!important;/)
@@ -307,10 +352,312 @@ test('alpha.4 cleanup: dead textarea rules removed; RecoveryCard, SessionPanelTo
   )
   assert.match(heroOpts, /flex-wrap:\s*wrap\s*!important;/)
 
-  const envBtn = ruleBody(
-    phoneMiscBlock,
-    '[data-phase="hero"] [data-environment] button',
-    'MISC_CSS phone environment button',
+  const envBtnMatch = /\[data-phase="hero"\] \[data-environment\] button,\s*\[data-phase="hero"\] \[data-exec-host\] button\s*\{([^}]*)\}/.exec(phoneMiscBlock)
+  assert.ok(envBtnMatch, 'MISC_CSS phone: combined [data-environment]/[data-exec-host] button rule is missing')
+  assert.match(envBtnMatch[1], /max-width:\s*min\(220px,\s*100%\)\s*!important;/)
+
+  // 0.3.0-alpha.1: Hero [data-exec-host] and tablet .md-table-wide horizontal scroll.
+  assert.match(phoneMiscBlock, /\[data-phase="hero"\] \[data-exec-host\] button\[data-selected\]/)
+  const tabletWideTable = ruleBody(tabletMiscBlock, '[data-phase] .md-table-wide table', 'MISC_CSS tablet wide table')
+  assert.match(tabletWideTable, /width:\s*max-content\s*!important;/)
+  assert.match(tabletWideTable, /max-width:\s*max-content\s*!important;/)
+  const tabletWideCells = ruleBody(tabletMiscBlock, '[data-phase] .md-table-wide th,\n  [data-phase] .md-table-wide td', 'MISC_CSS tablet wide cells')
+  assert.match(tabletWideCells, /max-width:\s*min\(30vw,\s*320px\)\s*!important;/)
+  assert.match(tabletWideCells, /min-width:\s*100px\s*!important;/)
+  assert.doesNotMatch(phoneMiscBlock, /\.md-table-wide/)
+  assert.doesNotMatch(MISC_CSS.slice(desktopStart), /\.md-table-wide/)
+})
+
+test('settings wrap the label without stretching switches, action buttons or device grids', () => {
+  // RC.1 puts the 36px switch directly in the last slot. Its thumb only travels 16px.
+  assert.doesNotMatch(COMPAT_CSS, /\[class\$="_row"\]\s*>\s*:last-child[^{]*\{[^}]*\swidth:\s*100%/)
+  const settings = '[data-shortcut-modal="settings"]'
+  const row = `${settings} [class$="_section"] :not(li)[class$="_row"]`
+  const body = ruleBody(COMPAT_CSS, row, 'settings row')
+  assert.match(body, /flex-wrap:\s*wrap/)
+  assert.doesNotMatch(body, /flex-direction:\s*column|align-items:\s*stretch/)
+  assert.doesNotMatch(COMPAT_CSS, /\[class\$="_section"\]\s+\[class\$="_row"\]/)
+
+  const themes = ruleBody(LAYOUT_CSS, `${settings} [class$="_cubeRow"]`, 'settings appearance')
+  assert.match(themes, /grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/)
+  // The selected tab appends a second CSS module class after _navCell.
+  assert.match(COMPAT_CSS, /\[class\*="_navCell "\][^{]*\{[^}]*min-width:\s*0/)
+  const header = ruleBody(COMPAT_CSS, `${settings} > [class$="_header"]`, 'settings toolbar')
+  assert.match(header, /justify-content:\s*flex-end/)
+})
+
+test('phone home list avoids mass content-visibility and idle will-change GPU layers while resting transform: none', () => {
+  const phoneStart = HOME_CSS.indexOf('@media (max-width: 767px)')
+  assert.ok(phoneStart > 0)
+  const phoneBlock = HOME_CSS.slice(phoneStart)
+
+  const homeRule = ruleBody(phoneBlock, '[data-mobile-nav="home"]', 'HOME_CSS phone home')
+  assert.match(homeRule, /transform:\s*none;/)
+  assert.doesNotMatch(homeRule, /transform:\s*translateX\(0\)/)
+
+  const swipeRule = ruleBody(phoneBlock, '[data-mobile-nav="home-swipe"]', 'HOME_CSS phone home-swipe')
+  assert.doesNotMatch(swipeRule, /content-visibility:\s*auto/)
+  assert.doesNotMatch(swipeRule, /contain-intrinsic-size:/)
+
+  const swipeCardRule = ruleBody(phoneBlock, '[data-mobile-nav="home-swipe-card"]', 'HOME_CSS phone home-swipe-card')
+  assert.doesNotMatch(swipeCardRule, /will-change:\s*transform/)
+
+  const archiveRule = ruleBody(phoneBlock, '[data-mobile-nav="home-archive"]', 'HOME_CSS phone home-archive')
+  assert.doesNotMatch(archiveRule, /will-change:\s*transform/)
+  assert.match(archiveRule, /visibility:\s*hidden;/)
+  assert.match(archiveRule, /transform:\s*translateX\(88px\);/)
+
+  assert.match(
+    phoneBlock,
+    /\[data-mobile-nav="home-swipe"\]\[data-swiping="1"\] \[data-mobile-nav="home-swipe-card"\],\s*\[data-mobile-nav="home-swipe"\]\[data-swiping="1"\] \[data-mobile-nav="home-archive"\]\s*\{\s*will-change:\s*transform;\s*\}/,
   )
-  assert.match(envBtn, /max-width:\s*min\(220px,\s*100%\)\s*!important;/)
+  assert.match(
+    phoneBlock,
+    /\[data-mobile-nav="home-swipe"\]\[data-swiping="1"\] \[data-mobile-nav="home-archive"\]\s*\{\s*visibility:\s*visible;\s*\}/,
+  )
+})
+
+test('KMN-17 dsh-better-sidebar mobile settings & popups polish keeps desktop (>=1024px) untouched', () => {
+  const marker = 'dsh-better-sidebar: mobile settings & popups polish (KMN-17)'
+  const start = COMPAT_CSS.indexOf(marker)
+  assert.ok(start > 0, 'KMN-17 compat CSS section is missing')
+  const nextDivider = COMPAT_CSS.indexOf('/* ---------- ', start)
+  const section = nextDivider === -1 ? COMPAT_CSS.slice(start) : COMPAT_CSS.slice(start, nextDivider)
+
+  // Verify the entire section sits inside the @media (max-width: 1023px) envelope opened in LAYOUT_CSS and closed in MISC_CSS.
+  const openMobileIdx = MOBILE_CSS.indexOf('@media (max-width: 1023px) {')
+  const sectionInMobileIdx = MOBILE_CSS.indexOf(marker)
+  const closeMobileIdx = MOBILE_CSS.indexOf(MISC_CSS) + MISC_CSS.indexOf('\n}')
+  assert.ok(openMobileIdx >= 0 && openMobileIdx < sectionInMobileIdx && sectionInMobileIdx < closeMobileIdx,
+    'KMN-17 rules must live inside the @media (max-width: 1023px) envelope')
+  let braceDepth = 0
+  for (const ch of MOBILE_CSS.slice(openMobileIdx, sectionInMobileIdx)) {
+    if (ch === '{') braceDepth += 1
+    else if (ch === '}') braceDepth -= 1
+  }
+  assert.equal(braceDepth, 1, 'KMN-17 section must sit at depth 1 inside @media (max-width: 1023px)')
+  const desktopIdx = MOBILE_CSS.indexOf('@media (min-width: 1024px)')
+  assert.ok(desktopIdx > sectionInMobileIdx)
+  assert.doesNotMatch(MOBILE_CSS.slice(desktopIdx), /_rowText|_popupRow|_openWithEditorRow|_patternsChipRemove|_cardSettings|_pluginEntryHead/)
+
+  const phoneStart = section.indexOf('@media (max-width: 767px) {')
+  const mobile480Start = section.indexOf('@media (max-width: 480px) {')
+  const narrowStart = section.indexOf('@media (max-width: 380px) {')
+  assert.ok(
+    phoneStart > 0 && mobile480Start > phoneStart && narrowStart > mobile480Start,
+    'expected 767px block, 480px block, then 380px override block',
+  )
+  const tabletAndPhonePrefix = section.slice(0, phoneStart)
+  const phoneBlock = section.slice(phoneStart, mobile480Start)
+  const mobile480Block = section.slice(mobile480Start, narrowStart)
+  const portalPopupBlock = section.slice(phoneStart, narrowStart)
+  const narrowBlock = section.slice(narrowStart)
+
+  // 1. Span rowText inside main settings section (<=1023px).
+  const mainRowText = ruleBody(
+    tabletAndPhonePrefix,
+    '[data-shortcut-modal="settings"] [class$="_section"] :not(li)[class$="_row"] [class$="_rowText"]',
+    'KMN-17 main rowText',
+  )
+  assert.match(mainRowText, /flex:\s*1 1 8rem;/)
+  assert.match(mainRowText, /min-width:\s*0;/)
+  assert.match(mainRowText, /overflow-wrap:\s*anywhere;/)
+
+  // 2. Phone <=767px main settings group, grid, and card chrome.
+  const groupBody = ruleBody(phoneBlock, '[data-shortcut-modal="settings"] [class$="_section"] [class$="_group"]', 'KMN-17 group')
+  assert.match(groupBody, /padding:\s*12px 14px;/)
+  assert.match(groupBody, /border-radius:\s*12px;/)
+
+  const gridBody = ruleBody(phoneBlock, '[data-shortcut-modal="settings"] [class$="_section"] [class$="_grid"]', 'KMN-17 grid 767px')
+  assert.match(gridBody, /grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(min\(148px,\s*100%\),\s*1fr\)\);/)
+  assert.match(gridBody, /gap:\s*10px;/)
+
+  const cardBody = ruleBody(
+    phoneBlock,
+    '[data-shortcut-modal="settings"] [class$="_section"] :is([class$="_card"], [class*="_card "])',
+    'KMN-17 card',
+  )
+  assert.match(cardBody, /min-width:\s*0;/)
+
+  const cardDescBody = ruleBody(phoneBlock, '[data-shortcut-modal="settings"] [class$="_section"] [class$="_cardDesc"]', 'KMN-17 cardDesc')
+  assert.match(cardDescBody, /display:\s*-webkit-box;/)
+  assert.match(cardDescBody, /-webkit-line-clamp:\s*2;/)
+  assert.match(cardDescBody, /-webkit-box-orient:\s*vertical;/)
+  assert.match(cardDescBody, /white-space:\s*normal;/)
+  assert.match(cardDescBody, /overflow:\s*hidden;/)
+
+  const cardSettingsBody = ruleBody(phoneBlock, '[data-shortcut-modal="settings"] [class$="_section"] [class$="_cardSettings"]', 'KMN-17 cardSettings')
+  assert.match(cardSettingsBody, /min-height:\s*36px;/)
+  assert.match(cardSettingsBody, /padding:\s*8px 12px;/)
+
+  // 3. Portal popups gated on html:has([data-mobile-nav="frame"]).
+  const gate = 'html:has([data-mobile-nav="frame"])'
+  const modalGate = `${gate} [aria-modal="true"]`
+  for (const line of phoneBlock.split('\n').map((l) => l.trim()).filter((l) => l.startsWith('html:has('))) {
+    assert.ok(
+      line.startsWith(modalGate) || line.startsWith(`${gate} :is([aria-modal="true"], [role="menu"])`),
+      `unexpected portal popup gate: ${line}`,
+    )
+  }
+
+  const popupRowsBody = ruleBody(phoneBlock, `${modalGate} [class$="_popupRows"]`, 'KMN-17 popupRows')
+  assert.match(popupRowsBody, /max-height:\s*min\(62dvh,\s*520px\);/)
+  assert.match(popupRowsBody, /padding-right:\s*0;/)
+
+  const popupRowBody = ruleBody(phoneBlock, `${modalGate} [class$="_popupRow"]`, 'KMN-17 popupRow')
+  assert.match(popupRowBody, /flex-wrap:\s*wrap;/)
+  assert.match(popupRowBody, /gap:\s*10px 12px;/)
+  assert.match(popupRowBody, /padding:\s*12px;/)
+
+  const popupRowTextBody = ruleBody(phoneBlock, `${modalGate} [class$="_popupRow"] [class$="_rowText"]`, 'KMN-17 popup rowText')
+  assert.match(popupRowTextBody, /flex:\s*1 1 8rem;/)
+  assert.match(popupRowTextBody, /min-width:\s*0;/)
+  assert.match(popupRowTextBody, /overflow-wrap:\s*anywhere;/)
+
+  const typedInputBody = ruleBody(phoneBlock, `${modalGate} [class$="_popupRow"] [class$="_typedInput"]`, 'KMN-17 typedInput')
+  assert.match(typedInputBody, /flex:\s*1 1 100%;/)
+  assert.match(typedInputBody, /width:\s*100%;/)
+  assert.match(typedInputBody, /max-width:\s*100%;/)
+  assert.match(typedInputBody, /min-width:\s*0;/)
+  assert.match(typedInputBody, /box-sizing:\s*border-box;/)
+
+  const controlBody = ruleBody(phoneBlock, `${modalGate} [class$="_popupRow"] [class$="_control"]`, 'KMN-17 control')
+  assert.match(controlBody, /max-width:\s*100%;/)
+  assert.match(controlBody, /min-width:\s*0;/)
+
+  const typedControlBody = ruleBody(
+    phoneBlock,
+    `${modalGate} [class$="_popupRow"] [class$="_control"]:has([class$="_typedInput"])`,
+    'KMN-17 control with typedInput',
+  )
+  assert.match(typedControlBody, /flex:\s*1 1 100%;/)
+
+  const selectAnchorBody = ruleBody(phoneBlock, `${modalGate} [class$="_selectAnchor"]`, 'KMN-17 selectAnchor')
+  assert.match(selectAnchorBody, /max-width:\s*100%;/)
+  assert.match(selectAnchorBody, /min-width:\s*0;/)
+  assert.match(selectAnchorBody, /flex:\s*1 1 100%;/)
+  assert.match(ruleBody(phoneBlock, `${modalGate} [class$="_selectAnchorText"]`, 'KMN-17 selectAnchorText'), /min-width:\s*0;/)
+  assert.match(ruleBody(phoneBlock, `${modalGate} [class$="_selectAnchor"] > svg`, 'KMN-17 selectAnchor chevron'), /flex:\s*none;/)
+
+  const selectOptionBody = ruleBody(
+    phoneBlock,
+    `${gate} :is([aria-modal="true"], [role="menu"]) [class$="_selectOption"]`,
+    'KMN-17 selectOption',
+  )
+  assert.match(selectOptionBody, /min-width:\s*0;/)
+  assert.match(selectOptionBody, /max-width:\s*100%;/)
+
+  const openWithRowBody = ruleBody(phoneBlock, `${modalGate} [class$="_openWithEditorRow"]`, 'KMN-17 openWithEditorRow')
+  assert.match(openWithRowBody, /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto;/)
+  const openWithInputsMatch = new RegExp(
+    `${modalGate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\[class\\$="_openWithEditorInput"\\],\\s*`
+    + `${modalGate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\[class\\$="_openWithEditorTemplate"\\]\\s*\\{([^}]*)\\}`,
+  ).exec(phoneBlock)
+  assert.ok(openWithInputsMatch, 'KMN-17 openWithEditorInput/Template rule missing')
+  assert.match(openWithInputsMatch[1], /grid-column:\s*1\s*\/\s*-1;/)
+  assert.match(openWithInputsMatch[1], /min-width:\s*0;/)
+  assert.match(ruleBody(phoneBlock, `${modalGate} [class$="_openWithFamily"]`, 'KMN-17 openWithFamily'), /min-width:\s*0;/)
+  const removeBody = ruleBody(phoneBlock, `${modalGate} [class$="_openWithRemove"]`, 'KMN-17 openWithRemove')
+  assert.match(removeBody, /min-width:\s*32px;/)
+  assert.match(removeBody, /min-height:\s*32px;/)
+
+  const patternsChipBody = ruleBody(phoneBlock, `${modalGate} [class$="_patternsChip"]`, 'KMN-17 patternsChip')
+  assert.match(patternsChipBody, /max-width:\s*100%;/)
+  assert.match(patternsChipBody, /min-width:\s*0;/)
+  const patternsRemoveBody = ruleBody(phoneBlock, `${modalGate} [class$="_patternsChipRemove"]`, 'KMN-17 patternsChipRemove')
+  assert.match(patternsRemoveBody, /min-width:\s*24px;/)
+  assert.match(patternsRemoveBody, /min-height:\s*24px;/)
+
+  const pluginHeadBody = ruleBody(phoneBlock, `${modalGate} [class$="_pluginEntryHead"]`, 'KMN-17 pluginEntryHead')
+  assert.match(pluginHeadBody, /flex-wrap:\s*wrap;/)
+  assert.match(pluginHeadBody, /gap:\s*8px;/)
+  const pluginNameBody = ruleBody(phoneBlock, `${modalGate} :is([class$="_pluginName"], [class*="_pluginName "])`, 'KMN-17 pluginName')
+  assert.match(pluginNameBody, /white-space:\s*normal;/)
+  assert.match(pluginNameBody, /overflow-wrap:\s*anywhere;/)
+  const pluginEntriesBody = ruleBody(phoneBlock, `${modalGate} [class$="_pluginEntries"]`, 'KMN-17 pluginEntries')
+  assert.match(pluginEntriesBody, /max-height:\s*min\(56dvh,\s*460px\);/)
+
+  // 3b. All 7 better-sidebar dropdown sections (常规 / 标签页 / 开始页 / 划选操作 / 文件预览 / 线索来源 / 外观).
+  const sidebarGroupBody = ruleBody(
+    phoneBlock,
+    '[data-shortcut-modal="settings"] [class$="_section"][data-sidebar-settings] [class$="_group"]',
+    'KMN-17 sidebar double group padding reset',
+  )
+  assert.match(sidebarGroupBody, /padding:\s*0;/)
+  assert.match(sidebarGroupBody, /border-radius:\s*0;/)
+
+  assert.match(
+    ruleBody(phoneBlock, '[data-shortcut-modal="settings"] [data-sidebar-settings] :is([class$="_hostToggle"], [class*="_hostToggle "])', 'KMN-17 hostToggle'),
+    /width:\s*100%;/,
+  )
+  assert.match(
+    ruleBody(phoneBlock, '[data-shortcut-modal="settings"] [data-sidebar-settings] [class$="_count"]', 'KMN-17 count'),
+    /flex:\s*none;/,
+  )
+  const segmentedBody = ruleBody(
+    phoneBlock,
+    '[data-shortcut-modal="settings"] [data-sidebar-settings] :is([class$="_segmented"], [class$="_surfaceSegmented"])',
+    'KMN-17 segmented/surfaceSegmented',
+  )
+  assert.match(segmentedBody, /max-width:\s*100%;/)
+  assert.match(segmentedBody, /flex-wrap:\s*wrap;/)
+  assert.match(
+    ruleBody(phoneBlock, '[data-shortcut-modal="settings"] [data-sidebar-settings] :is([class$="_orderRow"], [class*="_orderRow "])', 'KMN-17 orderRow'),
+    /flex-wrap:\s*wrap;/,
+  )
+  assert.match(
+    ruleBody(phoneBlock, '[data-shortcut-modal="settings"] [data-sidebar-settings] [class$="_orderText"]', 'KMN-17 orderText'),
+    /min-width:\s*0;/,
+  )
+  assert.match(
+    ruleBody(phoneBlock, '[data-shortcut-modal="settings"] [data-sidebar-settings] :is([class$="_orderTitle"], [class$="_orderDesc"])', 'KMN-17 orderTitle/orderDesc'),
+    /overflow-wrap:\s*anywhere;/,
+  )
+  assert.match(
+    ruleBody(phoneBlock, '[data-shortcut-modal="settings"] [data-sidebar-settings] :is([class$="_smallButton"], [class*="_smallButton "])', 'KMN-17 smallButton'),
+    /height:\s*auto;/,
+  )
+  assert.match(
+    ruleBody(phoneBlock, '[data-shortcut-modal="settings"] [data-sidebar-settings] [class$="_sourceControls"]', 'KMN-17 sourceControls'),
+    /flex-wrap:\s*wrap;/,
+  )
+  const appearanceSelectionInputs = ruleBody(
+    phoneBlock,
+    '[data-shortcut-modal="settings"] [data-sidebar-settings] [class$="_cssTextArea"],\n    [data-shortcut-modal="settings"] [data-selection-settings] input,\n    [data-shortcut-modal="settings"] [data-selection-settings] textarea',
+    'KMN-17 cssTextArea and selection-settings inputs',
+  )
+  assert.match(appearanceSelectionInputs, /width:\s*100%;/)
+  assert.match(appearanceSelectionInputs, /max-width:\s*100%;/)
+
+  // 3c. @media (max-width: 480px) column-mode SettingRow flex-basis reset (must not run above 480px).
+  assert.doesNotMatch(phoneBlock, /_settingRow/)
+  assert.match(
+    ruleBody(
+      mobile480Block,
+      '[data-shortcut-modal="settings"] [class$="_section"][data-sidebar-settings] :is([class$="_settingRow"], [class*="_settingRow "]) > div:first-child:not(:only-child)',
+      'KMN-17 480px settingRow label reset',
+    ),
+    /flex:\s*0 0 auto;\s*width:\s*100%;/,
+  )
+  assert.match(
+    ruleBody(
+      mobile480Block,
+      '[data-shortcut-modal="settings"] [class$="_section"][data-sidebar-settings] :is([class$="_settingRow"], [class*="_settingRow "]) > :last-child:not(:only-child)',
+      'KMN-17 480px settingRow control margin reset',
+    ),
+    /margin-inline-start:\s*0;/,
+  )
+  assert.match(
+    ruleBody(
+      mobile480Block,
+      '[data-shortcut-modal="settings"] [class$="_section"][data-sidebar-settings] [class$="_settingControl"]',
+      'KMN-17 480px settingControl',
+    ),
+    /width:\s*100%;/,
+  )
+  assert.ok(portalPopupBlock.length > 0)
+
+  // 4. Ultra-narrow <=380px single-column grid override.
+  const narrowGridBody = ruleBody(narrowBlock, '[data-shortcut-modal="settings"] [class$="_section"] [class$="_grid"]', 'KMN-17 grid 380px')
+  assert.match(narrowGridBody, /grid-template-columns:\s*minmax\(0,\s*1fr\);/)
 })

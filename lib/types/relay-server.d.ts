@@ -5,6 +5,7 @@ import { type ListDraftSkillCandidates } from './new-conversation/draft-skill-ca
 import { type ListDraftFileCandidates } from './new-conversation/draft-file-candidates.js';
 import { type DraftControlsAddress, type DraftModelControls } from './new-conversation/model-controls.js';
 import type { ShareStore } from './share-store.js';
+import { type DeferredRewindTracker } from './share-ops.js';
 import type { ServerPluginEntry, BridgeRegistry } from './plugin-bridge.js';
 import { type PluginTunnelRoutes } from './plugin-tunnel.js';
 import type { PluginLoopback } from './plugin-loopback.js';
@@ -149,6 +150,9 @@ export interface RelayHandlerOptions {
     listDraftSkillCandidates?: ListDraftSkillCandidates;
     /** Ancestor lookup for subagent reachability; defaults to "no parent". */
     parentOf?: (id: string) => string | undefined;
+    /** Shared coordinator pausing `onSessionCreated` while relay `rewind/rewind` awaits. */
+    deferredRewinds?: DeferredRewindTracker;
+    hasRewind?: () => boolean;
     /** Live volatile toggle authorizing paired remote clients to inspect and
      * select this host's remote execution environments (`environmentOption/*`).
      * Defaults to `false` (off). */

@@ -1,5 +1,7 @@
 import { type HostHexColor, type HostStyle } from './session-host-appearance.ts';
 import { type PluginBridgeStatusView } from './plugin-bridge.ts';
+import type { HostedPwaGuidance, HostedPwaTunnelMode } from '../hosted-pwa/guidance.ts';
+export type { HostedPwaGuidance, HostedPwaTunnelMode };
 export type ConfigSource = 'env' | 'row' | 'file' | 'default';
 export interface AdminDevice {
     id: string;
@@ -27,12 +29,16 @@ export interface HostedPendingApproval {
 }
 export interface GatewayHostedStatus {
     enabled: boolean;
+    mode?: HostedPwaTunnelMode;
     port?: number | null;
     maxConns?: number;
     activeConns?: number;
     certLoaded?: boolean;
+    ready?: boolean;
+    networkId?: string | null;
     routeId?: string | null;
     fqdn?: string | null;
+    publicUrl?: string | null;
     autoApproveSameAccount?: boolean;
     pendingApprovals?: HostedPendingApproval[];
 }
@@ -54,9 +60,18 @@ export interface AdminStatusBody {
         values?: Record<string, unknown>;
         sources?: Record<string, string>;
     };
+    ingressMode?: unknown;
     viaGateway?: boolean;
+    peerOverview?: {
+        gatewayState: string;
+        peerCount: number;
+        directCount: number;
+        relayCount: number;
+        mountedCount: number;
+    };
     dshVersion?: string;
     remoteEnvironmentsSupported?: boolean;
+    hostedGuidance?: HostedPwaGuidance | null;
 }
 export declare const ADMIN_STATUS_ROUTE = "/_dsh/zen-remote/admin/status";
 export declare const ADMIN_PAIR_ROUTE = "/_dsh/zen-remote/admin/pair";
@@ -69,6 +84,32 @@ export declare const CLIENT_STATUS_ROUTE = "/_dsh/zen-remote/client/status";
 export declare const CLIENT_RECONNECT_ROUTE = "/_dsh/zen-remote/client/reconnect";
 export declare const CLIENT_UNPAIR_ROUTE = "/_dsh/zen-remote/client/unpair";
 export declare const CLIENT_DEBUG_REPORT_ROUTE = "/_dsh/zen-remote/client/debug-report";
+export declare const CLIENT_TELEMETRY_PREVIEW_ROUTE = "/_dsh/zen-remote/client/telemetry-preview";
+export declare const CLIENT_TELEMETRY_ACK_ROUTE = "/_dsh/zen-remote/client/telemetry-ack";
+export declare const CLIENT_TELEMETRY_STEP_ROUTE = "/_dsh/zen-remote/client/telemetry-step";
+export interface TelemetryPreviewPayloadItem {
+    sentAt: number;
+    endpoint: string;
+    outcome?: 'ok' | 'http_error' | 'network_error';
+    httpStatus?: number;
+    batch: Record<string, unknown>;
+}
+export interface TelemetryPreviewBody {
+    ok?: boolean;
+    enabled?: boolean;
+    effectiveEnabled?: boolean;
+    optedOut?: boolean;
+    prompted?: boolean;
+    envDisabled?: boolean;
+    envDisabledReason?: string;
+    endpoint?: string | null;
+    installHashPreview?: string;
+    recentPayloads?: TelemetryPreviewPayloadItem[];
+    pendingCount?: number;
+    nextSampleBatch?: Record<string, unknown> | null;
+    persisted?: boolean;
+    applied?: boolean;
+}
 export declare const CLIENT_PEER_STATUS_ROUTE = "/_dsh/zen-remote/client/peer/status";
 export declare const CLIENT_PEER_JOIN_ROUTE = "/_dsh/zen-remote/client/peer/join";
 export declare const CLIENT_PEER_PAIRING_ROUTE = "/_dsh/zen-remote/client/peer/pairing";
@@ -251,6 +292,7 @@ export interface PeerStatusView {
     sync: PeerSyncReadinessView | undefined;
     revokedNotice?: PeerRevokedNoticeView | undefined;
     versionSync?: PeerVersionSyncView | undefined;
+    joinedOfficialViaInvite?: boolean | undefined;
 }
 export interface PeerVersionSyncView {
     pluginVersion: string;
@@ -479,7 +521,7 @@ export declare function claimDeviceNameOf(displayText: string, fallback: string)
 export declare function oneOfField(field: string, options: readonly string[]): SettingsFieldSpec;
 export declare function boolField(field: string, defaultValue?: boolean): SettingsFieldSpec;
 export declare function consentField(field: string): SettingsFieldSpec;
-export type SettingsFieldName = 'role' | 'host' | 'port' | 'trustedProxies' | 'rateLimit' | 'vapidSubject' | 'pushSummary' | 'pushTurnEnd' | 'pushTool' | 'pushEnabled' | 'pushSessionName' | 'pushDebounceMs' | 'lang' | 'logLevel' | 'serverName' | 'idleHours' | 'autoShareNewSessions' | 'allowRemoteEnvironments' | 'hideInactiveRemoteWorkspaces' | 'pluginBridgeConsent';
+export type SettingsFieldName = 'role' | 'host' | 'port' | 'trustedProxies' | 'rateLimit' | 'vapidSubject' | 'pushSummary' | 'pushTurnEnd' | 'pushTool' | 'pushEnabled' | 'pushSessionName' | 'pushDebounceMs' | 'lang' | 'logLevel' | 'serverName' | 'idleHours' | 'autoShareNewSessions' | 'allowRemoteEnvironments' | 'hideInactiveRemoteWorkspaces' | 'telemetryEnabled' | 'pluginBridgeConsent';
 export declare const SERVER_NAME_MAX = 40;
 export declare const IDLE_HOURS_MAX = 8760;
 export declare const SETTINGS_FIELDS: readonly SettingsFieldSpec[];
@@ -565,6 +607,7 @@ export interface ZenRemoteFormState extends SettingsFormShellState {
     autoShareNewSessions: SettingsFieldState;
     allowRemoteEnvironments: SettingsFieldState;
     hideInactiveRemoteWorkspaces: SettingsFieldState;
+    telemetryEnabled: SettingsFieldState;
     /** The consent map's staged state (PB-5). No text control renders it — the
      * 插件桥 toggles stage the next map wholesale — but its `invalid` flag
      * (a malformed draft) still gates the save like any field's. */
@@ -611,6 +654,7 @@ export declare class ZenRemoteSettingsForm {
     rowRoleKnown(): boolean;
     writeClientPairing(serverUrl: string, token: string, deviceName: string): Promise<boolean>;
     clearDeviceToken(): Promise<boolean>;
+    writeField(field: SettingsFieldName, value: unknown): Promise<boolean>;
     /** Set the icon that this Host publishes to connected clients. */
     writeServerIcon(icon: import('../host-icons.ts').SelectableHostIcon): Promise<boolean>;
     /** Persist a host appearance change alongside the row's other instant edits. */
@@ -666,39 +710,31 @@ export interface PeerVersionPromptPlan {
 }
 export declare function shouldShowPeerVersionPrompt(view: PeerStatusView | undefined, isDismissed: (key: string) => boolean): PeerVersionPromptPlan;
 export declare const REMOTE_ENVIRONMENTS_MIN_DSH_VERSION = "0.2.3-alpha.4";
-export type RemoteEnvironmentsSupportStatus = 'supported' | 'unsupported' | 'unknown';
-export type RemoteEnvironmentsUnsupportedReason = 'version-too-old' | 'capability-missing' | null;
-export interface RemoteEnvironmentsSupport {
-    status: RemoteEnvironmentsSupportStatus;
-    canEnable: boolean;
-    unsupported: boolean;
-    unknown: boolean;
-    reason: RemoteEnvironmentsUnsupportedReason;
-    dshVersion: string | null;
-    minVersion: string;
-}
-export declare function deriveRemoteEnvironmentsSupport(input: {
-    dshVersion?: unknown;
-    remoteEnvironmentsSupported?: unknown;
-} | null | undefined): RemoteEnvironmentsSupport;
-export interface RemoteEnvironmentsControlState {
-    checked: boolean;
-    disabled: boolean;
-    canEnable: boolean;
-    canDisable: boolean;
-    authorizedWhileUnavailable: boolean;
-}
-export declare function resolveRemoteEnvironmentsControl(enabled: boolean, support: RemoteEnvironmentsSupport, baseDisabled: boolean): RemoteEnvironmentsControlState;
-export type RemoteEnvironmentsHintKey = 'wizard.allowRemoteEnvironmentsHint' | 'settings.fieldAllowRemoteEnvironmentsHint' | 'settings.remoteEnvsUnsupportedHint' | 'settings.remoteEnvsUnsupportedHintUnknown' | 'settings.remoteEnvsServiceMissingHint' | 'settings.remoteEnvsUnconfirmedHint' | 'settings.remoteEnvsAuthorizedUnsupportedHint' | 'settings.remoteEnvsAuthorizedUnsupportedUnknownHint' | 'settings.remoteEnvsAuthorizedUnconfirmedHint';
-export type RemoteEnvironmentsBadgeKey = 'settings.remoteEnvsMinVersionBadge' | 'settings.remoteEnvsAuthorizedBadge' | 'settings.remoteEnvsUnavailableBadge' | 'settings.remoteEnvsUnconfirmedBadge';
-export interface RemoteEnvironmentsPresentation {
-    hintKey: RemoteEnvironmentsHintKey;
-    hintParams?: Record<string, string>;
-    badgeKeys: readonly RemoteEnvironmentsBadgeKey[];
-}
-export declare function resolveRemoteEnvironmentsPresentation(enabled: boolean, support: RemoteEnvironmentsSupport, surface: 'wizard' | 'settings'): RemoteEnvironmentsPresentation;
+export declare function shouldShowRemoteEnvironments(status: AdminStatusBody | undefined): boolean;
 export declare function shouldShowLegacyGatewayModal(view: PeerStatusView | undefined, options: {
     sessionDismissed: boolean;
     permanentDismissed: boolean;
 }): boolean;
+export type HostedPwaGuidanceReasonKey = 'wizard.peer.pwaGuideExternalUnconfigured' | 'wizard.peer.pwaGuideCertMissingWildcard' | 'wizard.peer.pwaGuideCertWildcardMismatch' | 'wizard.peer.pwaGuideHttpPublicUrl' | 'wizard.peer.pwaGuideDisabled';
+export interface HostedPwaPresentation {
+    readyUrl: string | null;
+    readyMode: HostedPwaTunnelMode | null;
+    guidanceReasonKey: HostedPwaGuidanceReasonKey | null;
+    guidance: HostedPwaGuidance | null;
+    tutorialUrl: string | null;
+    consoleUrl: string | null;
+}
+export interface HostedSuccessTicket {
+    loginUrl: string;
+    qrDataUrl: string | null;
+    expiresAt: number;
+    networkId?: string | null | undefined;
+    routeId?: string | null | undefined;
+}
+export declare function ticketMatchesReadyUrl(ticket: HostedSuccessTicket | null | undefined, readyUrl: string | null, expectedNetworkId?: string | null, expectedRouteId?: string | null): boolean;
+export declare function resolveHostedPwaPresentation(input: {
+    role: 'host' | 'peer' | 'client' | string | undefined;
+    hostedStatus: GatewayHostedStatus | null | undefined;
+    hostedGuidance: HostedPwaGuidance | null | undefined;
+}): HostedPwaPresentation;
 //# sourceMappingURL=settings-form.d.ts.map

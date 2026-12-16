@@ -9,6 +9,7 @@ import type { SelectableHostIcon } from './host-icons.js';
 import type { BridgeRegistry, BridgeStatus, FavoriteUpdate } from './plugin-bridge.js';
 import type { RelayClient } from './relay-client.js';
 import type { RelayPool } from './relay-pool.js';
+import type { TelemetryClient } from './telemetry/client.js';
 import type { WorkspaceHostOperation } from './client-data/workspace-host.js';
 export declare const CLIENT_ROUTE_PREFIX = "/_dsh/zen-remote/client";
 export declare const CLIENT_CONVERSATION_SEARCH_ROUTE = "/_dsh/zen-remote/client/conversation-search";
@@ -58,6 +59,9 @@ export declare const CLIENT_REMOTE_STATUS_ROUTE = "/_dsh/zen-remote/client/remot
  * diagnostics are a machine-local export, and the gateway must never be able
  * to fetch this machine's report for its own device table either. */
 export declare const CLIENT_DEBUG_REPORT_ROUTE = "/_dsh/zen-remote/client/debug-report";
+export declare const CLIENT_TELEMETRY_PREVIEW_ROUTE = "/_dsh/zen-remote/client/telemetry-preview";
+export declare const CLIENT_TELEMETRY_ACK_ROUTE = "/_dsh/zen-remote/client/telemetry-ack";
+export declare const CLIENT_TELEMETRY_STEP_ROUTE = "/_dsh/zen-remote/client/telemetry-step";
 export declare const CLIENT_UNSHARE_ROUTE = "/_dsh/zen-remote/client/unshare";
 /** POST a compact submission, status query or cancellation for one remote session. */
 export declare const CLIENT_COMPACT_ROUTE = "/_dsh/zen-remote/client/compact";
@@ -143,9 +147,15 @@ export interface ClientHandlerOptions {
     /** PS-2: sanitized identity load error (`'state-file-unreadable'`) when a
      * peer row failed to read or chmod `zen-remote-state.json` at apply time. */
     getPeerIdentityError?: () => string | undefined;
+    getPeerNetwork?: () => {
+        gatewayHttpOrigin: string;
+        joinKey?: string | undefined;
+    } | undefined;
     getPeerNetworkOrigin?: () => string | undefined;
+    officialPairingOrigin?: string | undefined;
     pairingStateFile?: string | undefined;
     getHostedDiagnostics?: () => Record<string, unknown> | undefined;
+    telemetry?: TelemetryClient | undefined;
 }
 export type ClientHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>;
 /**

@@ -105,7 +105,7 @@ function sessionAge(at: number | undefined, zh: boolean): string | undefined {
 }
 
 export function useDraftCompletion(
-  view: NewConversationView, actions: NewConversationPanelActions, editor: RefObject<DraftEditorHandle>, disabled: boolean,
+  view: NewConversationView, actions: NewConversationPanelActions, editor: RefObject<DraftEditorHandle | null>, disabled: boolean,
   legacy: boolean, skillRows: readonly DraftSkillCandidate[] | null | undefined, pickImages?: () => void,
 ) {
   const { target, text } = view

@@ -127,6 +127,13 @@ test('PB-11 core: validation — typo guard, local routes stay out of the declar
   assert.throws(() => core.normalizeAdapter({ plugin: 'p', versions: ['1'], locater: {}, routes: [{ path: '/p/d', match: 'exact', locator: { in: 'query', name: 'sid' } }] }, '1'), /unknown field/)
   assert.throws(() => core.normalizeAdapter({ plugin: 'p', versions: ['1'], routes: [{ path: '/p/d', match: 'exact', locator: { in: 'path-segment', index: 0 } }] }, '1'), /prefix/)
 
+  assert.throws(() => core.normalizeAdapter({ plugin: 'p', versions: ['1'], defaultConsent: 'yes', routes: [{ path: '/p/d', match: 'exact', locator: { in: 'query', name: 'sid' } }] }, '1'), /defaultConsent/)
+  const consentDefaulted = core.normalizeAdapter({ plugin: 'p', versions: ['1'], routes: [{ path: '/p/d', match: 'exact', locator: { in: 'query', name: 'sid' } }] }, '1')
+  const consentTrue = core.normalizeAdapter({ plugin: 'p', versions: ['1'], defaultConsent: true, routes: [{ path: '/p/d', match: 'exact', locator: { in: 'query', name: 'sid' } }] }, '1')
+  assert.equal(consentDefaulted.defaultConsent, false)
+  assert.equal(consentTrue.defaultConsent, true)
+  assert.equal(consentTrue.digest, consentDefaulted.digest, 'defaultConsent must not change the route-table digest')
+
   const mixed = core.normalizeAdapter(
     {
       plugin: 'p', versions: ['1'],
@@ -223,6 +230,9 @@ test('rewind only opts in exact buffered POST routes across plugin versions', as
   const rewind = ADAPTERS.find(({ plugin }) => plugin === 'dsh-rewind-plugin')
   const adapter = normalizeAdapter(rewind, '0.24.1')
   assert.deepEqual(normalizeAdapter(rewind, '0.26.0').routes, adapter.routes)
+  const current = normalizeAdapter(rewind, '0.28.0')
+  assert.equal(current.declaration.version, '0.28.0')
+  assert.deepEqual(current.routes, adapter.routes)
   assert.deepEqual(adapter.declaration.routes.map(({ path, scope, methods, locator }) => ({ path, scope, methods, locator })), [
     '/api/dsh-rewind/candidates', '/api/dsh-rewind/v1/commit', '/api/dsh-rewind/v1/preview',
   ].map((path) => ({ path, scope: 'session', methods: ['POST'], locator: { in: 'json-body', fields: ['sessionId'] } })))

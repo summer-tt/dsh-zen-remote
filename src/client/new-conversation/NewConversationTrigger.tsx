@@ -13,8 +13,7 @@
  * this layer never mounts and the native entry is what users have.
  *
  * Omitting `children` is the documented way a layer replaces what it wraps;
- * rendering it is the documented way a layer passes it through
- * (docs/subsystems/slots.md, Hoc layers). The layer must not create a box of
+ * rendering it passes the original button through. The layer must not create a box of
  * its own in either case, or the sidebar row's layout loses its child: the
  * root is `display: contents` (new-conversation.css.ts). The wide/rail
  * distinction is the owner's `wide` prop, exactly as the native button reads

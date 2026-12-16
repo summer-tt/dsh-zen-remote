@@ -626,6 +626,8 @@ async function openHistoryBrowser(t, env, poolExtra = {}) {
   const controller = new AbortController()
   const peer = { principal: { kind: 'owner' } }
   let currentPeer = peer
+  const logins = new Set([peer])
+  const browserPeer = { principal: { kind: 'owner' } }
   let gate = makeLocalGate(controller.signal)
   // Per-test gateway whose `$events` open answers with the CURRENT gate, so a
   // local-leg reopen (Core's RemoteStream on a new Web generation) gets a
@@ -636,7 +638,7 @@ async function openHistoryBrowser(t, env, poolExtra = {}) {
     return (async function* () { yield { type: 'baseline', value: { items: [] } } })()
   }
   const desktopRewinds = []
-  const handle = installIntercept({ raw: gateway, pool, getHistoryBrowserPeer: () => currentPeer, prewarm: false,
+  const handle = installIntercept({ raw: gateway, pool, getHistoryBrowserPeer: () => browserPeer, isHistoryBrowserPeer: candidate => logins.has(candidate), prewarm: false,
     onDesktopHistoryRewind: (id, scope) => desktopRewinds.push({ id, scope }) })
   wiring.notePoolEvent = () => handle.notePoolEvent()
   t.after(async () => {
@@ -720,7 +722,13 @@ async function openHistoryBrowser(t, env, poolExtra = {}) {
   return {
     abortLocalLeg, address, client, desktopRewinds, follow, frames, gateway, handle, nextRoute, openWindow, page, peer, pool, serverId, serverUrl,
     closeInitialWindow() { reopen = false; abortLocalLeg(); return reading },
-    changePeer() { currentPeer = { principal: { kind: 'owner' } } },
+    browserPeer,
+    newLogin() {
+      const login = { principal: { kind: 'owner' } }
+      logins.add(login)
+      return login
+    },
+    changePeer() { logins.delete(currentPeer); currentPeer = this.newLogin() },
   }
 }
 
@@ -1167,6 +1175,34 @@ test('history cache authorization is shared across windows and revoked on unshar
   assert.ok(newOwnerRoute.cacheRevision > renewed.cacheRevision)
   assert.ok(routeFrames(browser).some(frame => frame.revokedCacheEpoch === renewed.cacheEpoch))
   assert.equal((await browser.page(renewed.routeEpoch)).error.code, 'history-route-changed')
+})
+
+test('rc.2 browser logins have distinct history grants and each receives its own share revocation', async t => {
+  const service = {}
+  const env = await boot({ shared: ['session-a', 'session-b'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }) })
+  const browser = await openHistoryBrowser(t, env)
+  const [first] = await routeFramesAtLeast(browser, 1)
+  const secondLogin = browser.newLogin()
+  const other = browser.openWindow(secondLogin)
+  const [second] = await routeFramesAtLeast(other, 1)
+  assert.ok(isUuid(second.cacheEpoch))
+  assert.notEqual(second.cacheEpoch, first.cacheEpoch)
+  assert.notEqual(second.continuityEpoch, first.continuityEpoch)
+  assert.equal((await browser.page(first.routeEpoch)).ok, true)
+  assert.equal((await browser.page(second.routeEpoch)).error.code, 'history-route-changed')
+  const request = { address: browser.address, beforeSeq: 3, throughSeq: 8, verifiedHistoryWindow: true, historyRouteEpoch: second.routeEpoch }
+  const page = peer => browser.gateway.rpcBridge('session/page', { args: { request } }, undefined, peer)
+  assert.equal((await page(secondLogin)).ok, true)
+  assert.equal((await page(browser.browserPeer)).error.code, 'history-route-changed')
+  assert.equal((await page({ principal: { kind: 'owner' } })).error.code, 'history-route-changed')
+  env.store.unshare('session-b', 'manual')
+  for (const [window, original, unrelated] of [[browser, first, second], [other, second, first]]) {
+    await waitFor(() => routeFrames(window).some(frame => frame.available && frame.cacheEpoch !== original.cacheEpoch))
+    assert.ok(routeFrames(window).some(frame => frame.revokedCacheEpoch === original.cacheEpoch))
+    assert.equal(routeFrames(window).some(frame => frame.revokedCacheEpoch === unrelated.cacheEpoch), false)
+  }
+  assert.equal((await page(secondLogin)).error.code, 'history-route-changed')
+  assert.equal((await browser.page(first.routeEpoch)).error.code, 'history-route-changed')
 })
 
 test('history cache authorization survives the last window closing and checks for unshare on reopen', async (t) => {
@@ -2640,7 +2676,7 @@ test('paired devices use native draft presets and independent directory grants o
   const coreRequire = require('node:module').createRequire(path.join(process.env.DSH_INSTALL_DIR, 'lib/bin.js'))
   const loadCore = name => import(require('node:url').pathToFileURL(coreRequire.resolve(name)).href)
   const { Context } = await loadCore('@deepseek-ai/cordis')
-  const { mountAgentLoopTestDependencies } = await loadCore('@deepseek-ai/dsh-agent-loop-testkit')
+  const { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } = await loadCore('@deepseek-ai/dsh-agent-loop-testkit')
   const { default: ApprovalService } = await loadCore('@deepseek-ai/dsh-user-approval')
   const { default: PermissionService } = await loadCore('@deepseek-ai/dsh-permission-presets')
   const root = fs.realpathSync(fs.mkdtempSync(path.join(ROOT, 'draft-paths-')))
@@ -2655,6 +2691,8 @@ test('paired devices use native draft presets and independent directory grants o
   const ctx = new Context()
   t.after(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
+  await mountAgentLoopTestHarness(ctx)
+  ctx.on('session/flush', () => {})
   await ctx.plugin(ApprovalService, { policy: 'ask' })
   ctx.provide('shell', { sandboxMode: 'workspace-write' })
   await ctx.plugin(PermissionService, { defaultPreset: full })
@@ -2668,34 +2706,23 @@ test('paired devices use native draft presets and independent directory grants o
     (device, workspaceId) => readDraftPathGrants(file, device, workspaceId), resolvePermission)
   const { NewConversationHost, parseNewConversationRequest } = require('../lib/new-conversation/index.js')
   const workspace = { path: registered, sessionIds: [], attachSession: async id => { workspace.sessionIds.push(id) } }
-  const agents = new Map()
   const model = { provider: 'test', model: 'test' }
   const prompted = []
   const services = {
     workspaceRegistry: { get: id => id === 'workspace' ? workspace : undefined, archivedSessionIds: [] },
-    agents: {
-      get: id => agents.get(id),
-      resume: () => assert.fail('unexpected resume'),
-      async create({ sessionId, meta, setup }) {
-        const session = ctx.sessions.create(sessionId, { meta })
-        const agent = { id: sessionId, session, model: { select() {}, current: () => model } }
-        await setup({}, agent)
-        // Agent creation pins the configured default when setup added no permission facts.
-        if (session.snapshotEvents().length === 0) ctx.permissionPresets.set(session, ctx.permissionPresets.defaultPreset)
-        agents.set(sessionId, agent)
-        return { agent }
-      },
-    },
-    sessions: { flush: async () => true },
+    agents: ctx.agents,
+    sessions: ctx.sessions,
     sessionPersistence: { stat: async () => undefined },
     llm: { listModels: async () => [{ id: model.model }], resolveCallConfig: async () => ({}) },
     sessionController: { prompt: async req => {
-      const { session } = agents.get(req.sessionId)
+      const { session } = ctx.agents.get(req.sessionId)
       prompted.push({ preset: ctx.permissionPresets.current(session), events: session.snapshotEvents().map(item => item.type), content: req.content })
       return { accepted: true }
     } },
   }
-  const host = new NewConversationHost({ get: name => services[name], journalDirectory: path.join(root, 'journal'), installModelSelection() {} })
+  const { loadHostModelSelection } = require('../lib/new-conversation/model-selection.js')
+  const installModelSelection = await loadHostModelSelection(ctx.agents, path.join(process.env.DSH_INSTALL_DIR, 'lib/bin.js'))
+  const host = new NewConversationHost({ get: name => services[name], journalDirectory: path.join(root, 'journal'), installModelSelection })
   const first = await bootStack({ listDraftFileCandidates: lookup(policy, permission.resolve), describeDraftPermissions: permission.catalog,
     createWithFirstMessage: (device, incoming, authorize) => host.submit(device, parseNewConversationRequest(incoming), {
       authorize, resolvePermission: (workspaceId, preset) => permission.resolve(device, workspaceId, preset),
@@ -2738,10 +2765,10 @@ test('paired devices use native draft presets and independent directory grants o
   const creation = { workspaceId: 'workspace', creationRequestId: 'creation', requestId: 'request', model, text: `Inspect @${extra}/file.txt`, permissionPreset: full }
   assert.deepEqual(await post(first.serverId, { request: { ...creation, workspaceId: 'missing' } }), { ok: false, error: { code: 'workspace-not-found' } })
   assert.deepEqual(await post(first.serverId, { request: { ...creation, permissionPreset: 'unknown' } }), { ok: false, error: { code: 'draft-permission-denied' } })
-  assert.equal(agents.size, 0)
+  assert.equal(ctx.agents.list().length, 0)
   const created = await post(first.serverId, { request: creation })
   assert.equal(created.ok, true, JSON.stringify(created))
-  assert.deepEqual(prompted, [{ preset: full, events: ['permission/preset', 'sandbox/mode', 'approval/policy'], content: [{ type: 'text', text: creation.text }] }])
+  assert.deepEqual(prompted, [{ preset: full, events: ['model/selection', 'permission/preset', 'sandbox/mode', 'approval/policy'], content: [{ type: 'text', text: creation.text }] }])
   assert.deepEqual(await query(second.serverId, extra + '/', full), { ok: false, error: { code: 'draft-permission-denied' } })
   assert.deepEqual(await query(first.serverId, path.dirname(code)), { ok: true, value: [{ path: path.dirname(code), kind: 'directory', external: true, browseOnly: true }] })
   assert.deepEqual(await query(first.serverId, code), { ok: true, value: [{ path: code, kind: 'directory', external: true }] })
@@ -2761,7 +2788,7 @@ test('paired devices use native draft presets and independent directory grants o
   const revoke = await request(first.gwPort, { method: 'POST', path: '/lan-gate/action', body: { action: 'revoke', id: other.id } })
   assert.equal(revoke.status, 200)
   await assert.rejects(otherClient.invoke('session', 'draftFileCandidates', fileRequest), { code: 'revoked' })
-  assert.equal(agents.size, 1)
+  assert.equal(ctx.agents.list().length, 1)
   const reduced = 'workspace-write'
   assert.deepEqual(await query(first.serverId, extra + '/', reduced), { ok: true, value: [] })
   assert.equal((await post(first.serverId, { request: { ...creation, creationRequestId: 'reduce', permissionPreset: reduced } })).ok, true)
@@ -3574,6 +3601,11 @@ test('D23-5 e2e: sessionStatus/mark & sessionStatus/follow enforce share filteri
       state: { ...hiddenRec, sessionId: V('s-hidden') },
     })
 
+    const action = { type: 'acknowledge', throughTurn: 2, completionToken: hiddenRec.completion.token }
+    const acknowledged = await localGateway.rpcBridge('sessionStatus/mark', { args: { sessionId: V('s-hidden'), action } })
+    assert.equal(acknowledged.ok, true)
+    assert.deepEqual(markCalls.at(-1), { sessionId: 's-hidden', action })
+    // Older Hosts receive the original top-level token unchanged.
     const markObserved = (sessionId, completionToken) => localGateway.rpcBridge('sessionStatus/mark', {
       args: { sessionId: V(sessionId), completionToken },
     })
@@ -3596,7 +3628,7 @@ test('D23-5 e2e: sessionStatus/mark & sessionStatus/follow enforce share filteri
     const revokedMark = await markObserved('s-hidden', hiddenRec.completion.token)
     assert.equal(revokedMark.ok, false)
     assert.equal(revokedMark.error.code, 'not-shared')
-    assert.equal(markCalls.length, 2)
+    assert.equal(markCalls.length, 3)
 
     // Uninstall / disconnect clears remote records cleanly
     handle.uninstall()

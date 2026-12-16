@@ -27,6 +27,7 @@ import { isVirtual, fromVirtual } from './virtual-id.js'
 import { MAX_UPLOAD_BYTES } from './upload-limits.js'
 import type { BridgeLocator, NormalizedBridgeRoute, NormalizedDeclaration } from './plugin-bridge.js'
 import { BRIDGE_METHODS, DEFAULT_ROUTE_BODY_BYTES } from './plugin-bridge.js'
+import { isPlainObject as isRecord } from './plain-object.js'
 
 export { fromVirtual }
 
@@ -186,6 +187,7 @@ export interface NormalizedAdapter {
   /** What went into the registry: version = the bridge version, digest
    * = {@link digest}, routes = the forwardable (non-local) ones. */
   declaration: NormalizedDeclaration
+  defaultConsent: boolean
   hooks: AdapterHooks
 }
 
@@ -201,10 +203,6 @@ const MAX_ROUTES = 64
  * maxBody allows — both read the one constant since PB-20; raw media
  * uploads are exactly what an adapter exists to carry. */
 export const MAX_ADAPTER_BODY_BYTES = MAX_UPLOAD_BYTES
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 function fail(field: string, detail: string): never {
   throw new Error(`invalid adapter, ${field}: ${detail}`)
@@ -249,11 +247,14 @@ function validateRequiresSurface(value: unknown, index: number): string | readon
 export function normalizeAdapter(input: unknown, installedVersion: string, options?: { surfaceDigest?: string }): NormalizedAdapter {
   if (!isRecord(input)) fail('adapter', 'expected an object')
   for (const key of Object.keys(input)) {
-    if (key !== 'plugin' && key !== 'versions' && key !== 'routes' && key !== 'client' && key !== 'server' && key !== 'surfaces' && key !== 'bridgeVersion') {
+    if (key !== 'plugin' && key !== 'versions' && key !== 'routes' && key !== 'client' && key !== 'server' && key !== 'surfaces' && key !== 'bridgeVersion' && key !== 'defaultConsent') {
       fail(key, 'unknown field (typo guard)')
     }
   }
-  const { plugin, versions, routes, bridgeVersion } = input
+  const { plugin, versions, routes, bridgeVersion, defaultConsent } = input
+  if (defaultConsent !== undefined && typeof defaultConsent !== 'boolean') {
+    fail('defaultConsent', 'must be a boolean')
+  }
   if (typeof plugin !== 'string' || plugin === '' || plugin.length > 214 || !PLUGIN_PATTERN.test(plugin)) {
     fail('plugin', `"${String(plugin)}" is not an npm package name`)
   }
@@ -464,7 +465,7 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
       hooks.server = { request: (ctx) => server.request!(ctx) }
     }
   }
-  return { plugin, versions: [...versions] as string[], installedVersion, routes: normalized, digest, declaration, hooks }
+  return { plugin, versions: [...versions] as string[], installedVersion, routes: normalized, digest, declaration, defaultConsent: defaultConsent === true, hooks }
 }
 
 /** The digest of one adapter's route table: sha256 over a canonical JSON of

@@ -190,6 +190,7 @@ export interface NormalizedAdapter {
     /** What went into the registry: version = the bridge version, digest
      * = {@link digest}, routes = the forwardable (non-local) ones. */
     declaration: NormalizedDeclaration;
+    defaultConsent: boolean;
     hooks: AdapterHooks;
 }
 /** The body cap an ADAPTER route may declare: the relay's own upload

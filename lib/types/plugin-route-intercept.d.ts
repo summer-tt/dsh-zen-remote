@@ -116,7 +116,12 @@ export interface InstallPluginRouteInterceptOptions {
     /** Throttle window (ms) for repeated `plugin route/upgrade refused` `log` lines
      * keyed by `${kind}:${plugin}:${reason}`; defaults to 5 minutes (`0` disables). */
     refusalLogWindowMs?: number;
+    /** Throttle window (ms) for `onTelemetryRefusal` on repeated WebSocket
+     * upgrade refusals keyed by `${plugin}:${reason}`; defaults to 5 minutes
+     * (`0` disables). */
+    refusalTelemetryWindowMs?: number;
     now?: () => number;
+    onTelemetryRefusal?: (reason: string) => void;
 }
 export interface PluginRouteInterceptHandle {
     uninstall(): void;

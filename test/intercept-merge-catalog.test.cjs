@@ -1869,6 +1869,287 @@ test('PB-26a: a nudge that lands BEFORE the $events stream opens is served at th
   await iterator.return?.(undefined)
 })
 
+test('0.3.0-alpha.1 rewind/rewind: nudges summarySync and emits api-session/added for workspace-less child', async () => {
+  const relay = createControllableRelay()
+  relay.invokeValues = {
+    'session/modelCatalog': SERVER_CATALOG,
+    'session/list': { items: [] },
+    'rewind/rewind': { newSessionId: 'rewound-no-ws', sourceArchived: true },
+  }
+  enforceSessionListWireShape(relay)
+  const { gateway, iterator, localGate } = await openMergedEvents(relay)
+  localGate.push(READY)
+  await readSome(iterator, 1)
+  await waitForStream(relay, 1)
+  const listCalls = () => relay.invokes.filter((call) => call.namespace === 'session' && call.method === 'list').length
+  assert.equal(listCalls(), 0)
+
+  relay.invokeValues['session/list'] = {
+    items: [{ sessionId: 'rewound-no-ws', origin: 'rewind', updatedAt: 100 }],
+  }
+  const rewindRes = await gateway.rpcBridge(
+    'rewind/rewind',
+    { args: { request: { sessionId: toVirtual(SERVER_ID, 'src-no-ws'), retractedUserMessageId: 'msg-1' } } },
+    undefined,
+    gateway.operatorPeer(),
+  )
+  assert.equal(rewindRes.ok, true)
+  assert.deepEqual(rewindRes.value, { newSessionId: toVirtual(SERVER_ID, 'rewound-no-ws'), sourceArchived: true })
+
+  const [added] = await readSome(iterator, 1)
+  assert.deepEqual(added, {
+    type: 'emit',
+    event: 'api-session/added',
+    args: [{ sessionId: toVirtual(SERVER_ID, 'rewound-no-ws'), origin: 'rewind', updatedAt: 100 }],
+  })
+  assert.equal(listCalls(), 1)
+  await iterator.return?.(undefined)
+})
+
+test('0.3.0-alpha.1 rewind/rewind: summarySync retries first session/list timeout with bounded backoff and drains queued batches on rejection', async () => {
+  // 1. Single timeout while still online schedules +2s retry and recovers child announce
+  {
+    const { clock, advance } = manualClock()
+    const relay = createControllableRelay()
+    relay.invokeValues = {
+      'session/modelCatalog': SERVER_CATALOG,
+      'session/list': { items: [{ sessionId: 'rewound-timeout-ok', origin: 'rewind', updatedAt: 100 }] },
+      'rewind/rewind': { newSessionId: 'rewound-timeout-ok', sourceArchived: true },
+    }
+    enforceSessionListWireShape(relay)
+    const baseInvoke = relay.invoke.bind(relay)
+    let failFirstList = true
+    relay.invoke = function (ns, m, args, signal) {
+      if (ns === 'session' && m === 'list' && failFirstList) {
+        failFirstList = false
+        relay.invokes.push({ namespace: ns, method: m, args, signal })
+        return Promise.reject(new RelayError('timeout', 'timed out'))
+      }
+      return baseInvoke(ns, m, args, signal)
+    }
+    const { gateway, iterator, localGate } = await openMergedEvents(relay, { clock })
+    localGate.push(READY)
+    await readSome(iterator, 1)
+    await waitForStream(relay, 1)
+
+    const rewindRes = await gateway.rpcBridge(
+      'rewind/rewind',
+      { args: { request: { sessionId: toVirtual(SERVER_ID, 'src-no-ws'), retractedUserMessageId: 'msg-1' } } },
+      undefined,
+      gateway.operatorPeer(),
+    )
+    assert.equal(rewindRes.ok, true)
+    await flushAsync()
+    const listCalls = () => relay.invokes.filter((call) => call.namespace === 'session' && call.method === 'list').length
+    assert.equal(listCalls(), 1, 'first list timed out while online')
+
+    await advance(2_000)
+    const [added] = await readSome(iterator, 1)
+    assert.deepEqual(added, {
+      type: 'emit',
+      event: 'api-session/added',
+      args: [{ sessionId: toVirtual(SERVER_ID, 'rewound-timeout-ok'), origin: 'rewind', updatedAt: 100 }],
+    })
+    assert.equal(listCalls(), 2)
+    await iterator.return?.(undefined)
+  }
+
+  // 2. Queued mid-flight batch runs immediately after rejection without waiting 2s, while failed id keeps backoff
+  {
+    const { clock, advance } = manualClock()
+    const relay = createControllableRelay()
+    relay.invokeValues = {
+      'session/modelCatalog': SERVER_CATALOG,
+      'rewind/rewind': { newSessionId: 'rewound-q1', sourceArchived: true },
+    }
+    enforceSessionListWireShape(relay)
+    const baseInvoke = relay.invoke.bind(relay)
+    const pendingLists = []
+    relay.invoke = function (ns, m, args, signal) {
+      if (ns === 'session' && m === 'list') {
+        relay.invokes.push({ namespace: ns, method: m, args, signal })
+        return new Promise((resolve, reject) => pendingLists.push({ resolve, reject }))
+      }
+      return baseInvoke(ns, m, args, signal)
+    }
+    const { gateway, iterator, localGate, handle } = await openMergedEvents(relay, { clock })
+    localGate.push(READY)
+    await readSome(iterator, 1)
+    await waitForStream(relay, 1)
+
+    await gateway.rpcBridge(
+      'rewind/rewind',
+      { args: { request: { sessionId: toVirtual(SERVER_ID, 'src-q1'), retractedUserMessageId: 'msg-1' } } },
+      undefined,
+      gateway.operatorPeer(),
+    )
+    await flushAsync()
+    assert.equal(pendingLists.length, 1)
+
+    handle.nudgeSummarySync([toVirtual(SERVER_ID, 'midflight-id')])
+    await flushAsync()
+    assert.equal(pendingLists.length, 1, 'mid-flight batch queued while round 1 in flight')
+
+    pendingLists[0].reject(new RelayError('timeout', 'timed out'))
+    await flushAsync()
+    assert.equal(pendingLists.length, 2, 'queued midflight-id drains immediately on rejection')
+
+    pendingLists[1].resolve({ items: [{ sessionId: 'midflight-id', updatedAt: 80 }] })
+    const [addedMid] = await readSome(iterator, 1)
+    assert.deepEqual(addedMid.args, [{ sessionId: toVirtual(SERVER_ID, 'midflight-id'), updatedAt: 80 }])
+
+    await advance(2_000)
+    assert.equal(pendingLists.length, 3, 'failed round-1 id retries at +2s')
+    pendingLists[2].resolve({
+      items: [
+        { sessionId: 'midflight-id', updatedAt: 80 },
+        { sessionId: 'rewound-q1', origin: 'rewind', updatedAt: 100 },
+      ],
+    })
+    const [addedQ1] = await readSome(iterator, 1)
+    assert.deepEqual(addedQ1.args, [{ sessionId: toVirtual(SERVER_ID, 'rewound-q1'), origin: 'rewind', updatedAt: 100 }])
+    await iterator.return?.(undefined)
+  }
+})
+
+test('0.3.0-alpha.1 rewind/rewind: deduplicates queued mid-flight ids so status flips do not exhaust retry budget', async () => {
+  const { clock, advance } = manualClock()
+  const relay = createControllableRelay()
+  relay.invokeValues = {
+    'session/modelCatalog': SERVER_CATALOG,
+    'rewind/rewind': { newSessionId: 'rewound-dup', sourceArchived: true },
+  }
+  enforceSessionListWireShape(relay)
+  const baseInvoke = relay.invoke.bind(relay)
+  let resolveRound0
+  let listRound = 0
+  relay.invoke = function (ns, m, args, signal) {
+    if (ns === 'session' && m === 'list') {
+      relay.invokes.push({ namespace: ns, method: m, args, signal })
+      listRound += 1
+      if (listRound === 1) {
+        return new Promise((resolve) => {
+          resolveRound0 = resolve
+        })
+      }
+      if (listRound === 2) {
+        return Promise.reject(new RelayError('timeout', 'timed out'))
+      }
+      return Promise.resolve({
+        items: [
+          { sessionId: 'other-id', updatedAt: 10 },
+          { sessionId: 'rewound-dup', origin: 'rewind', updatedAt: 100 },
+        ],
+      })
+    }
+    return baseInvoke(ns, m, args, signal)
+  }
+  const { gateway, iterator, localGate, handle } = await openMergedEvents(relay, { clock })
+  localGate.push(READY)
+  await readSome(iterator, 1)
+  await waitForStream(relay, 1)
+
+  handle.nudgeSummarySync([toVirtual(SERVER_ID, 'other-id')])
+  await flushAsync()
+  assert.equal(listRound, 1)
+
+  // Queue 'rewound-dup' three times while round 0 is still in flight (rewind + running true + running false)
+  await gateway.rpcBridge(
+    'rewind/rewind',
+    { args: { request: { sessionId: toVirtual(SERVER_ID, 'src-dup'), retractedUserMessageId: 'msg-1' } } },
+    undefined,
+    gateway.operatorPeer(),
+  )
+  relay.streams[0].gate.push({ type: 'emit', event: 'api-session/status', args: ['rewound-dup', true] })
+  relay.streams[0].gate.push({ type: 'emit', event: 'api-session/status', args: ['rewound-dup', false] })
+  await readSome(iterator, 2)
+  await flushAsync()
+  assert.equal(listRound, 1)
+
+  resolveRound0({ items: [{ sessionId: 'other-id', updatedAt: 10 }] })
+  const [addedOther] = await readSome(iterator, 1)
+  assert.deepEqual(addedOther.args, [{ sessionId: toVirtual(SERVER_ID, 'other-id'), updatedAt: 10 }])
+  await flushAsync()
+  assert.equal(listRound, 2, 'single deduplicated round ran for rewound-dup and timed out once')
+
+  await advance(2_000)
+  assert.equal(listRound, 3, 'rewound-dup still has retry budget and retries at +2s')
+  const [addedDup] = await readSome(iterator, 1)
+  assert.deepEqual(addedDup.args, [{ sessionId: toVirtual(SERVER_ID, 'rewound-dup'), origin: 'rewind', updatedAt: 100, running: false }])
+  await iterator.return?.(undefined)
+})
+
+test('0.3.0-alpha.1 rewind/rewind: reconnect summary timeout after offline timer expiry still retries child announce', async () => {
+  const { clock, advance } = manualClock()
+  const relay = createControllableRelay()
+  relay.invokeValues = {
+    'session/modelCatalog': SERVER_CATALOG,
+    'session/list': { items: [] },
+    'rewind/rewind': { newSessionId: 'rewound-offline-reconn', sourceArchived: true },
+  }
+  enforceSessionListWireShape(relay)
+  const baseInvoke = relay.invoke.bind(relay)
+  let listMode = 'fail-first'
+  relay.invoke = function (ns, m, args, signal) {
+    if (ns === 'session' && m === 'list') {
+      if (listMode === 'fail-first') {
+        listMode = 'normal'
+        relay.invokes.push({ namespace: ns, method: m, args, signal })
+        return Promise.reject(new RelayError('timeout', 'timed out'))
+      }
+      if (listMode === 'fail-next-summary') {
+        listMode = 'normal'
+        relay.invokes.push({ namespace: ns, method: m, args, signal })
+        return Promise.reject(new RelayError('timeout', 'timed out'))
+      }
+    }
+    return baseInvoke(ns, m, args, signal)
+  }
+  const { gateway, iterator, localGate } = await openMergedEvents(relay, { clock })
+  localGate.push(READY)
+  await readSome(iterator, 1)
+  await waitForStream(relay, 1)
+  const listCalls = () => relay.invokes.filter((call) => call.namespace === 'session' && call.method === 'list').length
+
+  // First attempt fails at t=0 -> retry scheduled at +2s
+  await gateway.rpcBridge(
+    'rewind/rewind',
+    { args: { request: { sessionId: toVirtual(SERVER_ID, 'src-offline-reconn'), retractedUserMessageId: 'msg-1' } } },
+    undefined,
+    gateway.operatorPeer(),
+  )
+  await flushAsync()
+  assert.equal(listCalls(), 1)
+
+  // Go offline before 2s and let timer fire offline so retryAt clears
+  await advance(500)
+  relay.transition('offline')
+  await flushAsync()
+  await advance(1_500)
+  assert.equal(listCalls(), 1)
+
+  // Reconnect coalesces status and summary into one list, which times out.
+  relay.invokeValues['session/list'] = {
+    items: [{ sessionId: 'rewound-offline-reconn', origin: 'rewind', updatedAt: 100 }],
+  }
+  listMode = 'fail-next-summary'
+  relay.transition('online')
+  await flushAsync()
+  const [refresh] = await readSome(iterator, 1)
+  assert.equal(refresh.event, 'llm/adapters-updated')
+  assert.equal(listCalls(), 2)
+
+  await advance(2_000)
+  const [added] = await readSome(iterator, 1)
+  assert.deepEqual(added, {
+    type: 'emit',
+    event: 'api-session/added',
+    args: [{ sessionId: toVirtual(SERVER_ID, 'rewound-offline-reconn'), origin: 'rewind', updatedAt: 100 }],
+  })
+  assert.equal(listCalls(), 3)
+  await iterator.return?.(undefined)
+})
+
 const LOCAL_CATALOG = {
   default: { provider: 'deepseek-account', model: 'deepseek-v4-pro' },
   routableProviders: ['deepseek-account', 'openai-custom'],
@@ -1884,6 +2165,24 @@ const SERVER_CATALOG = {
   groups: [{ id: 'codex', name: 'Codex', models: [{ id: 'gpt-5.6-sol', name: 'GPT-5.6 Sol' }] }],
   failures: [{ id: 'server-broken', name: '服务端坏的', message: '远端坏了' }],
 }
+
+test('rc.2 models/localCatalog leaves personal settings local while models/catalog merges remote providers', async t => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const local = { ok: true, value: LOCAL_CATALOG }
+  gateway.spec.rpc = { 'models/catalog': local, 'models/localCatalog': local }
+  relay.invokeValue = SERVER_CATALOG
+  const { handle } = install(gateway, relay)
+  t.after(() => handle.uninstall())
+  const reads = relay.invokes.length
+  const settings = await gateway.rpcBridge('models/localCatalog', { args: {} })
+  assert.deepEqual(settings, local)
+  assert.equal(relay.invokes.length, reads)
+  const merged = await gateway.rpcBridge('models/catalog', { args: {} })
+  assert.equal(merged.ok, true)
+  assert.equal(merged.value.groups.at(-1).id, toVirtual(SERVER_ID, 'codex'))
+  assert.deepEqual((await gateway.rpcBridge('models/localCatalog', { args: {} })).value, LOCAL_CATALOG)
+})
 
 test('T52: session/modelCatalog merges the relay groups behind the local ones; offline and remote failures answer the local result', async () => {
   const gateway = new FakeTypertGateway()

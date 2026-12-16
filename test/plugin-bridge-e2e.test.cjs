@@ -1720,9 +1720,9 @@ test('e2e PB-24: a declarative v2 plugin — json-body, prefix, deny, rewriteIds
   }
 })
 
-test('rewind 0.24.1 to 0.26.0: authenticated Fetch routes use the session owner and enforce the live share', async (t) => {
+for (const version of ['0.26.0', '0.28.0']) test(`rewind 0.24.1 to ${version}: authenticated Fetch routes use the session owner and enforce the live share`, async (t) => {
   const adapter = normalizeAdapter(ADAPTERS.find(({ plugin }) => plugin === 'dsh-rewind-plugin'), '0.24.1')
-  const newerAdapter = normalizeAdapter(ADAPTERS.find(({ plugin }) => plugin === 'dsh-rewind-plugin'), '0.26.0')
+  const newerAdapter = normalizeAdapter(ADAPTERS.find(({ plugin }) => plugin === 'dsh-rewind-plugin'), version)
   assert.notEqual(newerAdapter.digest, adapter.digest)
   assert.notEqual(newerAdapter.declaration.version, adapter.declaration.version)
   const candidates = '/api/dsh-rewind/candidates'
@@ -1868,7 +1868,8 @@ test('rewind 0.24.1 to 0.26.0: authenticated Fetch routes use the session owner 
   assert.deepEqual(hostHits, [])
   assert.deepEqual(localHits, [])
 
-  const write = { sessionId: db, seq: 17, headSeq: 22, mode: 'both' }
+  const selector = version === '0.28.0' ? { messageId: 'm17' } : { seq: 17 }
+  const write = { sessionId: db, ...selector, headSeq: 22, mode: 'both' }
   const assertUnshared = async (response) => {
     assert.equal(response.status, 503)
     assert.deepEqual(await response.json(), { ok: false, error: {
@@ -1885,7 +1886,7 @@ test('rewind 0.24.1 to 0.26.0: authenticated Fetch routes use the session owner 
 
   for (const [pathname, body] of [
     [candidates, { sessionId: da }],
-    [preview, { sessionId: db, seq: 17 }],
+    [preview, { sessionId: db, ...selector }],
     [commit, write],
   ]) {
     const response = await post(pathname, body)
@@ -1903,9 +1904,9 @@ test('rewind 0.24.1 to 0.26.0: authenticated Fetch routes use the session owner 
   await assertUnshared(await post(commit, write))
   assert.deepEqual(hostHits, [
     { side: 'host-a', pathname: candidates, body: { sessionId } },
-    { side: 'host-b', pathname: preview, body: { sessionId, seq: 17 } },
-    { side: 'host-b', pathname: commit, body: { sessionId, seq: 17, headSeq: 22, mode: 'both' } },
-    { side: 'host-b', pathname: commit, body: { sessionId, seq: 17, headSeq: 22, mode: 'both' } },
+    { side: 'host-b', pathname: preview, body: { sessionId, ...selector } },
+    { side: 'host-b', pathname: commit, body: { sessionId, ...selector, headSeq: 22, mode: 'both' } },
+    { side: 'host-b', pathname: commit, body: { sessionId, ...selector, headSeq: 22, mode: 'both' } },
     { side: 'host-a', pathname: preview, body: { sessionId, seq: 99 } },
   ])
   assert.deepEqual(localHits, [])

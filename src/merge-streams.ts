@@ -1,4 +1,5 @@
 import { encodeServerIdZeroWidth, fromVirtual, isVirtual, toVirtual } from './virtual-id.js'
+import { isPlainObject } from './plain-object.js'
 
 export interface MergerIdentity {
   serverId: string
@@ -26,10 +27,6 @@ const ANNOTATION_LABEL_BY_LANG: Record<MergerLang, Record<Exclude<MergerAnnotati
 function resolveMergerLang(lang: MergerLang | (() => MergerLang) | undefined): MergerLang {
   const value = typeof lang === 'function' ? lang() : lang
   return value === 'en' ? 'en' : 'zh'
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function stringList(value: unknown): string[] {
@@ -1215,7 +1212,7 @@ export function virtualizeProjectionValue(
     if (!Array.isArray(value)) return value
     return value.map((id) => (typeof id === 'string' && id !== '' ? toVirtual(serverId, id) : id))
   }
-  if (key === 'workingDirectoryEnvironment') {
+  if (key === 'workingDirectoryEnvironment' || key === 'workingDirectoryHost') {
     if (!isPlainObject(value) || typeof value.id !== 'string' || value.id === '') return value
     return { ...value, id: toVirtual(serverId, value.id) }
   }
@@ -1436,8 +1433,8 @@ export interface SessionStatusMerger {
 
 /**
  * Merge local and remote `sessionStatus/follow` frames into a single stream
- * compatible with DSH's `RemoteSnapshotStream` (where every `baseline` replaces
- * the full table and `changed` upserts one record). Remote baselines never
+ * for ui-session-status. Each `baseline` replaces the full table, including
+ * later replacements on the same connection. `changed` upserts one record. Remote baselines never
  * travel raw so local or other servers' reading state is never wiped; they fold
  * in as virtualized `changed` frames once `localSeen` is established, or emit a
  * composed `baseline` when a server shrinks or disconnects.

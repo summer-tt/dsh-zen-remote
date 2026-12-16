@@ -280,8 +280,8 @@ export interface SessionStatusMerger {
 }
 /**
  * Merge local and remote `sessionStatus/follow` frames into a single stream
- * compatible with DSH's `RemoteSnapshotStream` (where every `baseline` replaces
- * the full table and `changed` upserts one record). Remote baselines never
+ * for ui-session-status. Each `baseline` replaces the full table, including
+ * later replacements on the same connection. `changed` upserts one record. Remote baselines never
  * travel raw so local or other servers' reading state is never wiped; they fold
  * in as virtualized `changed` frames once `localSeen` is established, or emit a
  * composed `baseline` when a server shrinks or disconnects.

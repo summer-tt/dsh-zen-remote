@@ -31,7 +31,7 @@ export type HeaderSessionHostIconProps = SessionHostIconProps & {
         getSnapshot(): boolean;
     };
 };
-export declare function HeaderSessionHostIcon({ appearance, sessionId, t, fallback, workspaceIconActive }: HeaderSessionHostIconProps): string | number | boolean | import("react").JSX.Element | Iterable<ReactNode> | null;
+export declare function HeaderSessionHostIcon({ appearance, sessionId, t, fallback, workspaceIconActive }: HeaderSessionHostIconProps): string | number | bigint | boolean | import("react").JSX.Element | Iterable<ReactNode> | Promise<string | number | bigint | boolean | import("react").ReactPortal | import("react").ReactElement<unknown, string | import("react").JSXElementConstructor<any>> | Iterable<ReactNode> | null | undefined> | null;
 export type SidebarSessionHostHoverProps = SessionHostIconProps & PropsRuntime<'sidebar.session.row.hover'>;
 export declare function SidebarSessionHostHover({ appearance, sessionId, useSessions, t }: SidebarSessionHostHoverProps): import("react").JSX.Element | null;
 //# sourceMappingURL=SessionHostIcon.d.ts.map

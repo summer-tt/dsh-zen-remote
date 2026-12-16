@@ -146,6 +146,7 @@ export {
   buildKeylessInviteUri,
   formatInviteUri,
   isLoopbackOrPrivateHostname,
+  isOfficialGatewayHost,
   parseGatewayJoinInput,
   parseInviteUri,
   PEER_INVITE_DEFAULT_PORT,

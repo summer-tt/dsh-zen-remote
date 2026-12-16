@@ -67,6 +67,7 @@ import { readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { isPlainObject } from './plain-object.js'
 
 export const FINGERPRINT_UNAVAILABLE = 'unavailable'
 
@@ -89,7 +90,7 @@ export const FINGERPRINT_GROUP_PACKAGES: Readonly<Record<string, string>> = {
   files: '@deepseek-ai/dsh-api-workspace-files',
   subagent: '@deepseek-ai/dsh-subagent',
   goal: '@deepseek-ai/dsh-goal',
-  terminal: '@deepseek-ai/dsh-terminal',
+  terminal: '@deepseek-ai/dsh-api-terminal-controller',
   officeKit: '@deepseek-ai/dsh-office-kit',
   agentTeam: '@deepseek-ai/dsh-agent-team',
   userQuestions: '@deepseek-ai/dsh-user-questions',
@@ -99,8 +100,11 @@ export const FINGERPRINT_GROUP_PACKAGES: Readonly<Record<string, string>> = {
   sessionStatus: '@deepseek-ai/dsh-client-ui-session-status',
   models: '@deepseek-ai/dsh-api-settings-controller',
   fileReferences: '@deepseek-ai/dsh-file-reference',
-  sidechat: '@deepseek-ai/dsh-experimental-client-ui-sidechat',
-  environmentOption: '@deepseek-ai/dsh-experimental-client-ui-environment',
+  sidechat: '@deepseek-ai/dsh-client-ui-sidechat',
+  environmentOption: '@deepseek-ai/dsh-client-ui-environment',
+  execHostOption: '@deepseek-ai/dsh-client-ui-exec-host',
+  rewind: '@deepseek-ai/dsh-client-ui-rewind',
+  agentPresets: '@deepseek-ai/dsh-agent-preset-registry',
 }
 
 const FINGERPRINT_CHARS = 12
@@ -136,10 +140,6 @@ export interface RelayCompatVerdict {
    * of different normalization tiers and are therefore not comparable.
    * Never a difference. */
   unavailable: string[]
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function shortHash(text: string): string {

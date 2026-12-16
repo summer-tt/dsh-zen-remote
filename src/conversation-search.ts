@@ -1,3 +1,4 @@
+import { isPlainObject as isRecord } from './plain-object.js'
 import { fromVirtual, toVirtual } from './virtual-id.js'
 
 export const CONVERSATION_SEARCH_NAMESPACE = 'zenConversationSearch'
@@ -24,10 +25,6 @@ interface ConversationSearchService {
 export function isConversationSearchService(value: unknown): value is ConversationSearchService {
   return isRecord(value) && typeof value.search === 'function' &&
     typeof value.sessionHits === 'function' && typeof value.message === 'function'
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function hasOnlyFields(value: Record<string, unknown>, fields: readonly string[]): boolean {

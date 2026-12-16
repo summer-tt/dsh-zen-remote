@@ -26,6 +26,52 @@ function makeTestCert(dir, cn) {
   return fs.readFileSync(certPath, 'utf8')
 }
 
+test('HostedPwaManager: a newer receiver supersedes in-flight discovery and rejected lease updates are retried', async (t) => {
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-lease-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const first = Promise.withResolvers()
+  const leases = []
+  let lookups = 0
+  let edge = { relayId: 'old', generation: 1 }
+  let rejectLease = false
+  const manager = new HostedPwaManager({
+    dshHome: home,
+    identity: generatePeerIdentity(),
+    getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'test', ...edge }),
+    getLocalGatewayPort: () => null,
+    getHostedSecret: () => 'test',
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/assignment')) {
+        if (++lookups === 1) await first.promise
+        return Response.json({ enabled: true, routeId: 'route', fqdn: 'test.example.test', homeRelayId: lookups <= 2 ? 'other' : 'backup' })
+      }
+      if (url.endsWith('/leases')) {
+        leases.push(JSON.parse(init.body))
+        if (rejectLease) return new Response(null, { status: 503 })
+      }
+      return Response.json({ ok: true })
+    },
+  })
+  t.after(() => manager.stop())
+  const syncing = manager.syncOnce()
+  edge = { relayId: 'backup', generation: 2 }
+  await manager.syncOnce()
+  await manager.syncOnce()
+  first.resolve()
+  await syncing
+  await new Promise(setImmediate)
+  assert.deepEqual(leases, [{ homeRelayId: 'backup', generation: 2 }])
+  assert.equal(lookups, 2)
+  edge = { relayId: 'backup', generation: 3 }
+  rejectLease = true
+  assert.equal(await manager.syncOnce(), null)
+  rejectLease = false
+  await manager.syncOnce()
+  assert.deepEqual(leases.map(row => row.generation), [2, 3, 3])
+})
+
 test('HostedPwaManager + CSR: builds valid ECDSA PKCS#10 CSR, authenticates via Ed25519, syncs cert & ARI, redeems grant', async () => {
   const { buildEcdsaCsrPem, ensureHostedKeyMaterial } = await import(CSR_URL)
   const { HostedPwaManager } = await import(MANAGER_URL)
@@ -198,6 +244,118 @@ test('HostedPwaManager + CSR: builds valid ECDSA PKCS#10 CSR, authenticates via 
 
     manager.stop()
   } finally {
+    mockControlGateway.close()
+    mockLanGate.close()
+    fs.rmSync(home, { recursive: true, force: true })
+    fs.rmSync(certTemp, { recursive: true, force: true })
+  }
+})
+
+test('C-P1-2: HostedPwaManager clears local hosted route on network switch before reloading new cert with networkId', async () => {
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-switch-'))
+  const certTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-switch-cert-'))
+  const identity = generatePeerIdentity()
+  const routesByNet = {
+    'net-1': { routeId: 'route-1111', fqdn: 'd-route-1111.example.test', certPem: makeTestCert(certTemp, 'd-route-1111.example.test') },
+    'net-2': { routeId: 'route-2222', fqdn: 'd-route-2222.example.test', certPem: makeTestCert(certTemp, 'd-route-2222.example.test') },
+  }
+  let currentNetworkId = 'net-1'
+  let generation = 1
+  const reloadCalls = []
+
+  const gwPort = await freePort()
+  const lanGatePort = await freePort()
+  const mockControlGateway = http.createServer((req, res) => {
+    const netHdr = String(req.headers['x-zr-network-id'] || '')
+    const route = routesByNet[netHdr]
+    const pathname = new URL(req.url, 'http://x').pathname
+    let raw = ''
+    req.on('data', (c) => { raw += c })
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      if (pathname === '/api/v1/hosted-pwa/assignment') {
+        res.end(JSON.stringify({
+          ok: true,
+          data: {
+            enabled: true,
+            routeId: route.routeId,
+            generation: 1,
+            fqdn: route.fqdn,
+            homeRelayId: 'edge-1',
+            statusUrl: `https://${route.fqdn}/status`,
+            stunServers: [],
+          },
+        }))
+        return
+      }
+      if (pathname === '/api/v1/hosted-pwa/certificate-orders') {
+        res.end(JSON.stringify({
+          ok: true,
+          data: {
+            order: {
+              orderId: `ord-${netHdr}`,
+              routeId: route.routeId,
+              fqdn: route.fqdn,
+              status: 'ready',
+              certId: `cert-${netHdr}`,
+              certPem: route.certPem,
+              ariCertId: `ari-${netHdr}`,
+              expiresAt: Date.now() + 60 * 86400_000,
+              error: null,
+            },
+          },
+        }))
+        return
+      }
+      res.end(JSON.stringify({ ok: true, data: { route: { routeId: route.routeId, ready: true } } }))
+    })
+  })
+  const mockLanGate = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => { raw += c })
+    req.on('end', () => {
+      reloadCalls.push({ url: req.url, body: raw ? JSON.parse(raw) : {} })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+    })
+  })
+  await Promise.all([
+    new Promise((r) => mockControlGateway.listen(gwPort, '127.0.0.1', r)),
+    new Promise((r) => mockLanGate.listen(lanGatePort, '127.0.0.1', r)),
+  ])
+
+  const manager = new HostedPwaManager({
+    dshHome: home,
+    identity,
+    getContext: () => ({
+      gatewayOrigin: `http://127.0.0.1:${gwPort}`,
+      networkId: currentNetworkId,
+      relayId: 'edge-1',
+      generation,
+    }),
+    getLocalGatewayPort: () => lanGatePort,
+    getHostedSecret: () => 'sec',
+  })
+  try {
+    await manager.syncOnce()
+    assert.equal(reloadCalls.length, 1)
+    assert.equal(reloadCalls[0].url, '/lan-gate/hosted/reload-cert')
+    assert.equal(reloadCalls[0].body.networkId, 'net-1')
+    assert.equal(reloadCalls[0].body.routeId, 'route-1111')
+
+    currentNetworkId = 'net-2'
+    generation = 2
+    await manager.syncOnce()
+    assert.equal(reloadCalls.length, 3, 'network switch must clear prior local route before loading new cert')
+    assert.deepEqual(reloadCalls[1], { url: '/lan-gate/hosted/reload-cert', body: { clear: true } })
+    assert.equal(reloadCalls[2].url, '/lan-gate/hosted/reload-cert')
+    assert.equal(reloadCalls[2].body.networkId, 'net-2')
+    assert.equal(reloadCalls[2].body.routeId, 'route-2222')
+  } finally {
+    manager.stop()
     mockControlGateway.close()
     mockLanGate.close()
     fs.rmSync(home, { recursive: true, force: true })

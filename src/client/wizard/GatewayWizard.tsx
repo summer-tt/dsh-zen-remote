@@ -18,6 +18,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { Switch } from '@deepseek-ai/dsh-client-ui-primitives'
+import { REMOTE_STATUS_ROUTE } from '../../client-data/remote-status.ts'
 import type {
   AdminStatusBody,
   ClaimRouteBody,
@@ -44,21 +45,30 @@ import {
   CLIENT_PEER_TRUST_ROUTE,
   CLIENT_RECONNECT_ROUTE,
   CLIENT_STATUS_ROUTE,
+  CLIENT_TELEMETRY_ACK_ROUTE,
+  CLIENT_TELEMETRY_PREVIEW_ROUTE,
+  CLIENT_TELEMETRY_STEP_ROUTE,
   CLIENT_UNPAIR_ROUTE,
+  IDLE_HOURS_MAX,
   awaitClientStatusReady,
   canSubmitClientPairing,
   claimDeviceNameOf,
   deriveClientStatusView,
   derivePeerStatusView,
-  deriveRemoteEnvironmentsSupport,
   deriveSettingsView,
+  hoursField,
+  intField,
   normalizePairingCode,
-  resolveRemoteEnvironmentsControl,
-  resolveRemoteEnvironmentsPresentation,
+  resolveHostedPwaPresentation,
   shouldReloadAfterClientActivation,
   shouldShowPeerVersionPrompt,
+  shouldShowRemoteEnvironments,
   type GatewayHostedStatus,
+  type HostedPwaGuidance,
   type PeerStatusView,
+  type SettingsFieldName,
+  type SettingsFieldView,
+  type TelemetryPreviewBody,
 } from '../../client-data/settings-form.ts'
 import { qrPngDataUrl } from '../../client-data/qr.ts'
 import { readAdminBridgeRow, togglePluginConsent, type AdminBridgeRowView } from '../../client-data/plugin-bridge.ts'
@@ -84,7 +94,11 @@ import {
   formSeedOf,
   initialStep,
   isValidPort,
+  isVerifyPairingForUrl,
   isWizardConfigured,
+  normalizeVerifyUrl,
+  resolveActiveVerifyPairing,
+  type ActiveVerifyPairing,
   pairingSecondsLeft,
   stepAfterPick,
   targetHostSaveRole,
@@ -109,11 +123,19 @@ import { HostAppearanceEditor, HostAppearanceFields, LocalHostAppearance } from 
 import { getRemoteStatusStore } from '../../client-data/remote-status.ts'
 import { DEFAULT_PAIRED_HOST_ICON, isSessionHostId, resolveHostStyle, type HostAppearanceStore, type HostStyle } from '../../client-data/session-host-appearance.ts'
 import { confirmedAppearanceHost, readPendingHostAppearances, storePendingHostAppearances, storeHostAppearanceNotice, takeHostAppearanceNotice } from '../../client-data/paired-host-appearance.ts'
+import { clientConfig, notifyClientConfigChanged } from '../client-config.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
+import {
+  OPEN_WIZARD_EVENT,
+  consumePendingOpenWizardFocus,
+  notifyOnboardingRefresh,
+  type OpenWizardEventDetail,
+  type OpenWizardFocus,
+} from '../../client-data/desktop-onboarding.ts'
 import { OFFICIAL_GATEWAY, PeerOAuthPairing, type PeerOAuthActions, type PeerOAuthFooterState } from './PeerOAuthPairing.tsx'
 import { emptyPeerJoin, PeerAdvancedJoin, PeerAdvancedModal, validatePeerJoin, type PeerJoinConfig } from './PeerAdvancedJoin.tsx'
 import { assembleInviteUri, parseInviteUri } from '../../peer/invite.ts'
-import { PeerSuccess } from './PeerSuccess.tsx'
+import { PeerSuccess, ticketMatchesReadyUrl, type HostedSuccessTicket } from './PeerSuccess.tsx'
 import { MigrateCard } from './cards/MigrateCard.tsx'
 import { PortForwardCard } from './cards/PortForwardCard.tsx'
 import { ProxyCard } from './cards/ProxyCard.tsx'
@@ -127,6 +149,18 @@ export interface GatewayWizardProps extends PropsRuntime<'plugins.bundle.config'
 }
 
 type StartFailureKey = 'wizard.startFailedProbe' | 'wizard.startFailedRuntime' | 'wizard.startFailedGateway' | 'wizard.startFailedPair' | 'wizard.startFailedUrl'
+
+const IDLE_HOURS_FIELD_SPEC = hoursField('idleHours', IDLE_HOURS_MAX)
+const PUSH_DEBOUNCE_FIELD_SPEC = intField('pushDebounceMs', 0, Number.MAX_SAFE_INTEGER)
+const PUSH_LANG_OPTIONS = ['auto', 'zh', 'en'] as const
+
+const isBooleanValue = (value: unknown): value is boolean => typeof value === 'boolean'
+const isValidIdleHours = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= IDLE_HOURS_MAX
+const isValidDebounceMs = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0
+const isValidPushLang = (value: unknown): value is 'auto' | 'zh' | 'en' =>
+  value === 'auto' || value === 'zh' || value === 'en'
 
 function startFailureCopy(result: Extract<WizardVerifyStart, { ok: false }>): { key: StartFailureKey; params: Record<string, string> } {
   switch (result.reason) {
@@ -266,6 +300,7 @@ function peerJoinFailCopy(code: string, t: GatewayWizardProps['t']): string {
     case 'auth-failed': return t('wizard.peer.joinAuthFailed')
     case 'selection-expired': return t('wizard.peer.joinSelectionExpired')
     case 'rate-limited': return t('wizard.peer.joinRateLimited')
+    case 'official-gateway-use-oauth': return t('wizard.peer.officialBlockBody')
     default: return t('wizard.peer.joinFailed', { reason: code })
   }
 }
@@ -343,14 +378,19 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [autoShare, setAutoShare] = useState(true)
   const [allowRemoteEnvironments, setAllowRemoteEnvironments] = useState(false)
   const [allowRemoteEnvsBusy, setAllowRemoteEnvsBusy] = useState(false)
-  const [hostCapability, setHostCapability] = useState<{ dshVersion?: string; remoteEnvironmentsSupported?: boolean } | undefined>()
+  const [showRemoteEnvironments, setShowRemoteEnvironments] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
   const [savingConfig, setSavingConfig] = useState(false)
   const [hostSavedInSession, setHostSavedInSession] = useState(false)
   const [wizardStatus, setWizardStatus] = useState<WizardStatusBody | undefined>()
   const [gatewayReachable, setGatewayReachable] = useState(false)
-  const [viaGateway, setViaGateway] = useState(false)
-  const [statusLoaded, setStatusLoaded] = useState(false)
+  const [remoteStatus, setRemoteStatus] = useState<AdminStatusBody | {
+    hosted: true
+    peerOverview: AdminStatusBody['peerOverview']
+  }>()
+  const [statusFailed, setStatusFailed] = useState(false)
+  const viaGateway = remoteStatus !== undefined
+  const hosted = viaGateway && 'hosted' in remoteStatus
   const [allDevices, setAllDevices] = useState<readonly SettingsDeviceView[]>([])
   const [deviceBusy, setDeviceBusy] = useState(false)
   const [deviceError, setDeviceError] = useState(false)
@@ -360,8 +400,18 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [desktopPairBusy, setDesktopPairBusy] = useState(false)
   const [desktopCopied, setDesktopCopied] = useState(false)
   const [hostedStatus, setHostedStatus] = useState<GatewayHostedStatus | null>(null)
-  const [hostedTicketModal, setHostedTicketModal] = useState<{ loginUrl: string; qrDataUrl: string | null; expiresAt: number } | null>(null)
+  const [hostedGuidance, setHostedGuidance] = useState<HostedPwaGuidance | null>(null)
+  const [hostedTicketModal, setHostedTicketModal] = useState<HostedSuccessTicket | null>(null)
+  const [inlineHostedTicket, setInlineHostedTicket] = useState<HostedSuccessTicket | null>(null)
   const [hostedTicketBusy, setHostedTicketBusy] = useState(false)
+  const inlineTicketSeqRef = useRef(0)
+  const modalTicketSeqRef = useRef(0)
+  const activeOAuthNetworkRef = useRef<string | null>(null)
+  const prevPeerNetworkIdRef = useRef<string | undefined>(undefined)
+  const [advancedDetailsOpen, setAdvancedDetailsOpen] = useState(() => OFFICIAL_GATEWAY === '')
+  const lanAutoVerifiedRef = useRef(false)
+  const verifyOpSeqRef = useRef(0)
+  const startVerificationRef = useRef<() => Promise<void>>(async () => {})
   const [hostedUrlCopied, setHostedUrlCopied] = useState(false)
   const [hostedTicketCopied, setHostedTicketCopied] = useState(false)
   const [hostedWebPair, setHostedWebPair] = useState<{ code: string; expiresAt: number } | null>(null)
@@ -385,6 +435,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     setVersionDismissTick((n) => n + 1)
   }
   const [startResult, setStartResult] = useState<WizardVerifyStart | undefined>()
+  const [activePairing, setActivePairing] = useState<ActiveVerifyPairing | null>(null)
   const [probingUrl, setProbingUrl] = useState(false)
   const [webPairRequested, setWebPairRequested] = useState(false)
   const [poll, setPoll] = useState<WizardVerifyPoll | undefined>()
@@ -404,6 +455,64 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [peerView, setPeerView] = useState<PeerStatusView | undefined>()
   const [peerRefreshing, setPeerRefreshing] = useState(false)
   const [peerDismissBusy, setPeerDismissBusy] = useState(false)
+  const [telemetryPreview, setTelemetryPreview] = useState<TelemetryPreviewBody | null>(null)
+  const [telemetryViaBlocked, setTelemetryViaBlocked] = useState(false)
+  const [telemetryModalSaveError, setTelemetryModalSaveError] = useState<'saveFailed' | 'rowSyncFailed' | null>(null)
+  const flowIdRef = useRef<string | null>(null)
+  if (flowIdRef.current === null) {
+    const bytes = new Uint8Array(8)
+    if (typeof globalThis.crypto?.getRandomValues === 'function') {
+      globalThis.crypto.getRandomValues(bytes)
+    } else {
+      for (let i = 0; i < 8; i += 1) bytes[i] = Math.floor(Math.random() * 256)
+    }
+    flowIdRef.current = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  }
+  const emitSetupStep = useCallback((stepInput: {
+    role?: 'host' | 'client' | 'peer'
+    path: 'official_oauth' | 'self_hosted_invite' | 'caddy' | 'cloudflared' | 'external' | 'lan' | 'desktop_pair'
+    stage:
+      | 'role_picked'
+      | 'oauth_started'
+      | 'oauth_completed'
+      | 'invite_entered'
+      | 'caddy_setup'
+      | 'cf_setup'
+      | 'verify_started'
+      | 'verify_completed'
+      | 'device_paired'
+      | 'setup_completed'
+    outcome: 'enter' | 'ok' | 'fail' | 'cancel'
+    errorCode?: string
+    durationBucket?: 'lt1s' | '1-5s' | '5-30s' | '30-120s' | 'gt120s'
+  }): void => {
+    const flowId = flowIdRef.current
+    if (flowId === null) return
+    void fetch(CLIENT_TELEMETRY_STEP_ROUTE, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ flowId, surface: 'web_wizard', ...stepInput }),
+    }).catch(() => {})
+  }, [])
+  const refreshTelemetryPreview = useCallback(async (): Promise<TelemetryPreviewBody | null> => {
+    try {
+      const response = await fetch(CLIENT_TELEMETRY_PREVIEW_ROUTE)
+      if (response.status === 403) {
+        setTelemetryViaBlocked(true)
+        return null
+      }
+      if (!response.ok) return null
+      const body = (await response.json().catch(() => null)) as TelemetryPreviewBody | null
+      if (body?.ok === true) {
+        setTelemetryViaBlocked(false)
+        setTelemetryPreview(body)
+        return body
+      }
+      return null
+    } catch {
+      return null
+    }
+  }, [])
   const [peerJoin, setPeerJoin] = useState<PeerJoinConfig>(() => emptyPeerJoin('invite'))
   const peerJoinMode = peerJoin.mode
   const [peerSelfHosted, setPeerSelfHosted] = useState(false)
@@ -433,6 +542,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [renamingSelfBusy, setRenamingSelfBusy] = useState(false)
   const [bridgeRows, setBridgeRows] = useState<readonly AdminBridgeRowView[]>([])
   const [bridgeBusyPlugin, setBridgeBusyPlugin] = useState<string | null>(null)
+  const [adminFields, setAdminFields] = useState<Partial<Record<SettingsFieldName, SettingsFieldView>> | undefined>()
+  const [clientHideInactive, setClientHideInactive] = useState<boolean | undefined>()
+  const [advBusyField, setAdvBusyField] = useState<string | null>(null)
+  const [advOverrides, setAdvOverrides] = useState<Partial<Record<SettingsFieldName, unknown>>>({})
+  const [idleHoursDraft, setIdleHoursDraft] = useState('48')
+  const [idleHoursInvalid, setIdleHoursInvalid] = useState(false)
+  const [pushDebounceDraft, setPushDebounceDraft] = useState('15000')
+  const [pushDebounceInvalid, setPushDebounceInvalid] = useState(false)
   // PG-9-fix: the role-keep flag. The phone-PWA flows run under
   // wizardRole 'host' — when the user entered them from a PEER surface the
   // channel saves must write `role: 'peer'` (targetHostSaveRole), or the
@@ -449,6 +566,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         setTunnelCheck(undefined)
         setAdoptTunnelId(undefined)
         setStartResult(undefined)
+        setActivePairing(null)
         setPoll(undefined)
         setWebPairRequested(false)
       }
@@ -496,7 +614,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const savedClient = config.savedRoleIsClient()
   const savedPeer = config.savedRoleIsPeer()
   const effectiveClient = savedClient || (probedRole === 'client' && !config.rowRoleKnown())
-  const effectivePeer = savedPeer || (probedRole === 'peer' && !config.rowRoleKnown())
+  const effectivePeer = hosted || remoteStatus?.config?.values?.role === 'peer' || savedPeer || (probedRole === 'peer' && !config.rowRoleKnown())
 
   useEffect(() => {
     if (config.rowRoleKnown()) return
@@ -630,6 +748,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
   useEffect(() => {
     if (modalOpen) return
+    inlineTicketSeqRef.current += 1
+    activeOAuthNetworkRef.current = null
+    setInlineHostedTicket(null)
     setPeerSelfHosted(false)
     setPeerStep(0)
     setPeerJoin(emptyPeerJoin('invite'))
@@ -638,7 +759,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     setPeerSelectionToken('')
     setPeerCandidateNetworks([])
     setPeerSelectedNetId('')
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- stable setters only
   }, [modalOpen])
 
   useEffect(() => {
@@ -664,9 +784,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         await new Promise((resolve) => setTimeout(resolve, 350))
         try {
           const probe = await fetch(CLIENT_PEER_STATUS_ROUTE)
-          if (probe.ok) break
+          if (probe.ok) {
+            setProbedRole('peer')
+            break
+          }
         } catch {}
       }
+      notifyOnboardingRefresh()
     } else if (trimmedName !== '' && trimmedName !== currentRowName) {
       await props.saveRowFields({ serverName: trimmedName })
     }
@@ -692,10 +816,26 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }
 
+  const prevOAuthStageRef = useRef<PeerOAuthFooterState['stage']>('input')
+  useEffect(() => {
+    const prev = prevOAuthStageRef.current
+    const cur = peerOAuthUi.stage
+    if (prev === cur) return
+    prevOAuthStageRef.current = cur
+    if (cur === 'authorize') {
+      emitSetupStep({ role: 'peer', path: 'official_oauth', stage: 'oauth_started', outcome: 'enter' })
+    } else if (cur === 'select') {
+      emitSetupStep({ role: 'peer', path: 'official_oauth', stage: 'oauth_completed', outcome: 'ok' })
+    } else if (cur === 'online') {
+      emitSetupStep({ role: 'peer', path: 'official_oauth', stage: 'setup_completed', outcome: 'ok' })
+    }
+  }, [peerOAuthUi.stage, emitSetupStep])
+
   const runPeerJoin = async (): Promise<void> => {
     setFormError(null)
     setPeerFail(null)
     setWizardRole('peer')
+    emitSetupStep({ role: 'peer', path: 'self_hosted_invite', stage: 'invite_entered', outcome: 'enter' })
     const usingSelectionStep = peerJoinMode === 'gateway' && peerSelectionToken !== '' && peerSelectedNetId !== ''
     const rawInput = peerGatewayUrl.trim()
     const advancedError = validatePeerJoin(peerJoin)
@@ -730,6 +870,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         networks?: Array<{ id: string; name: string }>
       }
       if (response.ok && body.ok === true) {
+        emitSetupStep({ role: 'peer', path: 'self_hosted_invite', stage: 'device_paired', outcome: 'ok' })
         setSelfHostedAdvancedOpen(false)
         setPeerJoin(emptyPeerJoin('invite'))
         setPeerGatewayPassword('')
@@ -752,6 +893,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         setPeerView(undefined)
         setStep('verify')
         await loadPeerStatus()
+        notifyOnboardingRefresh()
       } else if (peerJoinMode === 'gateway' && body?.error?.code === 'select-network' && Array.isArray(body.networks) && body.networks.length > 0) {
         setPeerGatewayPassword('')
         setPeerSelectionToken(typeof body.selectionToken === 'string' ? body.selectionToken : '')
@@ -766,9 +908,17 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           setPeerSelectedNetId('')
         }
         setPeerFail(errCode === 'invalid-invite' && peerJoinMode === 'gateway' ? 'invalid-gateway' : errCode)
+        emitSetupStep({
+          role: 'peer',
+          path: 'self_hosted_invite',
+          stage: 'device_paired',
+          outcome: 'fail',
+          errorCode: errCode.includes('timeout') ? 'timeout' : 'unknown',
+        })
       }
     } catch {
       setPeerFail('unexpected')
+      emitSetupStep({ role: 'peer', path: 'self_hosted_invite', stage: 'device_paired', outcome: 'fail', errorCode: 'network_error' })
     } finally {
       setPeerBusy(false)
     }
@@ -839,25 +989,37 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     const mine = ++hostTicketRef.current
     try {
       const [wizardResponse, adminResponse, bridgeResponse] = await Promise.all([
-        fetch(WIZARD_STATUS_ROUTE),
-        fetch(ADMIN_STATUS_ROUTE),
-        fetch(ADMIN_PLUGIN_BRIDGE_ROUTE).catch(() => undefined),
+        viaGateway ? undefined : fetch(WIZARD_STATUS_ROUTE).catch(() => undefined),
+        hosted ? undefined : fetch(ADMIN_STATUS_ROUTE),
+        viaGateway ? undefined : fetch(ADMIN_PLUGIN_BRIDGE_ROUTE).catch(() => undefined),
       ])
-      if (wizardResponse.ok) {
+      // Hosted HTTP and WebRTC both deny admin routes. After that explicit
+      // verdict, poll only the authenticated, read-only peer summary.
+      if (hosted || (adminResponse?.status === 403 && (await adminResponse.json())?.reason === 'hosted-forbidden')) {
+        const summary = await fetch(REMOTE_STATUS_ROUTE)
+          .then(response => response.ok ? response.json() : undefined)
+          .catch(() => undefined)
+        if (mine !== hostTicketRef.current) return
+        const connected = summary?.peerMode === true
+        setStatusFailed(!connected)
+        setRemoteStatus({ hosted: true, peerOverview: connected ? summary.peerOverview : undefined })
+        return
+      }
+      if (wizardResponse?.ok) {
         const body = (await wizardResponse.json()) as WizardStatusBody
         if (mine === hostTicketRef.current && body?.ok === true) setWizardStatus(body)
       }
-      if (adminResponse.ok) {
-        const body = (await adminResponse.json()) as AdminStatusBody
-        if (mine === hostTicketRef.current && body?.ok === true) {
+      const body = adminResponse?.ok ? (await adminResponse.json()) as AdminStatusBody : undefined
+      if (mine === hostTicketRef.current) {
+        setShowRemoteEnvironments(shouldShowRemoteEnvironments(body))
+        setStatusFailed(body?.ok !== true)
+        if (body?.ok === true) {
           setGatewayReachable(body.gatewayReachable === true)
-          setViaGateway(body.viaGateway === true)
+          setRemoteStatus(body.viaGateway === true ? body : undefined)
           setHostedStatus(body.gateway?.hosted ?? null)
-          setHostCapability({
-            ...(typeof body.dshVersion === 'string' ? { dshVersion: body.dshVersion } : {}),
-            ...(typeof body.remoteEnvironmentsSupported === 'boolean' ? { remoteEnvironmentsSupported: body.remoteEnvironmentsSupported } : {}),
-          })
+          setHostedGuidance(body.hostedGuidance ?? null)
           const derived = deriveSettingsView(body, { now: Date.now() })
+          if (body.config !== undefined) setAdminFields(derived.fields)
           setAllDevices(derived.devices)
           if (derived.pairing?.role === 'desktop-client' && typeof body.gateway?.pairing?.expiresAt === 'number') {
             setDesktopPairing({ code: derived.pairing.code, expiresAt: body.gateway.pairing.expiresAt })
@@ -875,14 +1037,22 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           setBridgeRows(parsed)
         }
       }
-      if (mine === hostTicketRef.current) setStatusLoaded(true)
     } catch {
+      if (mine === hostTicketRef.current) {
+        setShowRemoteEnvironments(false)
+        setStatusFailed(true)
+      }
     }
-  }, [])
+  }, [viaGateway, hosted])
 
   const refreshPeerOverview = useCallback(async (): Promise<void> => {
+    if (viaGateway) {
+      setPeerRefreshing(true)
+      try { await loadHostStatus() } finally { setPeerRefreshing(false) }
+      return
+    }
     await Promise.all([loadPeerStatus({ manual: true }), loadHostStatus()])
-  }, [loadPeerStatus, loadHostStatus])
+  }, [viaGateway, loadPeerStatus, loadHostStatus])
 
   const saveSelfDeviceName = async (draft: string): Promise<void> => {
     const trimmed = draft.trim()
@@ -904,9 +1074,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
   const toggleWizardPluginConsent = async (plugin: string, allow: boolean): Promise<void> => {
     setBridgeBusyPlugin(plugin)
+    const prevRows = bridgeRows
+    setBridgeRows((rows) => rows.map((row) => (row.plugin === plugin ? { ...row, consent: allow } : row)))
     try {
       let current: Record<string, boolean> = {}
-      const raw = config.rowValue('pluginBridgeConsent')
+      const raw = config.rowValue('pluginBridgeConsent') ?? adminFields?.pluginBridgeConsent?.value
       if (typeof raw === 'string' && raw.trim() !== '') {
         try {
           const parsed: unknown = JSON.parse(raw)
@@ -918,9 +1090,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         current = raw as Record<string, boolean>
       }
       const next = togglePluginConsent(current, plugin, allow)
-      await props.saveRowFields({ pluginBridgeConsent: JSON.stringify(next) })
+      await props.saveRowFields({ pluginBridgeConsent: next })
       await loadHostStatus()
     } catch {
+      setBridgeRows(prevRows)
     } finally {
       setBridgeBusyPlugin(null)
     }
@@ -938,6 +1111,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       return () => clearInterval(handle)
     }
     if (effectivePeer) {
+      // Paired browsers get the aggregate from the admin poll below.
+      if (viaGateway) return
       void loadPeerStatus()
       const handle = setInterval(() => { void loadPeerStatus() }, 5000)
       return () => clearInterval(handle)
@@ -945,7 +1120,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     void loadHostStatus()
     const handle = setInterval(() => { void loadHostStatus() }, 5000)
     return () => clearInterval(handle)
-  }, [effectiveClient, effectivePeer, loadClientStatus, loadPeerStatus, loadHostStatus])
+  }, [effectiveClient, effectivePeer, viaGateway, loadClientStatus, loadPeerStatus, loadHostStatus])
 
   const runDeviceAction = async (payload: Record<string, unknown>): Promise<void> => {
     setDeviceBusy(true)
@@ -1027,39 +1202,152 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }, [wizardStatus, effectiveClient, effectivePeer])
 
   const pollVerdict = poll?.result
+  const prevPollVerdictRef = useRef<WizardVerifyPoll['result'] | undefined>(undefined)
   useEffect(() => {
-    const active = webPairRequested
-      && startResult?.ok === true
-      && startResult.pairingCode !== ''
-      && (pollVerdict === undefined || pollVerdict === 'not-started' || pollVerdict === 'pending')
-    if (!active) return
+    if (pollVerdict === prevPollVerdictRef.current) return
+    prevPollVerdictRef.current = pollVerdict
+    const stepPath: 'caddy' | 'cloudflared' | 'external' | 'lan' = path
+    const saveRole = targetHostSaveRole(keepPeerRole)
+    if (pollVerdict === 'pass') {
+      emitSetupStep({ role: saveRole, path: stepPath, stage: 'verify_completed', outcome: 'ok' })
+      emitSetupStep({ role: saveRole, path: stepPath, stage: 'setup_completed', outcome: 'ok' })
+    } else if (pollVerdict === 'cookie-insecure' || pollVerdict === 'code-expired' || pollVerdict === 'stale') {
+      emitSetupStep({
+        role: saveRole,
+        path: stepPath,
+        stage: 'verify_completed',
+        outcome: 'fail',
+        errorCode: pollVerdict === 'code-expired' ? 'token_expired' : 'probe_failed',
+      })
+    }
+  }, [pollVerdict, path, keepPeerRole, emitSetupStep])
+  const disabled = !effectiveClient && viaGateway
+  const tokenSaved = wizardStatus?.cfTokenConfigured === true || tokenNotice === 'saved'
+  const effectiveCfToken = cfToken.trim() !== '' ? cfToken : (tokenSaved ? '__SAVED__' : '')
+  const readiness = useMemo(
+    () => configureReadiness(path, { domain, httpsPort, cfToken: effectiveCfToken, serverUrl }),
+    [path, domain, httpsPort, effectiveCfToken, serverUrl],
+  )
+
+  const resolvedVerifyUrl = useMemo(() => {
+    let raw = ''
+    if (path === 'external' || path === 'lan') {
+      const trimmed = serverUrl.trim()
+      if (trimmed !== '') raw = trimmed
+    }
+    if (raw === '' && readiness.ok && readiness.publicUrl !== '') raw = readiness.publicUrl
+    if (raw === '' && wizardStatus?.publicUrl !== undefined && wizardStatus.publicUrl !== '') raw = wizardStatus.publicUrl
+    if (raw === '' && path === 'lan') {
+      const lanHost = wizardStatus?.lanAddress !== undefined && wizardStatus.lanAddress !== ''
+        ? wizardStatus.lanAddress
+        : '127.0.0.1'
+      raw = `http://${lanHost}:${upstreamPortOf(wizardStatus)}`
+    }
+    return normalizeVerifyUrl(raw)
+  }, [path, serverUrl, readiness, wizardStatus])
+
+  const visiblePairing = resolveActiveVerifyPairing(activePairing, resolvedVerifyUrl, now)
+  const verifySession = isVerifyPairingForUrl(activePairing, resolvedVerifyUrl) ? activePairing : null
+
+  const verifyPollActive = webPairRequested
+    && verifySession !== null
+    && (pollVerdict === undefined || pollVerdict === 'not-started' || pollVerdict === 'pending')
+  useEffect(() => {
+    if (!verifyPollActive || verifySession === null) return
     let cancelled = false
-    const beat = async (): Promise<void> => {
-      try {
-        const response = await fetch(WIZARD_VERIFY_ROUTE)
-        if (!response.ok || cancelled) return
-        const body = (await response.json()) as WizardVerifyPoll
-        if (body?.result !== undefined && !cancelled) setPoll(body)
-      } catch {
+    let finished = false
+    let inFlight = false
+    let pendingBeat = false
+    let postExpiryAttempts = 0
+    let handle: ReturnType<typeof setInterval> | undefined
+    let expiryTimeout: ReturnType<typeof setTimeout> | undefined
+    let activeController: AbortController | undefined
+    const stop = (): void => {
+      finished = true
+      pendingBeat = false
+      if (handle !== undefined) {
+        clearInterval(handle)
+        handle = undefined
+      }
+      if (expiryTimeout !== undefined) {
+        clearTimeout(expiryTimeout)
+        expiryTimeout = undefined
+      }
+      if (activeController !== undefined) {
+        activeController.abort()
+        activeController = undefined
       }
     }
-    const handle = setInterval(() => { void beat() }, 3000)
+    const beat = async (): Promise<void> => {
+      if (cancelled || finished) return
+      if (inFlight) {
+        pendingBeat = true
+        return
+      }
+      const pastExpiry = Date.now() >= verifySession.expiresAt
+      if (pastExpiry && postExpiryAttempts >= 2) {
+        stop()
+        setPoll({ result: 'code-expired' })
+        return
+      }
+      if (pastExpiry) postExpiryAttempts += 1
+      inFlight = true
+      const controller = new AbortController()
+      activeController = controller
+      const timeoutId = setTimeout(() => { controller.abort() }, 8000)
+      try {
+        const pollUrl = `${WIZARD_VERIFY_ROUTE}?code=${encodeURIComponent(verifySession.pairingCode)}`
+        const response = await fetch(pollUrl, { signal: controller.signal })
+        if (cancelled || finished) return
+        if (response.ok) {
+          const body = (await response.json()) as WizardVerifyPoll
+          if (!cancelled && !finished && body?.result !== undefined) {
+            setPoll(body)
+            if (body.result !== 'not-started' && body.result !== 'pending') {
+              stop()
+              return
+            }
+          }
+        }
+      } catch {
+      } finally {
+        clearTimeout(timeoutId)
+        if (activeController === controller) activeController = undefined
+        inFlight = false
+      }
+      if (cancelled || finished) return
+      if (Date.now() >= verifySession.expiresAt && postExpiryAttempts >= 2) {
+        stop()
+        setPoll({ result: 'code-expired' })
+        return
+      }
+      if (pendingBeat) {
+        pendingBeat = false
+        void beat()
+      }
+    }
+    handle = setInterval(() => { void beat() }, 3000)
+    const remainingMs = verifySession.expiresAt - Date.now()
+    if (remainingMs > 0) {
+      expiryTimeout = setTimeout(() => { void beat() }, remainingMs + 100)
+    }
     void beat()
     return () => {
       cancelled = true
-      clearInterval(handle)
+      stop()
     }
-  }, [webPairRequested, startResult, pollVerdict])
+  }, [verifyPollActive, verifySession])
 
   useEffect(() => {
-    if (!effectivePeer) return
+    const pollActivePeerHosted = effectivePeer || (modalOpen && wizardRole === 'peer' && (peerStep > 0 || step === 'verify'))
+    if (!pollActivePeerHosted) return
     void loadHostStatus()
     const intervalMs = hostedStatus?.enabled === true ? 2500 : 5000
     const handle = setInterval(() => { void loadHostStatus() }, intervalMs)
     return () => clearInterval(handle)
-  }, [effectivePeer, hostedStatus?.enabled, loadHostStatus])
+  }, [effectivePeer, modalOpen, wizardRole, peerStep, step, hostedStatus?.enabled, loadHostStatus])
 
-  const hasActiveCountdown = (webPairRequested && startResult?.ok === true && startResult.pairingCode !== '')
+  const hasActiveCountdown = (webPairRequested && visiblePairing !== null)
     || (desktopPairing !== undefined && desktopPairing.expiresAt > now)
     || (hostedTicketModal !== null && hostedTicketModal.expiresAt > now)
     || (hostedWebPair !== null && hostedWebPair.expiresAt > now)
@@ -1071,32 +1359,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     return () => clearInterval(handle)
   }, [hasActiveCountdown])
 
-  const disabled = !effectiveClient && viaGateway
-  const tokenSaved = wizardStatus?.cfTokenConfigured === true || tokenNotice === 'saved'
-  const effectiveCfToken = cfToken.trim() !== '' ? cfToken : (tokenSaved ? '__SAVED__' : '')
-  const readiness = useMemo(
-    () => configureReadiness(path, { domain, httpsPort, cfToken: effectiveCfToken, serverUrl }),
-    [path, domain, httpsPort, effectiveCfToken, serverUrl],
-  )
-
-  const resolvedVerifyUrl = useMemo(() => {
-    if (path === 'external' || path === 'lan') {
-      const trimmed = serverUrl.trim()
-      if (trimmed !== '') return trimmed
-    }
-    if (readiness.ok && readiness.publicUrl !== '') return readiness.publicUrl
-    if (wizardStatus?.publicUrl !== undefined && wizardStatus.publicUrl !== '') return wizardStatus.publicUrl
-    if (path === 'lan') {
-      const lanHost = wizardStatus?.lanAddress !== undefined && wizardStatus.lanAddress !== ''
-        ? wizardStatus.lanAddress
-        : '127.0.0.1'
-      return `http://${lanHost}:${upstreamPortOf(wizardStatus)}`
-    }
-    return ''
-  }, [path, serverUrl, readiness, wizardStatus])
-
   const probeAccessUrl = useCallback(async (urlToProbe: string): Promise<void> => {
     if (urlToProbe === '') return
+    const seq = ++verifyOpSeqRef.current
     setNotWired(false)
     setProbingUrl(true)
     try {
@@ -1107,6 +1372,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       })
       let response = await sendProbe()
       for (let attempt = 0; attempt < 2; attempt++) {
+        if (seq !== verifyOpSeqRef.current) return
         if (response.status === 404) {
           await new Promise((resolve) => setTimeout(resolve, 900))
           response = await sendProbe()
@@ -1120,30 +1386,44 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         }
         break
       }
+      if (seq !== verifyOpSeqRef.current) return
       if (response.status === 501) {
         setNotWired(true)
         return
       }
       const body = (await response.json()) as WizardVerifyStart
-      if (body.ok) setGatewayReachable(true)
-      setStartResult((prev) => {
-        if (body.ok && prev?.ok === true && prev.pairingCode !== '' && body.pairingCode === '') {
-          return prev
+      if (seq !== verifyOpSeqRef.current) return
+      if (body.ok) {
+        setGatewayReachable(true)
+        if (body.pairingCode !== '') {
+          setActivePairing({ publicUrl: body.publicUrl, pairingCode: body.pairingCode, expiresAt: body.expiresAt })
         }
-        return body
-      })
+      }
+      setStartResult(body)
     } catch {
+      if (seq !== verifyOpSeqRef.current) return
       setStartResult({ ok: false, reason: 'gateway-unreachable' })
     } finally {
-      setProbingUrl(false)
+      if (seq === verifyOpSeqRef.current) {
+        setProbingUrl(false)
+      }
     }
   }, [])
 
   useEffect(() => {
-    if (!modalOpen || step !== 'verify' || wizardRole !== 'host' || disabled) return
-    if (resolvedVerifyUrl === '') return
+    if (!modalOpen || step !== 'verify' || wizardRole !== 'host') {
+      lanAutoVerifiedRef.current = false
+      return
+    }
+    if (disabled || resolvedVerifyUrl === '') return
+    if (path === 'lan' && pairTarget === 'web' && !webPairRequested && !lanAutoVerifiedRef.current) {
+      lanAutoVerifiedRef.current = true
+      void startVerificationRef.current()
+      return
+    }
+    if (webPairRequested) return
     void probeAccessUrl(resolvedVerifyUrl)
-  }, [modalOpen, step, wizardRole, disabled, resolvedVerifyUrl, caddyState, tunnelState, probeAccessUrl])
+  }, [modalOpen, step, wizardRole, path, pairTarget, webPairRequested, disabled, resolvedVerifyUrl, caddyState, tunnelState, probeAccessUrl])
 
   const saveTokenValue = async (rawToken: string): Promise<boolean> => {
     try {
@@ -1156,7 +1436,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         await props.saveRowFields({
           role: targetHostSaveRole(keepPeerRole),
           autoShareNewSessions: autoShare,
-          allowRemoteEnvironments,
+          ...(showRemoteEnvironments ? { allowRemoteEnvironments } : {}),
           ...(hostName.trim() !== '' ? { serverName: hostName.trim() } : {}),
         })
         setProbedRole(keepPeerRole ? 'peer' : 'host')
@@ -1203,7 +1483,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         const baseFields: Record<string, unknown> = {
           role: targetHostSaveRole(keepPeerRole),
           autoShareNewSessions: autoShare,
-          allowRemoteEnvironments,
+          ...(showRemoteEnvironments ? { allowRemoteEnvironments } : {}),
           ...(hostName.trim() !== '' ? { serverName: hostName.trim() } : {}),
         }
         if (path === 'lan') {
@@ -1277,6 +1557,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         setAdoptTunnelId(undefined)
       }
       await loadHostStatus()
+      notifyOnboardingRefresh()
+      emitSetupStep({
+        role: targetHostSaveRole(keepPeerRole),
+        path,
+        stage: 'role_picked',
+        outcome: 'ok',
+      })
       setHostSavedInSession(true)
       setStep('verify')
     } finally {
@@ -1285,7 +1572,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }
 
   const startVerification = async (): Promise<void> => {
+    const seq = ++verifyOpSeqRef.current
     const publicUrl = resolvedVerifyUrl
+    const verifyPath: 'caddy' | 'cloudflared' | 'external' | 'lan' = path
+    const verifyRole = targetHostSaveRole(keepPeerRole)
+    emitSetupStep({ role: verifyRole, path: verifyPath, stage: 'verify_started', outcome: 'enter' })
     setNotWired(false)
     setWebPairRequested(true)
     setProbingUrl(true)
@@ -1295,21 +1586,42 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ publicUrl }),
       })
+      if (seq !== verifyOpSeqRef.current) return
       if (response.status === 501) {
         setNotWired(true)
+        setActivePairing(null)
         return
       }
       const body = (await response.json()) as WizardVerifyStart
+      if (seq !== verifyOpSeqRef.current) return
       if (body.ok) setGatewayReachable(true)
+      emitSetupStep({
+        role: verifyRole,
+        path: verifyPath,
+        stage: 'verify_started',
+        outcome: body.ok ? 'ok' : 'fail',
+        ...(body.ok ? {} : {
+          errorCode: body.reason === 'gateway-unreachable' ? 'gateway_unavailable' : 'probe_failed',
+        }),
+      })
       setStartResult(body)
+      setActivePairing(body.ok && body.pairingCode !== ''
+        ? { publicUrl: body.publicUrl, pairingCode: body.pairingCode, expiresAt: body.expiresAt }
+        : null)
       setPoll(body.ok ? { result: 'not-started' } : undefined)
     } catch {
+      if (seq !== verifyOpSeqRef.current) return
+      emitSetupStep({ role: verifyRole, path: verifyPath, stage: 'verify_started', outcome: 'fail', errorCode: 'network_error' })
       setStartResult({ ok: false, reason: 'gateway-unreachable' })
+      setActivePairing(null)
       setPoll(undefined)
     } finally {
-      setProbingUrl(false)
+      if (seq === verifyOpSeqRef.current) {
+        setProbingUrl(false)
+      }
     }
   }
+  startVerificationRef.current = startVerification
 
   const runDesktopPair = async (): Promise<void> => {
     setDesktopPairBusy(true)
@@ -1460,14 +1772,24 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         }
         setClientPairCode('')
         setPairAppearance({})
+        emitSetupStep({ role: 'client', path: 'desktop_pair', stage: 'device_paired', outcome: 'ok' })
+        emitSetupStep({ role: 'client', path: 'desktop_pair', stage: 'setup_completed', outcome: 'ok' })
         await loadClientStatus()
         setStep('verify')
       } else {
         const failReason = body && typeof body.code === 'string' ? body.code : 'unexpected'
         const retryAfterMs = body && typeof body.retryAfterMs === 'number' ? body.retryAfterMs : undefined
+        emitSetupStep({
+          role: 'client',
+          path: 'desktop_pair',
+          stage: 'device_paired',
+          outcome: 'fail',
+          errorCode: failReason === 'role-mismatch' ? 'claim_role_mismatch' : 'claim_rejected',
+        })
         setClientClaimFail(retryAfterMs === undefined ? { code: failReason } : { code: failReason, retryAfterMs })
       }
     } catch {
+      emitSetupStep({ role: 'client', path: 'desktop_pair', stage: 'device_paired', outcome: 'fail', errorCode: 'network_error' })
       setClientClaimFail({ code: 'unreachable' })
     } finally {
       setClientClaimBusy(false)
@@ -1536,6 +1858,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const startCaddy = async (): Promise<void> => {
     setCaddyStartError(undefined)
     setCaddyBusy(true)
+    const caddyRole = targetHostSaveRole(keepPeerRole)
+    emitSetupStep({ role: caddyRole, path: 'caddy', stage: 'caddy_setup', outcome: 'enter' })
     try {
       const parsedPort = Number(httpsPort.trim())
       const response = await fetch(WIZARD_CADDY_START_ROUTE, {
@@ -1550,14 +1874,24 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       if (body?.ok === true) {
         setCaddyState('running')
         setTunnelState('stopped')
+        emitSetupStep({ role: caddyRole, path: 'caddy', stage: 'caddy_setup', outcome: 'ok' })
         return
       }
       if (response.status === 501) {
         setNotWired(true)
         return
       }
-      setCaddyStartError(caddyFailureCopy(String(body?.error ?? ''), typeof body?.detail === 'string' ? body.detail : undefined, typeof body?.installUrl === 'string' ? body.installUrl : undefined))
+      const errStr = String(body?.error ?? '')
+      emitSetupStep({
+        role: caddyRole,
+        path: 'caddy',
+        stage: 'caddy_setup',
+        outcome: 'fail',
+        errorCode: errStr.includes('install') ? 'caddy_install_failed' : errStr.includes('crash') ? 'caddy_crash_loop' : 'caddy_start_failed',
+      })
+      setCaddyStartError(caddyFailureCopy(errStr, typeof body?.detail === 'string' ? body.detail : undefined, typeof body?.installUrl === 'string' ? body.installUrl : undefined))
     } catch {
+      emitSetupStep({ role: caddyRole, path: 'caddy', stage: 'caddy_setup', outcome: 'fail', errorCode: 'caddy_start_failed' })
       setCaddyStartError({ key: 'wizard.caddy.failSpawn', params: {} })
     } finally {
       setCaddyBusy(false)
@@ -1593,6 +1927,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
   const setupTunnelNow = async (tunnelId?: string): Promise<void> => {
     setTunnelBusy(true)
+    const tunnelRole = targetHostSaveRole(keepPeerRole)
+    emitSetupStep({ role: tunnelRole, path: 'cloudflared', stage: 'cf_setup', outcome: 'enter' })
     try {
       const response = await fetch(WIZARD_TUNNEL_SETUP_ROUTE, {
         method: 'POST',
@@ -1604,8 +1940,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       if (body.ok) {
         setTunnelState('running')
         setCaddyState('stopped')
+        emitSetupStep({ role: tunnelRole, path: 'cloudflared', stage: 'cf_setup', outcome: 'ok' })
+      } else {
+        emitSetupStep({ role: tunnelRole, path: 'cloudflared', stage: 'cf_setup', outcome: 'fail', errorCode: 'cf_start_failed' })
       }
     } catch {
+      emitSetupStep({ role: tunnelRole, path: 'cloudflared', stage: 'cf_setup', outcome: 'fail', errorCode: 'network_error' })
       setTunnelResult({ ok: false, reason: 'network' })
     } finally {
       setTunnelBusy(false)
@@ -1642,31 +1982,125 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     servers: serverRows,
     ...(clientView !== undefined ? { maxServers: clientView.maxServers } : {}),
   })
-  const mintHostedTicket = async (): Promise<void> => {
-    if (hostedTicketBusy || disabled) return
+  const hostedStatusNetworkId = hostedStatus === null
+    ? null
+    : (hostedStatus.networkId === undefined ? undefined : hostedStatus.networkId)
+  const requestHostedTicket = async (scope?: {
+    networkId?: string | null
+    routeId?: string | null
+  }): Promise<HostedSuccessTicket | null> => {
+    if (hostedTicketBusy || disabled) return null
     setHostedTicketBusy(true)
     setHostedTicketCopied(false)
     try {
       const response = await fetch(ADMIN_HOSTED_TICKET_ROUTE, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
+        body: JSON.stringify({
+          ...(scope?.networkId ? { networkId: scope.networkId } : {}),
+          ...(scope?.routeId ? { routeId: scope.routeId } : {}),
+        }),
       })
       if (response.ok) {
-        const body = (await response.json()) as { ok?: unknown; loginUrl?: unknown; expiresAt?: unknown }
+        const body = (await response.json()) as {
+          ok?: unknown
+          loginUrl?: unknown
+          expiresAt?: unknown
+          networkId?: unknown
+          routeId?: unknown
+        }
         if (body?.ok === true && typeof body.loginUrl === 'string' && body.loginUrl !== '' && typeof body.expiresAt === 'number') {
-          setHostedTicketModal({
+          const responseNetId = typeof body.networkId === 'string' && body.networkId !== '' ? body.networkId : null
+          const responseRouteId = typeof body.routeId === 'string' && body.routeId !== '' ? body.routeId : null
+          if (scope?.networkId && responseNetId !== null && responseNetId !== scope.networkId) return null
+          if (scope?.routeId && responseRouteId !== null && responseRouteId !== scope.routeId) return null
+          const ticket: HostedSuccessTicket = {
             loginUrl: body.loginUrl,
             qrDataUrl: qrPngDataUrl(body.loginUrl, { scale: 6, margin: 4 }),
             expiresAt: body.expiresAt,
-          })
+            ...(responseNetId !== null ? { networkId: responseNetId } : scope?.networkId ? { networkId: scope.networkId } : {}),
+            ...(responseRouteId !== null ? { routeId: responseRouteId } : scope?.routeId ? { routeId: scope.routeId } : {}),
+          }
           setNow(Date.now())
+          return ticket
         }
       }
-    } catch {
+    } catch (err) {
+      console.warn('[dsh-zen-remote] hosted ticket mint failed:', err)
     } finally {
       setHostedTicketBusy(false)
     }
+    return null
+  }
+
+  const mintHostedTicket = async (): Promise<void> => {
+    if (effectivePeer && hostedStatus === null) return
+    const expectedNetId = effectivePeer ? (peerView?.networkId ?? null) : (hostedStatus?.networkId ?? null)
+    if (effectivePeer && hostedStatus?.networkId !== undefined && (expectedNetId === null || expectedNetId === '' || hostedStatus.networkId !== expectedNetId)) return
+    const expectedRouteId = hostedStatus?.routeId ?? null
+    const scopeNetworkId = hostedStatus?.networkId === undefined ? undefined : expectedNetId
+    const seq = ++modalTicketSeqRef.current
+    const ticket = await requestHostedTicket({
+      ...(scopeNetworkId !== undefined ? { networkId: scopeNetworkId } : {}),
+      routeId: expectedRouteId,
+    })
+    if (ticket === null || seq !== modalTicketSeqRef.current) return
+    if (expectedNetId !== null && ticket.networkId !== undefined && ticket.networkId !== null && ticket.networkId !== expectedNetId) return
+    setHostedTicketModal({
+      ...ticket,
+      ...(ticket.networkId !== undefined ? { networkId: ticket.networkId } : scopeNetworkId ? { networkId: scopeNetworkId } : {}),
+      ...(ticket.routeId !== undefined ? { routeId: ticket.routeId } : expectedRouteId ? { routeId: expectedRouteId } : {}),
+    })
+  }
+
+  const handlePeerNetworkContextChange = useCallback((nextNetworkId: string | null): void => {
+    if (activeOAuthNetworkRef.current !== nextNetworkId) {
+      inlineTicketSeqRef.current += 1
+      modalTicketSeqRef.current += 1
+      activeOAuthNetworkRef.current = nextNetworkId
+      setInlineHostedTicket(null)
+      setHostedTicketModal(null)
+    }
+  }, [])
+
+  useEffect(() => {
+    const nextId = peerView?.configured === true ? peerView.networkId : undefined
+    const prevId = prevPeerNetworkIdRef.current
+    prevPeerNetworkIdRef.current = nextId
+    if (prevId !== undefined && prevId !== nextId) {
+      modalTicketSeqRef.current += 1
+      setHostedTicketModal(null)
+      if (activeOAuthNetworkRef.current === null) {
+        inlineTicketSeqRef.current += 1
+        setInlineHostedTicket(null)
+      }
+    }
+  }, [peerView?.configured, peerView?.networkId])
+
+  useEffect(() => {
+    modalTicketSeqRef.current += 1
+    setHostedTicketModal(null)
+  }, [peerView?.networkId, hostedStatus?.networkId, hostedStatus?.routeId, hostedStatus?.ready])
+
+  const mintInlineHostedTicket = async (): Promise<void> => {
+    if (hostedStatus === null) return
+    const expectedNetId = activeOAuthNetworkRef.current ?? peerView?.networkId ?? null
+    if (hostedStatus.networkId !== undefined && (expectedNetId === null || expectedNetId === '' || hostedStatus.networkId !== expectedNetId)) return
+    const expectedRouteId = hostedStatus.routeId ?? null
+    const scopeNetworkId = hostedStatus.networkId === undefined ? undefined : expectedNetId
+    const seq = ++inlineTicketSeqRef.current
+    const ticket = await requestHostedTicket({
+      ...(scopeNetworkId !== undefined ? { networkId: scopeNetworkId } : {}),
+      routeId: expectedRouteId,
+    })
+    if (ticket === null || seq !== inlineTicketSeqRef.current) return
+    if (expectedNetId !== null && ticket.networkId !== undefined && ticket.networkId !== null && ticket.networkId !== expectedNetId) return
+    if (activeOAuthNetworkRef.current !== null && activeOAuthNetworkRef.current !== expectedNetId) return
+    setInlineHostedTicket({
+      ...ticket,
+      ...(ticket.networkId !== undefined ? { networkId: ticket.networkId } : scopeNetworkId ? { networkId: scopeNetworkId } : {}),
+      ...(ticket.routeId !== undefined ? { routeId: ticket.routeId } : expectedRouteId ? { routeId: expectedRouteId } : {}),
+    })
   }
 
   const mintHostedWebPair = async (): Promise<void> => {
@@ -1686,7 +2120,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           setNow(Date.now())
         }
       }
-    } catch {
+    } catch (err) {
+      console.warn('[dsh-zen-remote] hosted web pair failed:', err)
     } finally {
       setHostedWebPairBusy(false)
     }
@@ -1711,27 +2146,29 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }
 
-  const remoteEnvsSupport = deriveRemoteEnvironmentsSupport(hostCapability)
-  const modalRemoteEnvsControl = resolveRemoteEnvironmentsControl(
-    allowRemoteEnvironments,
-    remoteEnvsSupport,
-    disabled || allowRemoteEnvsBusy,
-  )
-  const configureRemoteEnvsControl = resolveRemoteEnvironmentsControl(
-    allowRemoteEnvironments,
-    remoteEnvsSupport,
-    disabled,
-  )
-  const remoteEnvsPresentation = resolveRemoteEnvironmentsPresentation(
-    allowRemoteEnvironments,
-    remoteEnvsSupport,
-    'wizard',
-  )
-  const remoteEnvsHint = t(remoteEnvsPresentation.hintKey, remoteEnvsPresentation.hintParams)
+  const hostedPresentation = resolveHostedPwaPresentation({
+    role: effectivePeer ? 'peer' : 'host',
+    hostedStatus,
+    hostedGuidance,
+  })
+  const hostedOverviewReady = !effectivePeer
+    || hostedStatusNetworkId === undefined
+    || (peerView?.networkId !== undefined && peerView.networkId !== '' && hostedStatusNetworkId === peerView.networkId)
+  const overviewReadyUrl = hostedOverviewReady ? hostedPresentation.readyUrl : null
+  const activeHostedTicketModal = hostedTicketModal !== null
+    && hostedTicketModal.expiresAt > now
+    && overviewReadyUrl !== null
+    && ticketMatchesReadyUrl(
+      hostedTicketModal,
+      overviewReadyUrl,
+      effectivePeer ? peerView?.networkId : (hostedStatus?.networkId ?? undefined),
+      hostedStatus?.routeId ?? null,
+    )
+    ? hostedTicketModal
+    : null
 
   const toggleAllowRemoteEnvironments = async (next: boolean): Promise<void> => {
-    if (allowRemoteEnvsBusy || disabled) return
-    if (next && !remoteEnvsSupport.canEnable) return
+    if (!showRemoteEnvironments || allowRemoteEnvsBusy || disabled) return
     const prev = allowRemoteEnvironments
     setAllowRemoteEnvironments(next)
     setAllowRemoteEnvsBusy(true)
@@ -1761,7 +2198,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }
 
   const verified = poll?.result === 'pass'
-  const qrImgUrl = startResult?.ok === true ? qrPngDataUrl(startResult.publicUrl, { scale: 6, margin: 4 }) : null
+  const qrImgUrl = visiblePairing !== null ? qrPngDataUrl(visiblePairing.publicUrl, { scale: 6, margin: 4 }) : null
 
   const stepLabel = (name: WizardStep): string => wizardRole === 'peer'
     ? name === 'pick' ? (t('wizard.peer.pairing.stepRole'))
@@ -1784,7 +2221,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const hasSavedHostConfig = hostSavedInSession
     || config.rowValue('role') === 'host'
     || (typeof config.rowValue('ingressPublicUrl') === 'string' && (config.rowValue('ingressPublicUrl') as string).trim() !== '')
-  const configured = isWizardConfigured({
+  const configured = viaGateway || isWizardConfigured({
     effectiveClient,
     wizardStatus,
     pairedDeviceCount: webDeviceCount + desktopDevices.length,
@@ -1797,11 +2234,17 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   })
 
   const statusSummary = (() => {
+    if (viaGateway) {
+      return statusFailed
+        ? { state: 'pending' as const, text: t('wizard.statusUnavailable') }
+        : { state: 'pass' as const, text: t('wizard.pwaConnected') }
+    }
     if (effectivePeer) {
       // PG-9: the header badge mirrors the network admission state — green
       // once authorized, amber while joining or reconnecting, red on the
       // terminal verdicts.
-      const state = peerView?.gatewayState ?? 'unconfigured'
+      if (peerView === undefined) return { state: 'pending' as const, text: t('wizard.statusUnavailable') }
+      const state = peerView.gatewayState
       const light = state === 'authorized' ? 'pass' : state === 'mismatch' || state === 'revoked' || state === 'paused' || state === 'identity-error' ? 'fail' : 'pending'
       return {
         state: light as 'pass' | 'pending' | 'fail',
@@ -1855,22 +2298,346 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   // handshakes completed and syncing MAY START, never that session data has
   // finished synchronizing.
   const peerDevices: readonly PeerDeviceView[] = peerView?.peers ?? []
-  const peerSelfJoined = peerView?.configured === true && (peerView.gatewayState === 'authorized' || peerView.gatewayState === 'paused')
+  const remotePeer = remoteStatus?.peerOverview
+  const peerGatewayState = viaGateway ? remotePeer?.gatewayState : peerView?.gatewayState
+  const peerSelfJoined = peerGatewayState === 'authorized' || peerGatewayState === 'paused'
   const peerSummary = derivePeerOverviewSummary(peerDevices, {
     maxServers: peerView?.maxServers,
     mountedCount: peerView?.mountedCount,
     limitReached: peerView?.limitReached,
     maxPeers: peerView?.maxPeers,
   }, { includeSelf: peerSelfJoined })
-  const peerGatewayState = peerView?.gatewayState ?? 'unconfigured'
+  // A missing remote summary (e.g. an older host) says nothing about
+  // membership. Keep the read-only counts separate from the local roster.
+  const peerCounts = viaGateway ? remotePeer : peerView && { ...peerSummary, peerCount: peerDevices.length }
+  const networkCount = viaGateway
+    ? remotePeer && peerSelfJoined ? remotePeer.peerCount + 1 : undefined
+    : peerView && peerSummary.totalCount
+  const onlineCount = peerCounts && peerCounts.directCount + peerCounts.relayCount
+  const peerNetworkText = peerGatewayState === undefined ? t('wizard.statusUnavailable')
+    : peerGatewayState === 'unconfigured' ? t('wizard.overview.peerNetworkNone')
+    : viaGateway && peerGatewayState === 'authorized' ? t('wizard.peer.pairing.online')
+    : peerStateCopy(peerGatewayState, t, peerView?.deniedReason, peerView?.pauseReason)
+  const allPeersOnline = remotePeer && remotePeer.peerCount > 0 && onlineCount === remotePeer.peerCount
+  const peerConnectionLight = viaGateway ? (allPeersOnline ? 'pass' : 'pending') : peerSummary.connectionLight
+  const currentOrigin = viaGateway && typeof window !== 'undefined' ? window.location?.origin : undefined
+  const peerIdentity = hostName.trim() !== ''
+    ? `${hostName.trim()}${peerView?.nodeId ? ` · ${peerView.nodeId}` : ''}`
+    : peerView?.configured === false ? t('wizard.peer.notJoined') : peerView?.nodeId
+  const gatewayPort = hosted ? undefined : viaGateway ? remoteStatus.gateway?.port : upstreamPortOf(wizardStatus)
   const peerLights = derivePeerWizardLights({
     identityReady: (peerView?.nodeId ?? '') !== '',
-    gatewayState: peerGatewayState,
+    gatewayState: peerGatewayState ?? 'unconfigured',
     mismatchCount: peerSummary.mismatchCount,
     limitReached: peerSummary.limitReached,
     sync: peerView?.sync,
   })
   const serverScopeBridges = useMemo(() => bridgeRows.filter((row) => row.hasServerScope), [bridgeRows])
+
+  useEffect(() => {
+    if (!advancedModalOpen || !effectiveClient) return
+    let cancelled = false
+    void clientConfig().then((cfg) => {
+      if (!cancelled) setClientHideInactive(cfg.hideInactiveRemoteWorkspaces)
+    })
+    return () => { cancelled = true }
+  }, [advancedModalOpen, effectiveClient])
+
+  const readModalField = useCallback(<T,>(
+    field: SettingsFieldName,
+    isValid: (v: unknown) => v is T,
+    fallback: T,
+  ): { value: T; locked: boolean; fromFile: boolean } => {
+    const fv = adminFields?.[field]
+    const locked = fv?.locked === true
+    const fromFile = fv?.fromFile === true
+    const candidates: unknown[] = locked
+      ? [fv?.value, config.rowValue(field), fallback]
+      : [
+          Object.hasOwn(advOverrides, field) ? advOverrides[field] : undefined,
+          config.rowValue(field),
+          fv?.value,
+          field === 'hideInactiveRemoteWorkspaces' ? clientHideInactive : undefined,
+          fallback,
+        ]
+    for (const candidate of candidates) {
+      if (isValid(candidate)) return { value: candidate, locked, fromFile }
+    }
+    return { value: fallback, locked, fromFile }
+  }, [adminFields, advOverrides, clientHideInactive, config])
+
+  const hideInactiveState = readModalField('hideInactiveRemoteWorkspaces', isBooleanValue, true)
+  const telemetryEnabledState = readModalField('telemetryEnabled', isBooleanValue, false)
+  const idleHoursState = readModalField('idleHours', isValidIdleHours, 48)
+  const autoShareModalState = readModalField('autoShareNewSessions', isBooleanValue, false)
+  const pushEnabledState = readModalField('pushEnabled', isBooleanValue, true)
+  const pushSessionNameState = readModalField('pushSessionName', isBooleanValue, false)
+  const pushSummaryState = readModalField('pushSummary', isBooleanValue, false)
+  const pushTurnEndState = readModalField('pushTurnEnd', isBooleanValue, false)
+  const pushToolState = readModalField('pushTool', isBooleanValue, true)
+  const pushDebounceState = readModalField('pushDebounceMs', isValidDebounceMs, 15000)
+  const langState = readModalField('lang', isValidPushLang, 'auto')
+  const pushOff = !pushEnabledState.value
+
+  const prevAdvModalOpenRef = useRef(false)
+  const lastSyncedIdleRef = useRef(48)
+  const lastSyncedDebounceRef = useRef(15000)
+  useEffect(() => {
+    if (!advancedModalOpen) {
+      if (prevAdvModalOpenRef.current) {
+        prevAdvModalOpenRef.current = false
+        setAdvOverrides({})
+        setIdleHoursInvalid(false)
+        setPushDebounceInvalid(false)
+        setTelemetryModalSaveError(null)
+      }
+      return
+    }
+    const justOpened = !prevAdvModalOpenRef.current
+    prevAdvModalOpenRef.current = true
+    if (justOpened) {
+      void refreshTelemetryPreview()
+    }
+    if (justOpened || lastSyncedIdleRef.current !== idleHoursState.value) {
+      lastSyncedIdleRef.current = idleHoursState.value
+      setIdleHoursDraft(String(idleHoursState.value))
+      setIdleHoursInvalid(false)
+    }
+    if (justOpened || lastSyncedDebounceRef.current !== pushDebounceState.value) {
+      lastSyncedDebounceRef.current = pushDebounceState.value
+      setPushDebounceDraft(String(pushDebounceState.value))
+      setPushDebounceInvalid(false)
+    }
+  }, [advancedModalOpen, idleHoursState.value, pushDebounceState.value, refreshTelemetryPreview])
+
+  const saveModalBoolean = async (
+    field:
+      | 'hideInactiveRemoteWorkspaces'
+      | 'autoShareNewSessions'
+      | 'pushEnabled'
+      | 'pushSessionName'
+      | 'pushSummary'
+      | 'pushTurnEnd'
+      | 'pushTool'
+      | 'telemetryEnabled',
+    next: boolean,
+  ): Promise<void> => {
+    if (disabled || advBusyField !== null) return
+    if (adminFields?.[field]?.locked === true) return
+    const hadOverride = Object.hasOwn(advOverrides, field)
+    const prevOverride = advOverrides[field]
+    if (field === 'telemetryEnabled') {
+      if (telemetryViaBlocked || telemetryPreview?.envDisabled === true) return
+      setTelemetryModalSaveError(null)
+      setAdvBusyField('telemetryEnabled')
+      try {
+        if (!next) {
+          let ackPreview: TelemetryPreviewBody | null = null
+          let ackOk = false
+          try {
+            const res = await fetch(CLIENT_TELEMETRY_ACK_ROUTE, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ enabled: false, persist: true }),
+            })
+            const body = (await res.json().catch(() => null)) as (TelemetryPreviewBody & { data?: TelemetryPreviewBody }) | null
+            ackPreview = res.ok ? (body?.ok === true ? body : null) : (body?.data?.ok === true ? body.data : null)
+            if (ackPreview !== null) setTelemetryPreview(ackPreview)
+            ackOk = res.ok && body?.ok === true && body?.applied !== false
+          } catch {
+            ackOk = false
+          }
+          if (!ackOk) {
+            const refreshed = ackPreview === null ? await refreshTelemetryPreview() : ackPreview
+            if (refreshed?.effectiveEnabled === false) {
+              setAdvOverrides((prev) => ({ ...prev, telemetryEnabled: false }))
+            }
+            setTelemetryModalSaveError('saveFailed')
+            return
+          }
+          setAdvOverrides((prev) => ({ ...prev, telemetryEnabled: false }))
+          try {
+            await props.saveRowFields({ telemetryEnabled: false })
+            if (!effectiveClient) await loadHostStatus()
+          } catch {
+            const refreshed = await refreshTelemetryPreview()
+            const effective = (refreshed ?? ackPreview)?.effectiveEnabled
+            if (effective === false) {
+              setAdvOverrides((prev) => ({ ...prev, telemetryEnabled: false }))
+            } else {
+              setAdvOverrides((prev) => {
+                const copy = { ...prev }
+                if (hadOverride) copy.telemetryEnabled = prevOverride
+                else delete copy.telemetryEnabled
+                return copy
+              })
+            }
+            setTelemetryModalSaveError(effective === false ? 'rowSyncFailed' : 'saveFailed')
+          }
+          return
+        }
+
+        setAdvOverrides((prev) => ({ ...prev, telemetryEnabled: true }))
+        try {
+          await props.saveRowFields({ telemetryEnabled: true })
+        } catch {
+          await refreshTelemetryPreview()
+          setAdvOverrides((prev) => {
+            const copy = { ...prev }
+            if (hadOverride) copy.telemetryEnabled = prevOverride
+            else delete copy.telemetryEnabled
+            return copy
+          })
+          setTelemetryModalSaveError('saveFailed')
+          return
+        }
+        try {
+          const res = await fetch(CLIENT_TELEMETRY_ACK_ROUTE, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: true, persist: true, disclosed: true }),
+          })
+          const body = (await res.json().catch(() => null)) as (TelemetryPreviewBody & { data?: TelemetryPreviewBody }) | null
+          const ackPreview = res.ok ? (body?.ok === true ? body : null) : (body?.data?.ok === true ? body.data : null)
+          if (ackPreview !== null) setTelemetryPreview(ackPreview)
+          if (!res.ok || body?.ok !== true || body?.applied === false) {
+            const refreshed = ackPreview === null ? await refreshTelemetryPreview() : ackPreview
+            if (refreshed?.effectiveEnabled !== true) {
+              setAdvOverrides((prev) => {
+                const copy = { ...prev }
+                if (hadOverride) copy.telemetryEnabled = prevOverride
+                else delete copy.telemetryEnabled
+                return copy
+              })
+            }
+            setTelemetryModalSaveError('saveFailed')
+            return
+          }
+          if (!effectiveClient) await loadHostStatus()
+        } catch {
+          await refreshTelemetryPreview()
+          setAdvOverrides((prev) => {
+            const copy = { ...prev }
+            if (hadOverride) copy.telemetryEnabled = prevOverride
+            else delete copy.telemetryEnabled
+            return copy
+          })
+          setTelemetryModalSaveError('saveFailed')
+        }
+      } finally {
+        setAdvBusyField(null)
+      }
+      return
+    }
+    const prevAutoShare = autoShare
+    setAdvOverrides((prev) => ({ ...prev, [field]: next }))
+    if (field === 'autoShareNewSessions') setAutoShare(next)
+    setAdvBusyField(field)
+    try {
+      await props.saveRowFields({ [field]: next })
+      if (field === 'hideInactiveRemoteWorkspaces') {
+        setClientHideInactive(next)
+        notifyClientConfigChanged()
+      }
+      if (!effectiveClient) await loadHostStatus()
+    } catch {
+      if (field === 'autoShareNewSessions') setAutoShare(prevAutoShare)
+      setAdvOverrides((prev) => {
+        const copy = { ...prev }
+        if (hadOverride) copy[field] = prevOverride
+        else delete copy[field]
+        return copy
+      })
+    } finally {
+      setAdvBusyField(null)
+    }
+  }
+
+  const saveModalSelect = async (field: 'lang', next: string): Promise<void> => {
+    if (disabled || advBusyField !== null) return
+    if (!isValidPushLang(next)) return
+    if (adminFields?.[field]?.locked === true) return
+    const hadOverride = Object.hasOwn(advOverrides, field)
+    const prevOverride = advOverrides[field]
+    setAdvOverrides((prev) => ({ ...prev, [field]: next }))
+    setAdvBusyField(field)
+    try {
+      await props.saveRowFields({ [field]: next })
+      if (!effectiveClient) await loadHostStatus()
+    } catch {
+      setAdvOverrides((prev) => {
+        const copy = { ...prev }
+        if (hadOverride) copy[field] = prevOverride
+        else delete copy[field]
+        return copy
+      })
+    } finally {
+      setAdvBusyField(null)
+    }
+  }
+
+  const commitNumericField = async (field: 'idleHours' | 'pushDebounceMs', rawText: string): Promise<void> => {
+    if (disabled || advBusyField !== null) return
+    if (adminFields?.[field]?.locked === true) return
+    const spec = field === 'idleHours' ? IDLE_HOURS_FIELD_SPEC : PUSH_DEBOUNCE_FIELD_SPEC
+    const currentValue = field === 'idleHours' ? idleHoursState.value : pushDebounceState.value
+    const setInvalid = field === 'idleHours' ? setIdleHoursInvalid : setPushDebounceInvalid
+    const setDraft = field === 'idleHours' ? setIdleHoursDraft : setPushDebounceDraft
+    const parsed = spec.parse(rawText)
+    if (parsed === undefined) {
+      setInvalid(true)
+      return
+    }
+    setInvalid(false)
+    if (parsed.kind === 'set' && parsed.value === currentValue) {
+      setDraft(String(currentValue))
+      return
+    }
+    const hadOverride = Object.hasOwn(advOverrides, field)
+    const prevOverride = advOverrides[field]
+    setAdvBusyField(field)
+    try {
+      if (parsed.kind === 'clear') {
+        setAdvOverrides((prev) => {
+          const copy = { ...prev }
+          delete copy[field]
+          return copy
+        })
+        await props.saveRowFields({}, { unset: [field] })
+        const fallbackValue = field === 'idleHours' ? 48 : 15000
+        setDraft(String(fallbackValue))
+      } else {
+        const nextNum = parsed.value as number
+        setAdvOverrides((prev) => ({ ...prev, [field]: nextNum }))
+        setDraft(String(nextNum))
+        await props.saveRowFields({ [field]: nextNum })
+      }
+      if (!effectiveClient) await loadHostStatus()
+    } catch {
+      setAdvOverrides((prev) => {
+        const copy = { ...prev }
+        if (hadOverride) copy[field] = prevOverride
+        else delete copy[field]
+        return copy
+      })
+    } finally {
+      setAdvBusyField(null)
+    }
+  }
+
+  const modalFieldMeta = (field: SettingsFieldName): ReactNode => {
+    const fv = adminFields?.[field]
+    if (fv === undefined || (!fv.fromFile && !fv.locked)) return null
+    return (
+      <>
+        {fv.fromFile ? <span className="zr-wizard-hint">{t('settings.sourceFileBadge')}</span> : null}
+        {fv.locked ? <span className="zr-wizard-advError" data-invalid="true">{t('settings.sourceEnvBadge')}</span> : null}
+      </>
+    )
+  }
+
+  const idleHoursDirty = idleHoursDraft !== String(idleHoursState.value) && !idleHoursInvalid
+  const pushDebounceDirty = pushDebounceDraft !== String(pushDebounceState.value) && !pushDebounceInvalid
 
   const openWizardAt = (targetStep: WizardStep, options?: { role?: WizardRole; target?: 'web' | 'desktop-client'; keepPeerRole?: boolean; resumePeerSelect?: boolean }): void => {
     setFormError(null)
@@ -1878,13 +2645,45 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     setAppearanceUnsupported(false)
     setSelfHostedAdvancedOpen(false)
     setPeerResumeToSelect(options?.resumePeerSelect === true)
-    if (targetStep === 'pick') setWizardRole('peer')
+    const nextRole = targetStep === 'pick' ? (options?.role ?? 'peer') : (options?.role ?? wizardRole)
+    if (targetStep === 'pick') setWizardRole(nextRole)
     else if (options?.role !== undefined) setWizardRole(options.role)
     if (options?.target !== undefined) setPairTarget(options.target)
     if (options?.keepPeerRole !== undefined) setKeepPeerRole(options.keepPeerRole)
+    setAdvancedDetailsOpen(
+      OFFICIAL_GATEWAY === ''
+      || nextRole === 'client'
+      || (nextRole === 'host' && path !== 'lan'),
+    )
     setStep(targetStep)
     setModalOpen(true)
   }
+
+  const openWizardFromOnboardingRef = useRef<(focus: OpenWizardFocus) => void>(() => {})
+  openWizardFromOnboardingRef.current = (focus: OpenWizardFocus): void => {
+    setPeerFail(null)
+    if (focus === 'official_oauth') {
+      setPeerSelfHosted(false)
+      setPeerOAuthGeneration((generation) => generation + 1)
+      openWizardAt('pick', { role: 'peer', resumePeerSelect: false })
+      setAdvancedDetailsOpen(false)
+    } else {
+      openWizardAt('pick', { role: 'peer' })
+    }
+  }
+
+  useEffect(() => {
+    const pending = consumePendingOpenWizardFocus()
+    if (pending !== null) openWizardFromOnboardingRef.current(pending)
+    const onOpenWizard = (event: Event): void => {
+      const detail = (event as CustomEvent<OpenWizardEventDetail | undefined>).detail
+      consumePendingOpenWizardFocus()
+      openWizardFromOnboardingRef.current(detail?.focus ?? 'default')
+    }
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+    window.addEventListener(OPEN_WIZARD_EVENT, onOpenWizard)
+    return () => window.removeEventListener?.(OPEN_WIZARD_EVENT, onOpenWizard)
+  }, [])
 
   // MS-8: 「+ 添加服务端」 — a BLANK pairing form on step 2, so a stale
   // address or code from an earlier pairing can never ride into the new one.
@@ -1896,9 +2695,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }
 
   const pairAppearanceServer = serverRows.find(server => server.identityPending !== true && server.serverId !== 'local' && isSessionHostId(server.serverId) && server.serverUrl.replace(/\/$/u, '') === clientServerUrl.trim().replace(/\/$/u, ''))
-  const remoteStatus = getRemoteStatusStore()
-  const pairServerIcon = useSyncExternalStore(remoteStatus.subscribe, () => pairAppearanceServer === undefined
-    ? undefined : remoteStatus.getSnapshot().view?.servers[pairAppearanceServer.serverId]?.serverIcon)
+  const pairedHostStatus = getRemoteStatusStore()
+  const pairServerIcon = useSyncExternalStore(pairedHostStatus.subscribe, () => pairAppearanceServer === undefined
+    ? undefined : pairedHostStatus.getSnapshot().view?.servers[pairAppearanceServer.serverId]?.serverIcon)
   const pairAppearancePreview: ReturnType<typeof resolveHostStyle> = pairAppearanceServer === undefined
     ? { color: 'gray', icon: DEFAULT_PAIRED_HOST_ICON }
     : resolveHostStyle(hostConfig, pairAppearanceServer.serverId)
@@ -1933,7 +2732,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         </div>
       </div>
 
-      {statusLoaded && viaGateway && !effectiveClient ? <p className="zr-wizard-notice" data-tone="error">{t('wizard.remoteOnly')}</p> : null}
+      {viaGateway ? <p className="zr-wizard-notice" data-tone={statusFailed ? 'error' : undefined}>
+        {t(statusFailed ? 'settings.refreshFailed' : 'wizard.remoteOnly')}
+      </p> : null}
       {notWired ? <p className="zr-wizard-notice">{t('wizard.notWired')}</p> : null}
 
       {effectiveClient && !configured && <div className="zr-wizard-deviceActions">
@@ -2037,6 +2838,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 >
                   {t('wizard.overview.reconfigure')}
                 </button>
+                <button
+                  type="button"
+                  className="zr-wizard-btn"
+                  onClick={() => setAdvancedModalOpen(true)}
+                >
+                  {t('wizard.advancedOptions')}
+                </button>
               </div>
               <div className="zr-wizard-row">
                 <button
@@ -2056,6 +2864,31 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
               the shared `!clientRole` settings surfaces, and the wizard's
               own host tiles are simply not this machine's --- */
           <>
+            {hasOfficialGateway && peerView?.joinedOfficialViaInvite === true ? (
+              <div
+                className="zr-wizard-notice"
+                data-tone="warn"
+                role="status"
+                data-zen-remote="peer-invite-migration-banner"
+                style={{ marginBottom: 12 }}
+              >
+                <p style={{ margin: '0 0 4px', fontWeight: 600 }}>{t('wizard.peer.inviteMigrationTitle')}</p>
+                <p style={{ margin: '0 0 8px' }}>{t('wizard.peer.inviteMigrationBody')}</p>
+                <button
+                  type="button"
+                  className="zr-wizard-btn zr-wizard-btnPrimary"
+                  disabled={disabled}
+                  onClick={() => {
+                    setPeerFail(null)
+                    setPeerSelfHosted(false)
+                    setPeerOAuthGeneration((generation) => generation + 1)
+                    openWizardAt('pick', { role: 'peer', resumePeerSelect: false })
+                  }}
+                >
+                  {t('wizard.peer.inviteMigrationCta')}
+                </button>
+              </div>
+            ) : null}
             {peerView?.revokedNotice !== undefined ? (
               <div className="zr-wizard-notice zr-wizard-row" data-tone="error" role="alert" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
                 <span>{t('wizard.peer.revokedBanner', { name: peerView.revokedNotice.deviceName })}</span>
@@ -2123,18 +2956,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                     </button>
                   </div>
                 ) : (
-                  <p className="zr-wizard-overviewSub">
-                    {hostName.trim() !== ''
-                      ? `${hostName.trim()}${peerView?.nodeId ? ` · ${peerView.nodeId}` : ''}`
-                      : (peerView?.configured === true ? peerView.nodeId : t('wizard.peer.notJoined'))}
-                  </p>
+                  <p className="zr-wizard-overviewSub">{viaGateway ? hostName.trim() || currentOrigin : peerIdentity}</p>
                 )}
               </div>
               <div className="zr-wizard-overviewItem">
                 <p className="zr-wizard-overviewLabel">{t('wizard.overview.peerNetworkLabel')}</p>
                 <p className="zr-wizard-overviewValue">
                   <span className="zr-wizard-dot" data-state={peerLights.admission} />
-                  <span>{(peerView?.configured === true || peerView?.gatewayState === 'identity-error') ? peerStateCopy(peerView!.gatewayState, t, peerView!.deniedReason, peerView!.pauseReason) : t('wizard.overview.peerNetworkNone')}</span>
+                  <span>{peerNetworkText}</span>
                 </p>
                 <p className="zr-wizard-overviewSub">{peerView?.networkId !== undefined ? peerView.networkId : ''}</p>
                 {peerView?.gatewayState === 'paused' && peerView.pauseReason === 'quota' ? (
@@ -2171,16 +3000,16 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
               <div className="zr-wizard-overviewItem">
                 <p className="zr-wizard-overviewLabel">{t('wizard.overview.peerConnLabel')}</p>
                 <p className="zr-wizard-overviewValue">
-                  <span className="zr-wizard-dot" data-state={peerSummary.connectionLight} />
+                  <span className="zr-wizard-dot" data-state={peerConnectionLight} />
                   <span>
-                    {peerDevices.length === 0
+                    {peerCounts === undefined ? t('wizard.statusUnavailable') : onlineCount === 0
                       ? t('wizard.overview.peerConnNone')
-                      : t('wizard.overview.peerConnSummary', { direct: String(peerSummary.directCount), relay: String(peerSummary.relayCount) })}
+                      : t('wizard.overview.peerConnSummary', { direct: String(peerCounts.directCount), relay: String(peerCounts.relayCount) })}
                   </span>
                 </p>
                 <p className="zr-wizard-overviewSub">
-                  {peerDevices.length > 0
-                    ? t('wizard.overview.peerDiscoveredCount', { total: String(peerDevices.length) })
+                  {peerCounts && peerCounts.peerCount > 0 && networkCount !== undefined
+                    ? t('wizard.overview.peerDiscoveredCount', { total: String(peerCounts.peerCount) })
                     : ''}
                 </p>
               </div>
@@ -2190,6 +3019,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   <button
                     type="button"
                     className="zr-wizard-linkBtn"
+                    disabled={disabled}
                     onClick={() => {
                       setPeerActionFailed(false)
                       setPeerNotice(undefined)
@@ -2200,16 +3030,16 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   </button>
                 </div>
                 <p className="zr-wizard-overviewValue" data-limit={peerSummary.limitReached ? 'true' : undefined}>
-                  <span className="zr-wizard-dot" data-state={peerSummary.devicesLight} />
+                  <span className="zr-wizard-dot" data-state={viaGateway ? peerLights.admission : peerSummary.devicesLight} />
                   <span>
-                    {peerView !== undefined
-                      ? t('wizard.overview.peerNetworkCount', { count: String(peerSummary.totalCount) })
-                      : '—'}
+                    {networkCount !== undefined
+                      ? t('wizard.overview.peerNetworkCount', { count: String(networkCount) })
+                      : peerGatewayState === 'unconfigured' ? t('wizard.overview.peerNetworkNone') : t('wizard.statusUnavailable')}
                   </span>
                 </p>
-                {peerSummary.mountedCount !== undefined ? (
+                {peerCounts?.mountedCount !== undefined ? (
                   <p className="zr-wizard-overviewSub">
-                    {t('wizard.overview.peerMountedCount', { count: String(peerSummary.mountedCount) })}
+                    {t('wizard.overview.peerMountedCount', { count: String(peerCounts.mountedCount) })}
                   </p>
                 ) : null}
                 {peerSummary.limitReached === true || peerSummary.mismatchCount > 0 ? (
@@ -2301,6 +3131,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 <button
                   type="button"
                   className="zr-wizard-btn"
+                  disabled={disabled}
                   onClick={() => openWizardAt('pick', { role: 'peer' })}
                 >
                   {t('wizard.peer.switchRole')}
@@ -2308,6 +3139,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 <button
                   type="button"
                   className="zr-wizard-btn"
+                  disabled={disabled}
                   onClick={() => {
                     setPeerFail(null)
                     let isOfficialPeer = false
@@ -2343,7 +3175,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 <button
                   type="button"
                   className="zr-wizard-btn"
-                  disabled={peerView?.configured !== true}
+                  disabled={disabled || peerView?.configured !== true}
                   onClick={() => {
                     if (!window.confirm(t('wizard.peer.leaveConfirm'))) return
                     void runPeerLeave()
@@ -2400,18 +3232,18 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 </div>
               ) : null}
 
-              {hostedStatus?.enabled === true && hostedStatus?.certLoaded === true && typeof hostedStatus.fqdn === 'string' && hostedStatus.fqdn !== '' ? (
+              {overviewReadyUrl !== null ? (
                 <>
                   <div className="zr-wizard-serviceInfo">
                     <span className="zr-wizard-dot" data-state="pass" />
                     <span className="zr-wizard-lightName">
-                      {t('wizard.peer.pwaHostedReady', { url: `https://${hostedStatus.fqdn}/` })}
+                      {t('wizard.peer.pwaHostedReady', { url: overviewReadyUrl })}
                     </span>
                     <button
                       type="button"
                       className="zr-wizard-linkBtn"
                       onClick={() => {
-                        void copyTextToClipboard(`https://${hostedStatus.fqdn}/`).then((ok) => {
+                        void copyTextToClipboard(overviewReadyUrl).then((ok) => {
                           if (ok) {
                             setHostedUrlCopied(true)
                             setTimeout(() => setHostedUrlCopied(false), 1800)
@@ -2455,14 +3287,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                     >
                       {t('wizard.peer.managePairedDevices')}
                     </button>
-                    <button
-                      type="button"
-                      className="zr-wizard-linkBtn"
-                      disabled={disabled}
-                      onClick={() => openWizardAt('configure', { role: 'host', keepPeerRole: true })}
-                    >
-                      {t('wizard.peer.pwaConfigSelfHosted')}
-                    </button>
                   </div>
                   {hostedWebPair !== null && hostedWebPair.expiresAt > now ? (
                     <div className="zr-wizard-inlineCard" data-zen-remote="wizard-hosted-pair-code">
@@ -2495,58 +3319,81 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 </>
               ) : (
                 <>
-                  <div className="zr-wizard-serviceInfo">
-                    <span
-                      className="zr-wizard-dot"
-                      data-state={gatewayReachable ? 'pass' : (wizardStatus?.mode === 'off' || wizardStatus?.mode === undefined) ? 'pending' : 'fail'}
-                    />
-                    <span className="zr-wizard-lightName">
-                      {gatewayReachable
-                        ? t('wizard.overview.gatewayReady', { port: String(upstreamPortOf(wizardStatus)) })
-                        : (wizardStatus?.mode === 'off' || wizardStatus?.mode === undefined)
-                          ? t('wizard.peer.pwaLocalClosed')
-                          : t('wizard.overview.gatewayDown')}
-                    </span>
-                    {gatewayReachable ? (
-                      <span className="zr-wizard-hint">{pathName(path)}{resolvedHostEndpoint !== '' ? ` · ${resolvedHostEndpoint}` : ''}</span>
-                    ) : null}
-                  </div>
-                  <p className="zr-wizard-hint">
-                    {allDevices.length > 0
-                      ? t('wizard.overview.devicesSummary', { web: String(webDeviceCount), desktop: String(desktopDevices.length) })
-                      : t('wizard.overview.devicesNone')}
-                  </p>
-                  <div className="zr-wizard-row">
-                    {gatewayReachable ? (
-                      <button
-                        type="button"
-                        className="zr-wizard-btn zr-wizard-btnPrimary"
-                        disabled={disabled}
-                        onClick={() => openWizardAt('verify', { role: 'host', target: 'web', keepPeerRole: true })}
-                      >
-                        {t('wizard.peer.pairPhone')}
-                      </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      className={`zr-wizard-btn${!gatewayReachable ? ' zr-wizard-btnPrimary' : ''}`}
-                      disabled={disabled}
-                      onClick={() => openWizardAt('configure', { role: 'host', keepPeerRole: true })}
-                    >
-                      {t('wizard.peer.configurePhoneAccess')}
-                    </button>
-                    <button
-                      type="button"
-                      className="zr-wizard-btn"
-                      onClick={() => {
-                        setDeviceError(false)
-                        setRenamingDevice(null)
-                        setDevicesModalOpen(true)
-                      }}
-                    >
-                      {t('wizard.peer.managePairedDevices')}
-                    </button>
-                  </div>
+                  {hostedPresentation.guidanceReasonKey !== null ? (
+                    <div className="zr-wizard-guidance" data-zen-remote="pwa-hosted-guidance">
+                      <div className="zr-wizard-serviceInfo">
+                        <span
+                          className="zr-wizard-dot"
+                          data-state={hostedPresentation.guidance?.status === 'misconfigured' ? 'fail' : 'pending'}
+                        />
+                        <span className="zr-wizard-lightName">
+                          {t(
+                            hostedPresentation.guidance?.status === 'misconfigured'
+                              ? 'wizard.peer.pwaMisconfiguredTitle'
+                              : hostedPresentation.guidance?.status === 'disabled'
+                                ? 'wizard.peer.pwaDisabledTitle'
+                                : 'wizard.peer.pwaNotConfiguredTitle',
+                          )}
+                        </span>
+                      </div>
+                      <p className="zr-wizard-hint" style={{ margin: 0 }}>{t(hostedPresentation.guidanceReasonKey)}</p>
+                      <div className="zr-wizard-row">
+                        <a
+                          className="zr-wizard-btn zr-wizard-btnPrimary"
+                          href={hostedPresentation.tutorialUrl ?? t('wizard.peer.pwaTutorialUrl')}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          {t('wizard.peer.pwaOpenTutorial')}
+                        </a>
+                        {hostedPresentation.consoleUrl !== null ? (
+                          <a
+                            className="zr-wizard-btn"
+                            href={hostedPresentation.consoleUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            {t('wizard.peer.pwaOpenGatewayConsole')}
+                          </a>
+                        ) : null}
+                        {allDevices.length > 0 ? (
+                          <button
+                            type="button"
+                            className="zr-wizard-btn"
+                            onClick={() => {
+                              setDeviceError(false)
+                              setRenamingDevice(null)
+                              setDevicesModalOpen(true)
+                            }}
+                          >
+                            {t('wizard.peer.managePairedDevices')}
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="zr-wizard-serviceInfo">
+                        <span className="zr-wizard-dot" data-state={viaGateway ? statusSummary.state : 'pending'} />
+                        <span className="zr-wizard-lightName">{viaGateway ? statusSummary.text : t('wizard.peer.pwaAwaitingGateway')}</span>
+                      </div>
+                      {allDevices.length > 0 ? (
+                        <div className="zr-wizard-row">
+                          <button
+                            type="button"
+                            className="zr-wizard-btn"
+                            onClick={() => {
+                              setDeviceError(false)
+                              setRenamingDevice(null)
+                              setDevicesModalOpen(true)
+                            }}
+                          >
+                            {t('wizard.peer.managePairedDevices')}
+                          </button>
+                        </div>
+                      ) : null}
+                    </>
+                  )}
                 </>
               )}
             </div>
@@ -2565,7 +3412,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   <span className="zr-wizard-dot" data-state={gatewayReachable ? 'pass' : 'fail'} />
                   <span>
                     {gatewayReachable
-                      ? t('wizard.overview.gatewayReady', { port: String(upstreamPortOf(wizardStatus)) })
+                      ? t('wizard.overview.gatewayReady', { port: String(gatewayPort ?? '—') })
                       : t('wizard.overview.gatewayDown')}
                   </span>
                 </p>
@@ -2575,9 +3422,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 <p className="zr-wizard-overviewLabel">{t('wizard.overview.ingressLabel')}</p>
                 <p className="zr-wizard-overviewValue">
                   <span className="zr-wizard-dot" data-state={statusSummary.state === 'pass' ? 'pass' : 'pending'} />
-                  <span>{pathName(path)}</span>
+                  <span>{viaGateway ? statusSummary.text : pathName(path)}</span>
                 </p>
-                <p className="zr-wizard-overviewSub">{resolvedHostEndpoint}</p>
+                <p className="zr-wizard-overviewSub">{viaGateway ? currentOrigin : resolvedHostEndpoint}</p>
               </div>
               <div className="zr-wizard-overviewItem">
                 <div className="zr-wizard-overviewHead">
@@ -2603,7 +3450,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       : t('wizard.overview.devicesNone')}
                   </span>
                 </p>
-                <p className="zr-wizard-overviewSub">{statusSummary.text}</p>
+                {!viaGateway ? <p className="zr-wizard-overviewSub">{statusSummary.text}</p> : null}
               </div>
             </div>
 
@@ -2724,13 +3571,71 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 <div className="zr-wizard-modalBody">
                   {peerStep === 0 && (
                     <>
-                      <p className="zr-wizard-stepIntro">{t('wizard.modal.step1Desc')}</p>
-                      <p className="zr-wizard-sectionTitle">{t('wizard.role.sectionTitle')}</p>
+                      <p className="zr-wizard-stepIntro">{t('wizard.pick.simpleTitle')}</p>
+                      <p className="zr-wizard-hint" style={{ margin: 0 }}>{t('wizard.pick.simpleHint')}</p>
+                      <div className="zr-wizard-goalGrid" role="radiogroup" aria-label={t('wizard.pick.simpleTitle')}>
+                        {hasOfficialGateway && (
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={wizardRole === 'peer' && !showSelfHosted}
+                            className="zr-wizard-goalCard"
+                            data-goal="official"
+                            data-selected={wizardRole === 'peer' && !showSelfHosted}
+                            disabled={disabled || peerBusy}
+                            onClick={() => {
+                              setFormError(null)
+                              setPeerFail(null)
+                              setSelfHostedAdvancedOpen(false)
+                              setWizardRole('peer')
+                              setPeerSelfHosted(false)
+                            }}
+                          >
+                            <div className="zr-wizard-pathHead">
+                              <span className="zr-wizard-pathRadio" data-selected={wizardRole === 'peer' && !showSelfHosted} aria-hidden="true" />
+                              <span className="zr-wizard-pathName">{t('wizard.pick.officialTitle')}</span>
+                              <span className="zr-wizard-goalBadge" data-tone="primary">{t('wizard.pick.officialBadge')}</span>
+                            </div>
+                            <p className="zr-wizard-pathDesc">{t('wizard.pick.officialDesc')}</p>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={wizardRole === 'host' && path === 'lan'}
+                          className="zr-wizard-goalCard"
+                          data-goal="lan"
+                          data-selected={wizardRole === 'host' && path === 'lan'}
+                          disabled={disabled || peerBusy}
+                          onClick={() => {
+                            setFormError(null)
+                            setWizardRole('host')
+                            setKeepPeerRole(false)
+                            selectPath('lan')
+                          }}
+                          onDoubleClick={() => {
+                            if (disabled || peerBusy) return
+                            setFormError(null)
+                            setWizardRole('host')
+                            setKeepPeerRole(false)
+                            selectPath('lan')
+                            setStep(stepAfterPick())
+                          }}
+                        >
+                          <div className="zr-wizard-pathHead">
+                            <span className="zr-wizard-pathRadio" data-selected={wizardRole === 'host' && path === 'lan'} aria-hidden="true" />
+                            <span className="zr-wizard-pathName">{t('wizard.pick.lanTitle')}</span>
+                            <span className="zr-wizard-goalBadge">{t('wizard.pick.lanBadge')}</span>
+                          </div>
+                          <p className="zr-wizard-pathDesc">{t('wizard.pick.lanDesc')}</p>
+                        </button>
+                      </div>
                     </>
                   )}
                   <section
                     className="zr-wizard-peerCard zr-wizard-peerSplitCard"
                     data-selected={wizardRole === 'peer'}
+                    hidden={peerStep === 0 && wizardRole !== 'peer'}
                     onClick={() => {
                       if (wizardRole !== 'peer') setWizardRole('peer')
                     }}
@@ -2750,15 +3655,27 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             onStateChange={setPeerOAuthUi}
                             onRetestLive={runPeerReprobe}
                             onSelectRelay={runPeerSelectRelay}
+                            hostedStatus={hostedStatus}
+                            hostedStatusNetworkId={hostedStatusNetworkId}
+                            hostedPresentation={hostedPresentation}
+                            hostedTicket={inlineHostedTicket}
+                            hostedTicketBusy={hostedTicketBusy}
+                            onMintHostedTicket={() => { void mintInlineHostedTicket() }}
+                            onNetworkContextChange={handlePeerNetworkContextChange}
+                            disabled={disabled}
                             t={t}
                             prepare={async () => { setWizardRole('peer'); await preparePeerRole() }}
                             onStep={setPeerStep}
-                            onDone={() => setModalOpen(false)}
+                            onDone={() => {
+                              notifyOnboardingRefresh()
+                              setModalOpen(false)
+                            }}
                           />
                         </div>
                         {peerStep === 0 && <PeerPaneSwitch official active={showSelfHosted} disabled={peerBusy}
                           label={t('wizard.peer.pairing.official')} shortLabel={t('wizard.peer.pairing.officialShort')}
                           onClick={() => {
+                            handlePeerNetworkContextChange(null)
                             setWizardRole('peer')
                             setSelfHostedAdvancedOpen(false)
                             setPeerOAuthGeneration((generation) => generation + 1)
@@ -2797,6 +3714,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                               if (peerFail !== null) setPeerFail(null)
                             }}
                             onJoin={() => { void runPeerJoin() }}
+                            onSwitchToOfficialOAuth={hasOfficialGateway ? () => {
+                              setPeerFail(null)
+                              setSelfHostedAdvancedOpen(false)
+                              setWizardRole('peer')
+                              setPeerSelfHosted(false)
+                              setPeerOAuthGeneration((generation) => generation + 1)
+                            } : undefined}
                             onOpenAdvanced={() => {
                               setWizardRole('peer')
                               setPeerFail(null)
@@ -2828,75 +3752,104 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                     </div>
                   </section>
                   {peerStep === 0 && (
-                    <>
-                      <div className="zr-wizard-roleGrid" role="radiogroup" aria-label={t('wizard.role.sectionTitle')}>
-                        {ROLE_OPTIONS.filter(([role]) => role !== 'peer').map(([roleValue, nameKey, descKey]) => {
-                          const selected = wizardRole === roleValue
-                          return (
+                    <details
+                      className="zr-wizard-advancedDetails"
+                      open={advancedDetailsOpen}
+                      onToggle={(event) => setAdvancedDetailsOpen(event.currentTarget.open)}
+                    >
+                      <summary>{t('wizard.pick.advancedSummary')}</summary>
+                      <div className="zr-wizard-advancedBody">
+                        <p className="zr-wizard-sectionTitle">{t('wizard.role.sectionTitle')}</p>
+                        <div className="zr-wizard-roleGrid" role="radiogroup" aria-label={t('wizard.role.sectionTitle')}>
+                          {hasOfficialGateway && (
                             <button
-                              key={roleValue}
                               type="button"
                               role="radio"
-                              aria-checked={selected}
+                              aria-checked={wizardRole === 'peer' && showSelfHosted}
                               className="zr-wizard-path"
-                              data-selected={selected}
+                              data-selected={wizardRole === 'peer' && showSelfHosted}
                               disabled={disabled}
                               onClick={() => {
                                 setFormError(null)
-                                setWizardRole(roleValue)
-                                setKeepPeerRole(false)
+                                setWizardRole('peer')
+                                setPeerSelfHosted(true)
                               }}
                             >
                               <div className="zr-wizard-pathHead">
-                                <span className="zr-wizard-pathRadio" data-selected={selected} aria-hidden="true" />
-                                <span className="zr-wizard-pathName">{t(nameKey)}</span>
+                                <span className="zr-wizard-pathRadio" data-selected={wizardRole === 'peer' && showSelfHosted} aria-hidden="true" />
+                                <span className="zr-wizard-pathName">{t('wizard.role.peer')} · zr-net://</span>
                               </div>
-                              <p className="zr-wizard-pathDesc">{t(descKey)}</p>
+                              <p className="zr-wizard-pathDesc">{t('wizard.role.peerDesc')}</p>
                             </button>
-                          )
-                        })}
-                      </div>
+                          )}
+                          {ROLE_OPTIONS.filter(([role]) => role !== 'peer').map(([roleValue, nameKey, descKey]) => {
+                            const selected = wizardRole === roleValue
+                            return (
+                              <button
+                                key={roleValue}
+                                type="button"
+                                role="radio"
+                                aria-checked={selected}
+                                className="zr-wizard-path"
+                                data-selected={selected}
+                                disabled={disabled}
+                                onClick={() => {
+                                  setFormError(null)
+                                  setWizardRole(roleValue)
+                                  setKeepPeerRole(false)
+                                }}
+                              >
+                                <div className="zr-wizard-pathHead">
+                                  <span className="zr-wizard-pathRadio" data-selected={selected} aria-hidden="true" />
+                                  <span className="zr-wizard-pathName">{t(nameKey)}</span>
+                                </div>
+                                <p className="zr-wizard-pathDesc">{t(descKey)}</p>
+                              </button>
+                            )
+                          })}
+                        </div>
 
-                      {wizardRole === 'host' ? (
-                        <>
-                          <p className="zr-wizard-sectionTitle">{t('wizard.ingressSectionTitle')}</p>
-                          <div className="zr-wizard-paths" role="radiogroup" aria-label={t('wizard.ingressSectionTitle')}>
-                            {PATH_OPTIONS.map(([value, nameKey, descKey]) => {
-                              const selected = path === value
-                              return (
-                                <button
-                                  key={value}
-                                  type="button"
-                                  role="radio"
-                                  aria-checked={selected}
-                                  className="zr-wizard-path"
-                                  data-selected={selected}
-                                  disabled={disabled}
-                                  onClick={() => {
-                                    selectPath(value)
-                                  }}
-                                  onDoubleClick={() => {
-                                    if (disabled) return
-                                    selectPath(value)
-                                    setStep(stepAfterPick())
-                                  }}
-                                >
-                                  <div className="zr-wizard-pathHead">
-                                    <span className="zr-wizard-pathRadio" data-selected={selected} aria-hidden="true" />
-                                    <span className="zr-wizard-pathName">{t(nameKey)}</span>
-                                  </div>
-                                  <p className="zr-wizard-pathDesc">{t(descKey)}</p>
-                                </button>
-                              )
-                            })}
-                          </div>
-                        </>
-                      ) : wizardRole === 'client' ? (
-                        <p className="zr-wizard-notice">{t('wizard.role.clientPickNote')}</p>
-                      ) : (
-                        <p className="zr-wizard-notice">{t('wizard.role.peerPickNote')}</p>
-                      )}
-                    </>
+                        {wizardRole === 'host' ? (
+                          <>
+                            <p className="zr-wizard-sectionTitle">{t('wizard.ingressSectionTitle')}</p>
+                            <div className="zr-wizard-paths" role="radiogroup" aria-label={t('wizard.ingressSectionTitle')}>
+                              {PATH_OPTIONS.map(([value, nameKey, descKey]) => {
+                                const selected = path === value
+                                return (
+                                  <button
+                                    key={value}
+                                    type="button"
+                                    role="radio"
+                                    aria-checked={selected}
+                                    className="zr-wizard-path"
+                                    data-selected={selected}
+                                    disabled={disabled}
+                                    onClick={() => {
+                                      selectPath(value)
+                                    }}
+                                    onDoubleClick={() => {
+                                      if (disabled) return
+                                      selectPath(value)
+                                      setStep(stepAfterPick())
+                                    }}
+                                  >
+                                    <div className="zr-wizard-pathHead">
+                                      <span className="zr-wizard-pathRadio" data-selected={selected} aria-hidden="true" />
+                                      <span className="zr-wizard-pathName">{t(nameKey)}</span>
+                                    </div>
+                                    <p className="zr-wizard-pathDesc">{t(descKey)}</p>
+                                  </button>
+                                )
+                              })}
+                            </div>
+                          </>
+                        ) : wizardRole === 'client' ? (
+                          <p className="zr-wizard-notice">{t('wizard.role.clientPickNote')}</p>
+                        ) : (
+                          <p className="zr-wizard-notice">{t('wizard.role.peerPickNote')}</p>
+                        )}
+                      </div>
+                    </details>
                   )}
                 </div>
 
@@ -3022,23 +3975,21 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           <span>{t('wizard.autoShare')}</span>
                         </label>
 
-                        <label className="zr-wizard-checkRow">
-                          <input
-                            type="checkbox"
-                            checked={configureRemoteEnvsControl.checked}
-                            disabled={configureRemoteEnvsControl.disabled}
-                            onChange={(event) => {
-                              const next = event.target.checked
-                              if (next && !remoteEnvsSupport.canEnable) return
-                              setAllowRemoteEnvironments(next)
-                            }}
-                          />
-                          <span>{t('wizard.allowRemoteEnvironments')}</span>
-                          {remoteEnvsPresentation.badgeKeys.map((key) => (
-                            <span key={key} className="zr-wizard-deviceBadge">{t(key)}</span>
-                          ))}
-                        </label>
-                        <p className="zr-wizard-hint">{remoteEnvsHint}</p>
+                        {showRemoteEnvironments && (
+                          <>
+                            <label className="zr-wizard-checkRow">
+                              <input
+                                type="checkbox"
+                                checked={allowRemoteEnvironments}
+                                disabled={disabled}
+                                onChange={(event) => setAllowRemoteEnvironments(event.target.checked)}
+                              />
+                              <span>{t('wizard.allowRemoteEnvironments')}</span>
+                              <span className="zr-wizard-deviceBadge">{t('settings.remoteEnvsMinVersionBadge')}</span>
+                            </label>
+                            <p className="zr-wizard-hint">{t('wizard.allowRemoteEnvironmentsHint')}</p>
+                          </>
+                        )}
                       </div>
 
                       {path === 'lan' ? (
@@ -3302,6 +4253,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           setPeerSelfHosted(true)
                         }}
                         onDone={() => setModalOpen(false)}
+                        hostedStatus={hostedStatus}
+                        hostedStatusNetworkId={hostedStatusNetworkId}
+                        hostedPresentation={hostedPresentation}
+                        hostedTicket={inlineHostedTicket}
+                        hostedTicketBusy={hostedTicketBusy}
+                        onMintHostedTicket={() => { void mintInlineHostedTicket() }}
+                        disabled={disabled}
                         hideEdgeSelector
                         hideActions
                       />
@@ -3483,7 +4441,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
                       {pairTarget === 'web' ? (
                         <>
-                          {webPairRequested && startResult?.ok === true && startResult.pairingCode !== '' ? (
+                          {webPairRequested && visiblePairing !== null ? (
                             <div className="zr-wizard-pairPanel">
                               {qrImgUrl !== null ? (
                                 <img
@@ -3497,8 +4455,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                               ) : null}
                               <div className="zr-wizard-pairMeta">
                                 <span className="zr-wizard-label">{t('wizard.pairingCode')}</span>
-                                <p className="zr-wizard-code">{startResult.pairingCode}</p>
-                                <p className="zr-wizard-countdown">{t('wizard.pairingSeconds', { seconds: String(pairingSecondsLeft(startResult.expiresAt, now)) })}</p>
+                                <p className="zr-wizard-code">{visiblePairing.pairingCode}</p>
+                                <p className="zr-wizard-countdown">{t('wizard.pairingSeconds', { seconds: String(pairingSecondsLeft(visiblePairing.expiresAt, now)) })}</p>
                                 <p className="zr-wizard-hint">{t('wizard.qrHint')}</p>
                               </div>
                             </div>
@@ -4368,6 +5326,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           }}
           onSelectedNetIdChange={setPeerSelectedNetId}
           onSubmit={() => { void runPeerJoin() }}
+          onSwitchToOfficialOAuth={hasOfficialGateway ? () => {
+            setSelfHostedAdvancedOpen(false)
+            setPeerFail(null)
+            setWizardRole('peer')
+            setPeerSelfHosted(false)
+            setPeerOAuthGeneration((generation) => generation + 1)
+          } : undefined}
           onClose={() => {
             setSelfHostedAdvancedOpen(false)
             setPeerFail(null)
@@ -4385,7 +5350,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           errorCopy={(code) => peerJoinFailCopy(code, t)}
         />
       ) : null}
-      {hostedTicketModal !== null && hostedTicketModal.expiresAt > now ? (
+      {activeHostedTicketModal !== null ? (
         <div
           data-zen-remote="wizard-modal"
           onClick={() => setHostedTicketModal(null)}
@@ -4413,11 +5378,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             </div>
             <div className="zr-wizard-modalBody">
               <div className="zr-wizard-pairPanel">
-                {hostedTicketModal.qrDataUrl !== null ? (
+                {activeHostedTicketModal.qrDataUrl !== null ? (
                   <img
                     className="zr-wizard-qr"
                     data-usable="true"
-                    src={hostedTicketModal.qrDataUrl}
+                    src={activeHostedTicketModal.qrDataUrl}
                     alt={t('wizard.peer.pwaTicketTitle')}
                     width={176}
                     height={176}
@@ -4425,15 +5390,15 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 ) : null}
                 <div className="zr-wizard-pairMeta">
                   <p className="zr-wizard-countdown">
-                    {t('wizard.pairingSeconds', { seconds: String(pairingSecondsLeft(hostedTicketModal.expiresAt, now)) })}
+                    {t('wizard.pairingSeconds', { seconds: String(pairingSecondsLeft(activeHostedTicketModal.expiresAt, now)) })}
                   </p>
-                  <p className="zr-wizard-urlChip">{hostedTicketModal.loginUrl}</p>
+                  <p className="zr-wizard-urlChip">{activeHostedTicketModal.loginUrl}</p>
                   <div className="zr-wizard-row">
                     <button
                       type="button"
                       className="zr-wizard-btn zr-wizard-btnPrimary"
                       onClick={() => {
-                        void copyTextToClipboard(hostedTicketModal.loginUrl).then((ok) => {
+                        void copyTextToClipboard(activeHostedTicketModal.loginUrl).then((ok) => {
                           if (ok) {
                             setHostedTicketCopied(true)
                             setTimeout(() => setHostedTicketCopied(false), 1800)
@@ -4450,7 +5415,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           </div>
         </div>
       ) : null}
-      {advancedModalOpen && !effectiveClient ? (
+      {advancedModalOpen ? (
         <div
           data-zen-remote="wizard-modal"
           onClick={() => {
@@ -4481,65 +5446,327 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             </div>
 
             <div className="zr-wizard-modalBody">
-              <div className="zr-wizard-switchRow zr-wizard-switchCard" data-disabled={modalRemoteEnvsControl.disabled ? 'true' : undefined}>
-                <div className="zr-wizard-bridgeMeta">
-                  <div className="zr-wizard-switchTitleRow">
-                    <span className="zr-wizard-lightName">{t('settings.fieldAllowRemoteEnvironments')}</span>
-                    {remoteEnvsPresentation.badgeKeys.map((key) => (
-                      <span key={key} className="zr-wizard-deviceBadge">{t(key)}</span>
-                    ))}
+              {(effectivePeer || effectiveClient) ? (
+                <section className="zr-wizard-advGroup" data-group="display">
+                  <div className="zr-wizard-advGroupHead">
+                    <p className="zr-wizard-advGroupTitle">{t('wizard.advancedModal.groupDisplay')}</p>
                   </div>
-                  <span className="zr-wizard-hint">{remoteEnvsHint}</span>
-                </div>
-                <Switch
-                  checked={modalRemoteEnvsControl.checked}
-                  disabled={modalRemoteEnvsControl.disabled}
-                  label={t('settings.fieldAllowRemoteEnvironments')}
-                  onChange={(next) => { void toggleAllowRemoteEnvironments(next) }}
-                />
-              </div>
-
-              {effectivePeer && hostedStatus?.enabled === true && hostedStatus?.certLoaded === true && typeof hostedStatus.fqdn === 'string' && hostedStatus.fqdn !== '' ? (
-                <div className="zr-wizard-switchRow zr-wizard-switchCard">
-                  <div className="zr-wizard-bridgeMeta">
-                    <span className="zr-wizard-lightName">{t('wizard.peer.pwaAutoApprove')}</span>
-                    <span className="zr-wizard-hint">{t('wizard.peer.pwaAutoApproveHint')}</span>
-                  </div>
-                  <Switch
-                    checked={hostedStatus.autoApproveSameAccount !== false}
-                    disabled={disabled || hostedAutoApproveBusy}
-                    label={t('wizard.peer.pwaAutoApprove')}
-                    onChange={(next) => { void toggleHostedAutoApprove(next) }}
-                  />
-                </div>
-              ) : null}
-
-              <div className="zr-wizard-bridgeSection">
-                <div className="zr-wizard-bridgeHead">
-                  <p className="zr-wizard-sectionTitle">{t('settings.bridge.title')}</p>
-                  <p className="zr-wizard-hint">{t('settings.bridge.consentHint')}</p>
-                </div>
-                {serverScopeBridges.length > 0 ? (
-                  <div className="zr-wizard-bridgeList">
-                    {serverScopeBridges.map((row) => (
-                      <div key={row.plugin} className="zr-wizard-bridgeRow">
+                  <div className="zr-wizard-advGroupCard">
+                    <div className="zr-wizard-advItem" data-disabled={hideInactiveState.locked ? 'true' : undefined}>
+                      <div className="zr-wizard-advSwitchRow">
                         <div className="zr-wizard-bridgeMeta">
-                          <span className="zr-wizard-bridgeName">{row.plugin}</span>
-                          <span className="zr-wizard-bridgeDesc">{t('settings.bridge.consentToggle')}</span>
+                          <span className="zr-wizard-lightName">{t('settings.fieldHideInactiveRemoteWorkspaces')}</span>
+                          <span className="zr-wizard-hint">{t('settings.fieldHideInactiveRemoteWorkspacesHint')}</span>
                         </div>
                         <Switch
-                          checked={row.consent}
-                          disabled={disabled || bridgeBusyPlugin !== null}
-                          label={`${row.plugin} · ${t('settings.bridge.consentToggle')}`}
-                          onChange={(checked) => { void toggleWizardPluginConsent(row.plugin, checked) }}
+                          checked={hideInactiveState.value}
+                          disabled={disabled || hideInactiveState.locked || advBusyField !== null}
+                          label={t('settings.fieldHideInactiveRemoteWorkspaces')}
+                          onChange={(next) => { void saveModalBoolean('hideInactiveRemoteWorkspaces', next) }}
                         />
                       </div>
-                    ))}
+                      {modalFieldMeta('hideInactiveRemoteWorkspaces')}
+                    </div>
                   </div>
-                ) : (
-                  <p className="zr-wizard-notice">{t('settings.bridge.empty')}</p>
-                )}
-              </div>
+                </section>
+              ) : null}
+
+              {!effectiveClient ? (
+                <>
+                  <section className="zr-wizard-advGroup" data-group="share">
+                    <div className="zr-wizard-advGroupHead">
+                      <p className="zr-wizard-advGroupTitle">{t('settings.shareTitle')}</p>
+                    </div>
+                    <div className="zr-wizard-advGroupCard">
+                      <div className="zr-wizard-advItem" data-disabled={idleHoursState.locked ? 'true' : undefined}>
+                        <div className="zr-wizard-bridgeMeta">
+                          <label className="zr-wizard-lightName" htmlFor="zr-wizard-idleHours">{t('settings.fieldIdleHours')}</label>
+                          <div className="zr-wizard-advControlRow">
+                            <input
+                              id="zr-wizard-idleHours"
+                              type="text"
+                              inputMode="decimal"
+                              className="zr-wizard-input zr-wizard-advInput"
+                              aria-label={t('settings.fieldIdleHours')}
+                              data-invalid={idleHoursInvalid ? 'true' : undefined}
+                              disabled={disabled || idleHoursState.locked || advBusyField === 'idleHours'}
+                              value={idleHoursDraft}
+                              onChange={(event) => {
+                                const nextText = event.currentTarget.value
+                                setIdleHoursDraft(nextText)
+                                setIdleHoursInvalid(IDLE_HOURS_FIELD_SPEC.parse(nextText) === undefined)
+                              }}
+                              onKeyDown={(event) => {
+                                if (event.key === 'Enter') {
+                                  event.preventDefault()
+                                  void commitNumericField('idleHours', idleHoursDraft)
+                                }
+                              }}
+                              onBlur={() => { void commitNumericField('idleHours', idleHoursDraft) }}
+                            />
+                            {idleHoursDirty ? (
+                              <button
+                                type="button"
+                                className="zr-wizard-btn"
+                                disabled={disabled || idleHoursState.locked || advBusyField !== null}
+                                onMouseDown={(event) => event.preventDefault()}
+                                onClick={() => { void commitNumericField('idleHours', idleHoursDraft) }}
+                              >
+                                {advBusyField === 'idleHours' ? t('settings.saving') : t('settings.save')}
+                              </button>
+                            ) : null}
+                          </div>
+                          {idleHoursInvalid ? (
+                            <p className="zr-wizard-advError" data-invalid="true">{t('settings.invalidHours')}</p>
+                          ) : null}
+                          <span className="zr-wizard-hint">{t('settings.fieldIdleHoursHint')}</span>
+                        </div>
+                        {modalFieldMeta('idleHours')}
+                      </div>
+
+                      <div className="zr-wizard-advItem" data-disabled={autoShareModalState.locked ? 'true' : undefined}>
+                        <div className="zr-wizard-advSwitchRow">
+                          <div className="zr-wizard-bridgeMeta">
+                            <span className="zr-wizard-lightName">{t('settings.fieldAutoShare')}</span>
+                            <span className="zr-wizard-hint">{t('settings.fieldAutoShareHint')}</span>
+                          </div>
+                          <Switch
+                            checked={autoShareModalState.value}
+                            disabled={disabled || autoShareModalState.locked || advBusyField !== null}
+                            label={t('settings.fieldAutoShare')}
+                            onChange={(next) => { void saveModalBoolean('autoShareNewSessions', next) }}
+                          />
+                        </div>
+                        {modalFieldMeta('autoShareNewSessions')}
+                      </div>
+
+                      {showRemoteEnvironments && (
+                        <div className="zr-wizard-advItem" data-disabled={disabled || allowRemoteEnvsBusy ? 'true' : undefined}>
+                          <div className="zr-wizard-advSwitchRow">
+                            <div className="zr-wizard-bridgeMeta">
+                              <div className="zr-wizard-switchTitleRow">
+                                <span className="zr-wizard-lightName">{t('settings.fieldAllowRemoteEnvironments')}</span>
+                                <span className="zr-wizard-deviceBadge">{t('settings.remoteEnvsMinVersionBadge')}</span>
+                              </div>
+                              <span className="zr-wizard-hint">{t('wizard.allowRemoteEnvironmentsHint')}</span>
+                            </div>
+                            <Switch
+                              checked={allowRemoteEnvironments}
+                              disabled={disabled || allowRemoteEnvsBusy}
+                              label={t('settings.fieldAllowRemoteEnvironments')}
+                              onChange={(next) => { void toggleAllowRemoteEnvironments(next) }}
+                            />
+                          </div>
+                          {modalFieldMeta('allowRemoteEnvironments')}
+                        </div>
+                      )}
+
+                      {effectivePeer && overviewReadyUrl !== null ? (
+                        <div className="zr-wizard-advItem">
+                          <div className="zr-wizard-advSwitchRow">
+                            <div className="zr-wizard-bridgeMeta">
+                              <span className="zr-wizard-lightName">{t('wizard.peer.pwaAutoApprove')}</span>
+                              <span className="zr-wizard-hint">{t('wizard.peer.pwaAutoApproveHint')}</span>
+                            </div>
+                            <Switch
+                              checked={hostedStatus?.autoApproveSameAccount !== false}
+                              disabled={disabled || hostedAutoApproveBusy}
+                              label={t('wizard.peer.pwaAutoApprove')}
+                              onChange={(next) => { void toggleHostedAutoApprove(next) }}
+                            />
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+                  </section>
+
+                  <section className="zr-wizard-advGroup" data-group="push">
+                    <div className="zr-wizard-advGroupHead">
+                      <p className="zr-wizard-advGroupTitle">{t('settings.pushTitle')}</p>
+                      <p className="zr-wizard-hint">{t('settings.reloadNote')}</p>
+                    </div>
+                    <div className="zr-wizard-advGroupCard">
+                      <div className="zr-wizard-advItem" data-disabled={pushEnabledState.locked ? 'true' : undefined}>
+                        <div className="zr-wizard-advSwitchRow">
+                          <div className="zr-wizard-bridgeMeta">
+                            <span className="zr-wizard-lightName">{t('settings.fieldPushEnabled')}</span>
+                            <span className="zr-wizard-hint">{t('settings.fieldPushEnabledHint')}</span>
+                          </div>
+                          <Switch
+                            checked={pushEnabledState.value}
+                            disabled={disabled || pushEnabledState.locked || advBusyField !== null}
+                            label={t('settings.fieldPushEnabled')}
+                            onChange={(next) => { void saveModalBoolean('pushEnabled', next) }}
+                          />
+                        </div>
+                        {modalFieldMeta('pushEnabled')}
+                      </div>
+
+                      {([
+                        ['pushSessionName', pushSessionNameState, 'settings.fieldPushSessionName', 'settings.fieldPushSessionNameHint'],
+                        ['pushSummary', pushSummaryState, 'settings.fieldPushSummary', 'settings.fieldPushSummaryHint'],
+                        ['pushTurnEnd', pushTurnEndState, 'settings.fieldPushTurnEnd', 'settings.fieldPushTurnEndHint'],
+                        ['pushTool', pushToolState, 'settings.fieldPushTool', 'settings.fieldPushToolHint'],
+                      ] as const).map(([field, state, labelKey, hintKey]) => (
+                        <div key={field} className="zr-wizard-advItem" data-disabled={pushOff || state.locked ? 'true' : undefined}>
+                          <div className="zr-wizard-advSwitchRow">
+                            <div className="zr-wizard-bridgeMeta">
+                              <span className="zr-wizard-lightName">{t(labelKey)}</span>
+                              <span className="zr-wizard-hint">{t(hintKey)}</span>
+                            </div>
+                            <Switch
+                              checked={!pushOff && state.value}
+                              disabled={disabled || state.locked || pushOff || advBusyField !== null}
+                              label={t(labelKey)}
+                              onChange={(next) => { void saveModalBoolean(field, next) }}
+                            />
+                          </div>
+                          {modalFieldMeta(field)}
+                        </div>
+                      ))}
+
+                      <div className="zr-wizard-advItem" data-disabled={pushDebounceState.locked ? 'true' : undefined}>
+                        <div className="zr-wizard-bridgeMeta">
+                          <label className="zr-wizard-lightName" htmlFor="zr-wizard-pushDebounceMs">{t('settings.fieldPushDebounceMs')}</label>
+                          <div className="zr-wizard-advControlRow">
+                            <input
+                              id="zr-wizard-pushDebounceMs"
+                              type="text"
+                              inputMode="numeric"
+                              className="zr-wizard-input zr-wizard-advInput"
+                              aria-label={t('settings.fieldPushDebounceMs')}
+                              data-invalid={pushDebounceInvalid ? 'true' : undefined}
+                              disabled={disabled || pushDebounceState.locked || advBusyField === 'pushDebounceMs'}
+                              value={pushDebounceDraft}
+                              onChange={(event) => {
+                                const nextText = event.currentTarget.value
+                                setPushDebounceDraft(nextText)
+                                setPushDebounceInvalid(PUSH_DEBOUNCE_FIELD_SPEC.parse(nextText) === undefined)
+                              }}
+                              onKeyDown={(event) => {
+                                if (event.key === 'Enter') {
+                                  event.preventDefault()
+                                  void commitNumericField('pushDebounceMs', pushDebounceDraft)
+                                }
+                              }}
+                              onBlur={() => { void commitNumericField('pushDebounceMs', pushDebounceDraft) }}
+                            />
+                            {pushDebounceDirty ? (
+                              <button
+                                type="button"
+                                className="zr-wizard-btn"
+                                disabled={disabled || pushDebounceState.locked || advBusyField !== null}
+                                onMouseDown={(event) => event.preventDefault()}
+                                onClick={() => { void commitNumericField('pushDebounceMs', pushDebounceDraft) }}
+                              >
+                                {advBusyField === 'pushDebounceMs' ? t('settings.saving') : t('settings.save')}
+                              </button>
+                            ) : null}
+                          </div>
+                          {pushDebounceInvalid ? (
+                            <p className="zr-wizard-advError" data-invalid="true">{t('settings.invalidNonNegativeInt')}</p>
+                          ) : null}
+                          <span className="zr-wizard-hint">{t('settings.fieldPushDebounceMsHint')}</span>
+                        </div>
+                        {modalFieldMeta('pushDebounceMs')}
+                      </div>
+
+                      <div className="zr-wizard-advItem" data-disabled={langState.locked ? 'true' : undefined}>
+                        <div className="zr-wizard-bridgeMeta">
+                          <label className="zr-wizard-lightName" htmlFor="zr-wizard-lang">{t('settings.fieldLang')}</label>
+                          <div className="zr-wizard-advControlRow">
+                            <select
+                              id="zr-wizard-lang"
+                              className="zr-wizard-advSelect"
+                              aria-label={t('settings.fieldLang')}
+                              disabled={disabled || langState.locked || advBusyField !== null}
+                              value={langState.value}
+                              onChange={(event) => { void saveModalSelect('lang', event.currentTarget.value) }}
+                            >
+                              {PUSH_LANG_OPTIONS.map((option) => (
+                                <option key={option} value={option}>
+                                  {option === 'auto' ? t('settings.langAuto') : option === 'zh' ? t('settings.langZh') : t('settings.langEn')}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <span className="zr-wizard-hint">{t('settings.fieldLangHint')}</span>
+                        </div>
+                        {modalFieldMeta('lang')}
+                      </div>
+                    </div>
+                  </section>
+
+                  <section className="zr-wizard-advGroup" data-group="bridge">
+                    <div className="zr-wizard-advGroupHead">
+                      <p className="zr-wizard-advGroupTitle">{t('settings.bridge.title')}</p>
+                      <p className="zr-wizard-hint">{t('settings.bridge.consentHint')}</p>
+                    </div>
+                    <div className="zr-wizard-advGroupCard">
+                      {serverScopeBridges.length > 0 ? (
+                        serverScopeBridges.map((row) => (
+                          <div key={row.plugin} className="zr-wizard-advItem">
+                            <div className="zr-wizard-advSwitchRow">
+                              <div className="zr-wizard-bridgeMeta">
+                                <span className="zr-wizard-lightName">{row.plugin}</span>
+                                <span className="zr-wizard-bridgeDesc">{t('settings.bridge.consentToggle')}</span>
+                              </div>
+                              <Switch
+                                checked={row.consent}
+                                disabled={disabled || bridgeBusyPlugin !== null}
+                                label={`${row.plugin} · ${t('settings.bridge.consentToggle')}`}
+                                onChange={(checked) => { void toggleWizardPluginConsent(row.plugin, checked) }}
+                              />
+                            </div>
+                          </div>
+                        ))
+                      ) : (
+                        <p className="zr-wizard-advEmpty">{t('settings.bridge.empty')}</p>
+                      )}
+                    </div>
+                  </section>
+                </>
+              ) : null}
+
+              <section className="zr-wizard-advGroup" data-group="privacy">
+                <div className="zr-wizard-advGroupHead">
+                  <p className="zr-wizard-advGroupTitle">{t('wizard.advancedModal.groupPrivacy')}</p>
+                </div>
+                <div className="zr-wizard-advGroupCard">
+                  <div
+                    className="zr-wizard-advItem"
+                    data-disabled={(telemetryViaBlocked || telemetryEnabledState.locked || telemetryPreview?.envDisabled === true) ? 'true' : undefined}
+                  >
+                    <div className="zr-wizard-advSwitchRow">
+                      <div className="zr-wizard-bridgeMeta">
+                        <span className="zr-wizard-lightName">{t('settings.telemetry.toggle')}</span>
+                        <span className="zr-wizard-hint">
+                          {t('settings.telemetry.hint')}{' '}
+                          <a className="zr-wizard-link" href={t('settings.telemetry.privacyPolicyUrl')} target="_blank" rel="noreferrer">
+                            {t('settings.telemetry.privacyPolicy')}
+                          </a>
+                        </span>
+                        {telemetryPreview?.envDisabled === true ? (
+                          <span className="zr-wizard-hint">
+                            {t('settings.telemetry.envDisabled', { reason: telemetryPreview.envDisabledReason ?? 'env' })}
+                          </span>
+                        ) : null}
+                        {telemetryModalSaveError !== null ? (
+                          <span className="zr-wizard-advError" data-invalid="true" role="alert">
+                            {t(telemetryModalSaveError === 'rowSyncFailed' ? 'settings.telemetry.rowSyncFailed' : 'settings.telemetry.saveFailed')}
+                          </span>
+                        ) : null}
+                      </div>
+                      <Switch
+                        checked={telemetryPreview?.envDisabled === true ? false : (telemetryPreview?.effectiveEnabled ?? telemetryEnabledState.value)}
+                        disabled={disabled || telemetryViaBlocked || telemetryEnabledState.locked || telemetryPreview?.envDisabled === true || advBusyField !== null}
+                        label={t('settings.telemetry.toggle')}
+                        onChange={(next) => { void saveModalBoolean('telemetryEnabled', next) }}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </section>
             </div>
 
             <div className="zr-wizard-modalFooter">

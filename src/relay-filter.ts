@@ -24,13 +24,10 @@
  */
 
 import { controlProjectionChanges } from './merge-streams.js'
+import { isPlainObject } from './plain-object.js'
 import { fromVirtual } from './virtual-id.js'
 
 export type Accessibility = (sessionId: string) => boolean
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 /** Project the Host's selectable presets to the fields used by a new-session draft. */
 export function filterDraftAgentPresets(value: unknown) {

@@ -337,7 +337,9 @@ export interface InstallInterceptOptions {
     relay?: RelayClient;
     getServerId?: () => string | undefined;
     pool?: RelayPool;
-    /** Exact Peer used by the authenticated standard Web transport. */
+    /** Prefer the Host transport classification whenever available. */
+    isHistoryBrowserPeer?: (peer: object) => boolean;
+    /** Compatibility with a single, long-lived browser Peer. */
     getHistoryBrowserPeer?: () => unknown;
     /** Forward a verified rewind to the private Desktop Host channel when installed. */
     onDesktopHistoryRewind?: (id: string, scope: {

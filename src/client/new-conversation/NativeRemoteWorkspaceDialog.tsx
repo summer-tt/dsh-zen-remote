@@ -28,7 +28,7 @@ export function NativeRemoteWorkspaceDialog({ host, zh, actions, available, onCl
   </Modal>
 
   return <>
-    {renderFactorySlot('directoryPicker.browser', {
+    {renderFactorySlot('directory.browser.dialog', {
       open: error === null,
       busy,
       listDirectory,
