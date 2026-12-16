@@ -681,6 +681,74 @@ test('draft lookup uses the released native search with Workspace roots, limits,
   assert.deepEqual(log, [])
 })
 
+async function draftSearchFixture(t, source) {
+  const { directory, workspace, services } = await fixture(t)
+  const root = workspace.path = await realpath(directory)
+  const entrypoint = join(root, 'dsh.mjs')
+  const pkg = join(root, 'node_modules', '@deepseek-ai', 'dsh-file-reference-local')
+  await mkdir(pkg, { recursive: true })
+  await Promise.all([
+    writeFile(entrypoint, ''),
+    writeFile(join(pkg, 'package.json'), JSON.stringify({ exports: './index.mjs' })),
+    writeFile(join(pkg, 'index.mjs'), source),
+  ])
+  return { root, entrypoint, getRegistry: () => services.workspaceRegistry }
+}
+
+test('rc.2 draft lookup prefers the service factory and applies its exclusions to remote At queries', async t => {
+  const { root, entrypoint, getRegistry } = await draftSearchFixture(t, `
+    export default class LocalFileReferenceService {
+      static defaultExcludedDirectories = Object.freeze(['ignored'])
+      static createWorkspaceSearch(root) {
+        if (this !== LocalFileReferenceService) throw new Error('Missing factory receiver')
+        return {
+          async list(query, signal) {
+            signal.throwIfAborted()
+            return [{ path: query, kind: 'file' }]
+          },
+          dispose() { LocalFileReferenceService.disposedRoot = root },
+        }
+      }
+    }
+    export const DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES = ['legacy']
+    export const DEFAULT_FILE_SEARCH_MAX_ENTRIES = 20
+    export const DEFAULT_FILE_SEARCH_MAX_RESULTS = 5
+    export class WorkspaceFileSearch {
+      async list() { throw new Error('Do not use legacy search when the factory exists') }
+      dispose() {}
+    }
+  `)
+  const { default: service } = await import(pathToFileURL(join(root, 'node_modules', '@deepseek-ai', 'dsh-file-reference-local', 'index.mjs')).href)
+  const signal = new AbortController().signal
+  const lookup = createDraftFileCandidates(getRegistry, entrypoint, () => ({
+    async list(query, receivedSignal, workspace) {
+      assert.equal(receivedSignal, signal)
+      assert.deepEqual(workspace, { root, excludedDirectories: ['ignored'] })
+      return [{ path: query, kind: 'file' }]
+    },
+  }), true)
+  const query = join(root, 'example.txt')
+  assert.deepEqual(await lookup({ workspaceId: request.workspaceId, query }, signal), [{ path: query, kind: 'file', external: true }])
+  assert.equal(service.disposedRoot, undefined)
+  assert.deepEqual(await lookup({ workspaceId: request.workspaceId, query: 'file.txt' }, signal), [{ path: 'file.txt', kind: 'file' }])
+  assert.equal(service.disposedRoot, root)
+})
+
+test('rc.2 draft lookup rejects invalid factory results and invalid directory exclusions', async t => {
+  for (const [exclusions, result] of [['[42]', '{ list() {}, dispose() {} }'], ['[]', '{ list() {} }'], ['[]', '{ dispose() {} }']]) {
+    const { entrypoint, getRegistry } = await draftSearchFixture(t, `
+      export default class LocalFileReferenceService {
+        static defaultExcludedDirectories = ${exclusions}
+        static createWorkspaceSearch() { return ${result} }
+      }
+    `)
+    const lookup = createDraftFileCandidates(getRegistry, entrypoint)
+    await assert.rejects(lookup({ workspaceId: request.workspaceId, query: '' }, new AbortController().signal), {
+      status: 409, code: 'draft-file-candidates-unsupported',
+    })
+  }
+})
+
 test('draft lookup resolves the public search through a strict DSH Web dependency layout', async (t) => {
   const { directory, workspace, services } = await fixture(t)
   const root = await realpath(directory)
