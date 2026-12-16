@@ -83,14 +83,16 @@ export declare function createWorkspaceMerger(options: WorkspaceMergerOptions): 
 export interface ControlMergerOptions {
     serverId: string;
     serverName?: string;
+    /** Omitted or unrecognized versions need frames readable by both client generations. */
+    localDshVersion?: string;
     onDiagnostic?: (message: string) => void;
 }
 export interface ControlMerger {
     readonly serverId: string;
     readonly serverName: string;
     onLocal(frame: unknown): unknown[];
-    /** Remote baseline → per-session per-key `projection` frames; remote
-     * projection updates → virtualized. Unknown types are dropped. Frames
+    /** A remote baseline becomes one projection per session and a live update
+     * stays together on batch-capable clients. Unknown types are dropped. Frames
      * arriving before the local baseline are buffered (the host's snapshot
      * stream treats an update before the opening snapshot as a protocol
      * violation and kills the stream). */

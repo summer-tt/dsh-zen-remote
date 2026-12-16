@@ -1,5 +1,6 @@
 import { encodeServerIdZeroWidth, fromVirtual, isVirtual, toVirtual } from './virtual-id.js'
 import { isPlainObject } from './plain-object.js'
+import { compareSemver, parseSemver } from './peer/version-sync.js'
 
 export interface MergerIdentity {
   serverId: string
@@ -673,6 +674,8 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
 export interface ControlMergerOptions {
   serverId: string
   serverName?: string
+  /** Omitted or unrecognized versions need frames readable by both client generations. */
+  localDshVersion?: string
   onDiagnostic?: (message: string) => void
 }
 
@@ -680,8 +683,8 @@ export interface ControlMerger {
   readonly serverId: string
   readonly serverName: string
   onLocal(frame: unknown): unknown[]
-  /** Remote baseline → per-session per-key `projection` frames; remote
-   * projection updates → virtualized. Unknown types are dropped. Frames
+  /** A remote baseline becomes one projection per session and a live update
+   * stays together on batch-capable clients. Unknown types are dropped. Frames
    * arriving before the local baseline are buffered (the host's snapshot
    * stream treats an update before the opening snapshot as a protocol
    * violation and kills the stream). */
@@ -742,6 +745,8 @@ export function controlProjectionFrame(sessionId: string, key: string, value: un
 
 export function createControlMerger(options: ControlMergerOptions): ControlMerger {
   const onDiagnostic = options.onDiagnostic
+  const localVersion = parseSemver(options.localDshVersion)
+  const batched = localVersion !== null && compareSemver(localVersion.normalized, '0.2.2-alpha.3') >= 0
   let identity: MergerIdentity = { serverId: options.serverId, serverName: options.serverName ?? '' }
   const virtualize = (id: string): string => toVirtual(identity.serverId, id)
   // Remote output converted but not yet shown: the UI's snapshot stream
@@ -750,6 +755,20 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
   // before the local baseline has passed.
   let localSeen = false
   let buffered: { frame: unknown; current?: () => boolean }[] = []
+
+  function appendProjections(out: unknown[], id: string, seq: number, updates: ControlProjectionChange[]): void {
+    if (updates.length === 0) return
+    const sessionId = virtualize(id)
+    // Core refreshes the session list once per frame. Keep the original order
+    // and sequence boundary, including separate live frames at the same seq.
+    const changes: { key: string; val: unknown }[] = []
+    for (const { key, value } of updates) {
+      const val = virtualizeProjectionValue(key, value, identity.serverId)
+      if (batched) changes.push({ key, val })
+      else out.push(controlProjectionFrame(sessionId, key, val, seq))
+    }
+    if (batched) out.push({ type: 'projection', sessionId, seq, changes })
+  }
 
   function convert(frame: Record<string, unknown>): unknown[] {
     if (frame.type === 'baseline') {
@@ -771,17 +790,7 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
           )
           continue
         }
-        const virtualValues = virtualizeProjectionValues(values, identity.serverId)
-        for (const key of Object.keys(virtualValues)) {
-          out.push(
-            controlProjectionFrame(
-              virtualize(sessionId),
-              key,
-              virtualValues[key],
-              asOfSeq,
-            ),
-          )
-        }
+        appendProjections(out, sessionId, asOfSeq, Object.keys(values).map(key => ({ key, value: values[key] })))
       }
       return out
     }
@@ -801,16 +810,9 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
         onDiagnostic?.('dropped a session/control projection frame with neither key/value nor a changes list')
         return []
       }
-      const sessionId = virtualize(frame.sessionId)
-      const seq = frame.seq
-      return changes.map(({ key, value }) =>
-        controlProjectionFrame(
-          sessionId,
-          key,
-          virtualizeProjectionValue(key, value, identity.serverId),
-          seq,
-        ),
-      )
+      const out: unknown[] = []
+      appendProjections(out, frame.sessionId, frame.seq, changes)
+      return out
     }
     onDiagnostic?.(`dropped a session/control frame of unknown type ${String(frame.type)}`)
     return []

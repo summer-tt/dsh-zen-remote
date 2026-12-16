@@ -399,8 +399,8 @@ test('PB-25b: a workspace remove takes its tombstones out of the inventory', () 
   assert.deepEqual(reports[reports.length - 1], ['s3'], 'w-1 died with s1 and s2; only w-2\'s s3 remains')
 })
 
-test('control: a remote baseline is exploded into per-key projections with virtual ids; local frames pass through', () => {
-  const m = createControlMerger({ serverId: SID })
+test('control: the minimum supported local Core still reads per-key baseline projections and local frames pass through', () => {
+  const m = createControlMerger({ serverId: SID, localDshVersion: '0.2.1-alpha.2' })
   const localFrame = { type: 'baseline', value: { projections: { 'session-local': { asOfSeq: 3, values: { title: 'L' } } } } }
   assert.deepEqual(m.onLocal(localFrame), [localFrame], 'local control frames are verbatim')
 
@@ -431,6 +431,64 @@ test('control: a remote baseline is exploded into per-key projections with virtu
   assert.deepEqual(diag.onRemote({ type: 'projection', key: 'title', value: null, seq: 1 }), [])
   assert.equal(dropped.length, 2)
   assert.deepEqual(m.onRemoteGone(), [])
+})
+
+test('control: a 17-session reconnect sends 17 frames with all 493 fields after the opening local baseline', () => {
+  const m = createControlMerger({ serverId: SID, localDshVersion: '0.3.0-rc.2' })
+  const projections = {}
+  const expected = []
+  for (let i = 0; i < 17; i++) {
+    const id = `s-${i}`
+    const values = Object.fromEntries(Array.from({ length: 29 }, (_, k) => [`key-${k}`, `${id}-${k}`]))
+    projections[id] = { asOfSeq: i, values }
+    expected.push({
+      type: 'projection', sessionId: V(id), seq: i,
+      changes: Object.entries(values).map(([key, val]) => ({ key, val })),
+    })
+  }
+  const remote = { type: 'baseline', value: { projections } }
+  let current = true
+  assert.deepEqual(m.onRemote(remote, () => current), [])
+  current = false
+  assert.deepEqual(m.onRemote(remote), [])
+  const local = { type: 'baseline', value: { projections: {} } }
+  const [opening, ...out] = m.onLocal(local)
+  assert.equal(opening, local)
+  assert.equal(out.length, 17, 'the superseded delivery is discarded before flushing')
+  assert.deepEqual(out, expected)
+  assert.deepEqual(m.onRemote(remote), expected, 'a remote reopen does not emit a second local baseline')
+})
+
+test('control: from local alpha.3, baseline and live batches preserve order, seq, and every virtualized value', () => {
+  const dropped = []
+  const m = createControlMerger({ serverId: SID, localDshVersion: '0.2.2-alpha.3', onDiagnostic: msg => dropped.push(msg) })
+  m.onLocal({ type: 'baseline', value: { projections: {} } })
+  const values = {
+    title: '远端', modelSelection: { next: { provider: 'codex', model: 'sol' } },
+    subagentCatalog: [{ id: 'child' }], agentTeam: { tasks: [{ ownerId: 'agent' }] },
+    agentPreset: 'preset', sideConversations: ['side'], workingDirectoryHost: { id: 'host' },
+    workingDirectoryEnvironment: { id: 'env' }, todos: [], pinned: false, count: 0, nullable: null,
+  }
+  const before = structuredClone(values)
+  const changes = Object.entries(values).map(([key, val]) => ({ key, val }))
+  const expected = [
+    { key: 'title', val: '远端' }, { key: 'modelSelection', val: { next: { provider: V('codex'), model: 'sol' } } },
+    { key: 'subagentCatalog', val: [{ id: V('child') }] }, { key: 'agentTeam', val: { tasks: [{ ownerId: V('agent') }] } },
+    { key: 'agentPreset', val: V('preset') }, { key: 'sideConversations', val: [V('side')] },
+    { key: 'workingDirectoryHost', val: { id: V('host') } }, { key: 'workingDirectoryEnvironment', val: { id: V('env') } },
+    { key: 'todos', val: [] }, { key: 'pinned', val: false }, { key: 'count', val: 0 }, { key: 'nullable', val: null },
+  ]
+  assert.deepEqual(m.onRemote({ type: 'baseline', value: { projections: {
+    s: { asOfSeq: 0, values }, empty: { asOfSeq: 1, values: {} }, blank: { asOfSeq: -1, values },
+  } } }), [{ type: 'projection', sessionId: V('s'), seq: 0, changes: expected }])
+  const live = { type: 'projection', sessionId: 's', seq: 2, key: 'ignored', value: true }
+  assert.deepEqual(m.onRemote({ ...live, changes }), [{ type: 'projection', sessionId: V('s'), seq: 2, changes: expected }])
+  assert.deepEqual(values, before, 'other windows share the same upstream values')
+  assert.deepEqual(m.onRemote(live), [{ type: 'projection', sessionId: V('s'), seq: 2, changes: [{ key: 'ignored', val: true }] }])
+  assert.deepEqual(m.onRemote({ ...live, changes: [] }), [])
+  assert.deepEqual(m.onRemote({ ...live, changes: [...changes, { key: 'broken' }] }), [], 'a malformed batch fails as a whole')
+  assert.deepEqual(m.onRemote({ ...live, changes, seq: 1.5 }), [])
+  assert.equal(dropped.length, 3)
 })
 
 test('control: remote frames before the local baseline are buffered, then flushed after it (update-before-snapshot is a UI protocol violation)', () => {
@@ -482,9 +540,9 @@ test('control: a zero-event session (asOfSeq -1) is skipped with a diagnostic, n
   ])
 })
 
-test('control: DSH 0.2.2-alpha.3 batched projection frames split into one dual-shape frame per key', () => {
+test('control: local alpha.2 splits remote batches into one dual-shape frame per key', () => {
   const dropped = []
-  const m = createControlMerger({ serverId: SID, onDiagnostic: (message) => dropped.push(message) })
+  const m = createControlMerger({ serverId: SID, localDshVersion: '0.2.2-alpha.2', onDiagnostic: (message) => dropped.push(message) })
   m.onLocal({ type: 'baseline', value: { projections: {} } })
   // alpha.3: one frame per committed event, `changes[]` with `val`.
   assert.deepEqual(

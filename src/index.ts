@@ -2601,6 +2601,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       }
       const handle = installIntercept({
         raw,
+        localDshVersion: resolveDshVersion(),
         // MS-5 POOL mode: routing and merging read the relay pool — every
         // call/stream/event rides the virtual id's serverId half to ITS
         // server, the three global reads merge ALL paired servers in pairing

@@ -334,6 +334,8 @@ export interface SessionInventorySlot {
 }
 export interface InstallInterceptOptions {
     raw: object;
+    /** The local Core supplies the client that consumes the merged control stream. */
+    localDshVersion?: string;
     relay?: RelayClient;
     getServerId?: () => string | undefined;
     pool?: RelayPool;

@@ -18,7 +18,7 @@ const path = require('node:path')
 
 const { installIntercept } = require('../lib/intercept.js')
 const { createRelayClient, RelayError } = require('../lib/relay-client.js')
-const { createRelayHandler, loadServerId } = require('../lib/relay-server.js')
+const { createRelayHandler, loadServerId, resolveDshVersion } = require('../lib/relay-server.js')
 const { createShareStore } = require('../lib/share-store.js')
 const { toVirtual, VIRTUAL_GROUP_NAME_MARK: MARK, encodeServerIdZeroWidth } = require('../lib/virtual-id.js')
 
@@ -188,6 +188,7 @@ function installPool(raw, pool, overrides = {}) {
   const handle = installIntercept({
     raw,
     pool,
+    localDshVersion: overrides.localDshVersion,
     ...(overrides.getCurrentSession !== undefined ? { getCurrentSession: overrides.getCurrentSession } : {}),
     ...(overrides.clock !== undefined ? { clock: overrides.clock } : {}),
     ...(overrides.createSessionInventorySlot !== undefined ? { createSessionInventorySlot: overrides.createSessionInventorySlot } : {}),
@@ -562,6 +563,52 @@ test('MS-3 control merge: each server\'s control stream virtualizes into the mai
 
   await iterator.return?.(undefined)
   handle.uninstall()
+})
+
+test('control merge: the local Core determines the frame format across mixed remote versions', async t => {
+  // Desktop passes the build version to its Electron Host even without a CLI package.
+  const previous = process.env.DSH_CLIENT_VERSION
+  let desktopVersion
+  try {
+    process.env.DSH_CLIENT_VERSION = '0.3.0-rc.2+fork.1'
+    desktopVersion = resolveDshVersion()
+  } finally {
+    if (previous === undefined) delete process.env.DSH_CLIENT_VERSION
+    else process.env.DSH_CLIENT_VERSION = previous
+  }
+  assert.equal(desktopVersion, '0.3.0-rc.2+fork.1')
+  for (const [localDshVersion, batched] of [[desktopVersion, true], ['0.2.2-alpha.3', true], ['0.2.2-alpha.2', false], ['unknown', false]]) {
+    const { relayA, relayB } = bothRelays()
+    relayA.handshakeInfo.dshVersion = '0.2.1-alpha.2'
+    relayB.handshakeInfo.dshVersion = '0.3.0-rc.2'
+    const { gateway, localGate } = createMergeGateway()
+    const { handle } = installPool(gateway, bothPool(relayA, relayB), { localDshVersion })
+    const controller = new AbortController()
+    t.after(() => { controller.abort(); localGate.finish(); handle.uninstall() })
+    const stream = await gateway.wireTap('session/control', { args: {} }, undefined, undefined, undefined, controller)
+    const iterator = stream[Symbol.asyncIterator]()
+    const local = { type: 'baseline', value: { projections: {} } }
+    localGate.push(local)
+    assert.deepEqual(await readSome(iterator, 1), [local])
+    const leg = relay => relay.streams.find(({ method }) => method === 'control').gate
+    leg(relayA).push({ type: 'baseline', value: { projections: { s: { asOfSeq: 0, values: { title: 'A', agentPreset: 'preset' } } } } })
+    const expected = (virtual, seq, title) => {
+      const frame = { type: 'projection', sessionId: virtual('s'), seq }
+      const changes = [{ key: 'title', val: title }, { key: 'agentPreset', val: virtual('preset') }]
+      return batched
+        ? [{ ...frame, changes }]
+        : changes.map(change => ({ ...frame, key: change.key, value: change.val, changes: [change] }))
+    }
+    const a = expected(VA, 0, 'A')
+    assert.deepEqual(await readSome(iterator, a.length), a)
+    leg(relayB).push({ type: 'projection', sessionId: 's', seq: 3, changes: [{ key: 'title', val: 'B' }, { key: 'agentPreset', val: 'preset' }] })
+    const b = expected(VB, 3, 'B')
+    assert.deepEqual(await readSome(iterator, b.length), b)
+    const marker = { type: 'projection', sessionId: 'local', seq: 4, changes: [{ key: 'title', val: 'L' }] }
+    localGate.push(marker)
+    assert.equal((await readSome(iterator, 1))[0], marker, 'no additional remote frame remains in the channel')
+    await iterator.return()
+  }
 })
 
 test('MS-3 control merge: local baseline before peer joins pool still forwards late peer live projections immediately', async () => {

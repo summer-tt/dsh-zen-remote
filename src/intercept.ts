@@ -790,6 +790,8 @@ export interface SessionInventorySlot {
 
 export interface InstallInterceptOptions {
   raw: object
+  /** The local Core supplies the client that consumes the merged control stream. */
+  localDshVersion?: string
   relay?: RelayClient
   getServerId?: () => string | undefined
   pool?: RelayPool
@@ -1644,6 +1646,7 @@ function createFrameChannel(): {
 
 interface MergedGlobalStreamDeps {
   sharedReads: SharedReadStreams
+  localDshVersion?: string
   endpoint: 'workspace/follow' | 'session/control'
   local: AsyncIterable<unknown>
   relay: RelayClient
@@ -1673,7 +1676,12 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
   const sessionSlot = deps.createSessionInventorySlot?.()
   let merger: WorkspaceMerger | ControlMerger =
     endpoint === 'session/control'
-      ? createControlMerger({ serverId: initial?.serverId ?? '', serverName: initial?.serverName ?? '', onDiagnostic })
+      ? createControlMerger({
+          serverId: initial?.serverId ?? '',
+          serverName: initial?.serverName ?? '',
+          localDshVersion: deps.localDshVersion,
+          onDiagnostic,
+        })
       : createWorkspaceMerger({
           serverId: initial?.serverId ?? '',
           serverName: initial?.serverName ?? '',
@@ -2741,6 +2749,7 @@ interface PoolGlobalSlot {
 
 interface MergedGlobalStreamMultiDeps {
   sharedReads: SharedReadStreams
+  localDshVersion?: string
   endpoint: 'workspace/follow' | 'session/control'
   local: AsyncIterable<unknown>
   pool: RelayPool
@@ -3061,7 +3070,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
             lang: deps.lang,
             ...(inventory !== undefined ? { onKnownSessions: (ids: ReadonlySet<string>) => inventory.replace(ids) } : {}),
           })
-        : createControlMerger({ serverId, serverName: entry.displayName, onDiagnostic })
+        : createControlMerger({ serverId, serverName: entry.displayName, localDshVersion: deps.localDshVersion, onDiagnostic })
       const slot: PoolGlobalSlot = {
         kind: isWorkspace ? 'workspace' : 'control',
         workspaceEpoch,
@@ -7277,6 +7286,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               generation,
               isInstalled: () => installed,
               sharedReads,
+              localDshVersion: options.localDshVersion,
               endpoint,
               local,
               pool,
@@ -7302,6 +7312,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           if (!isAsyncIterable(local)) return local
           return mergedGlobalStream({
             sharedReads,
+            localDshVersion: options.localDshVersion,
             endpoint,
             local,
             relay: singleRelay,
