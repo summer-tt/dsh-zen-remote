@@ -3456,6 +3456,47 @@ test('0.3.0-alpha.1 rewind/rewind: auto-shares newSessionId on success, rejects 
   }
 })
 
+for (const namespace of ['session', 'sidechat']) {
+  test(`${namespace}/fork delays child sharing and respects revocation while awaiting the Host`, async () => {
+    const url = '/_dsh/zen-remote/relay/v1/invoke'
+    for (const revoked of ['parent', 'child', 'neither']) {
+      const entered = Promise.withResolvers()
+      const gate = Promise.withResolvers()
+      const options = () => ({ store: parts.store, autoShare: true, parentOf: () => undefined })
+      const header = { parentSession: 'parent', isSeeded: true, ...(namespace === 'sidechat' && { origin: 'side' }) }
+      const parts = makeParts(`${namespace}-fork-${revoked}`, {
+        invokeImpl: async () => {
+          await Promise.resolve()
+          entered.resolve(onSessionCreated({ ...header, id: 'child' }, options()))
+          await gate.promise
+          return { sessionId: 'child' }
+        },
+      })
+      parts.store.share('parent')
+      const server = await startServer(parts.handler)
+      try {
+        const pending = server.fetch(url, post(url, {
+          namespace, method: 'fork', args: { request: { sessionId: 'parent' } },
+        }, AUTH))
+        const sharedEarly = await Promise.race([entered.promise, pending.then(() => 'unexpected response')])
+        const local = onSessionCreated({ ...header, id: 'independent' }, options())
+        if (revoked === 'child') parts.store.share('child')
+        if (revoked !== 'neither') parts.store.unshare(revoked, 'manual')
+        gate.resolve()
+        const res = await pending
+        assert.equal(sharedEarly, false)
+        assert.equal(local, true)
+        assert.equal(res.status, revoked === 'neither' ? 200 : 403)
+        if (res.status === 403) assert.deepEqual(await res.json(), { ok: false, error: { code: 'not-shared' } })
+        assert.equal(parts.store.isShared('child'), revoked === 'neither')
+      } finally {
+        gate.resolve()
+        await server.stop()
+      }
+    }
+  })
+}
+
 test('0.3.0-alpha.1 rewind/rewind: defers creation hook in flight, refuses 403 without sharing child when source revoked (autoShare false & true)', async () => {
   for (const autoShare of [false, true]) {
     let markEntered

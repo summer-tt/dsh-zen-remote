@@ -99,5 +99,6 @@ export interface OnSessionCreatedOptions {
     parentOf: (id: string) => string | undefined;
     isDeferredRewindParent?: (parentSession: string) => boolean;
 }
+export declare function withDeferredFork<T>(store: ShareStore, parent: string, invoke: () => T): T;
 export declare function onSessionCreated(header: CreatedSessionHeaderLike | undefined | null, options: OnSessionCreatedOptions): boolean;
 //# sourceMappingURL=share-ops.d.ts.map

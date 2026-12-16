@@ -53,7 +53,7 @@ import {
 } from './magpie-controls.js'
 import { DRAFT_MODEL_CONTROLS_METHOD, parseDraftControlsAddress, type DraftControlsAddress, type DraftModelControls } from './new-conversation/model-controls.js'
 import type { ShareStore } from './share-store.js'
-import { createDeferredRewindTracker, type DeferredRewindTracker } from './share-ops.js'
+import { createDeferredRewindTracker, withDeferredFork, type DeferredRewindTracker } from './share-ops.js'
 import { ensureServerIdMigrated, readStateFile, STATE_FILE_NAME, writeStateFile } from './state-store.js'
 import { decideHttpRoute, decideInvoke, decideStream, decideUploadQuery, parseEventResultBody } from './relay-access.js'
 import { isEndpointMissingError } from './catalog-compat.js'
@@ -1836,7 +1836,9 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       }
       res.on('close', onClientGone)
       if (res.destroyed) onClientGone()
-      let unsharedDuringRewind: Set<string> | undefined
+      const isFork = (namespace === 'session' || namespace === 'sidechat') && method === 'fork'
+      const isRewind = namespace === 'rewind' && method === 'rewind'
+      let unsharedDuringCreation: Set<string> | undefined
       try {
         if (conversationSearch !== undefined) {
           if (hangUp.signal.aborted) return
@@ -2180,27 +2182,29 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             if (!isEndpointMissingError(error)) throw error
             value = await gateway.invoke({ ...invocation, ...alt })
           }
-        } else if (namespace === 'rewind' && method === 'rewind') {
-          if (options.hasRewind?.() === false) {
+        } else if (isFork || isRewind) {
+          if (isRewind && options.hasRewind?.() === false) {
             responseJson(res, 200, { ok: false, error: { code: 'gateway/invocation-unavailable' } })
             return
           }
-          const rewindSourceId =
+          const sourceId =
             isPlainObject(args) && isPlainObject(args.request) && typeof args.request.sessionId === 'string'
               ? args.request.sessionId
               : ''
-          const releaseRewind = deferredRewinds.acquire(rewindSourceId)
+          const releaseRewind = isRewind ? deferredRewinds.acquire(sourceId) : undefined
           const unshared = new Set<string>()
-          unsharedDuringRewind = unshared
-          const unsubRewind = store.subscribe((ev) => {
+          unsharedDuringCreation = unshared
+          const unsubscribe = store.subscribe((ev) => {
             if (ev.type === 'unshared') unshared.add(ev.sessionId)
             else if (ev.type === 'shared') unshared.delete(ev.sessionId)
           })
           try {
-            value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+            value = isFork
+              ? await withDeferredFork(store, sourceId, () => gateway.invoke(invocation))
+              : await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
           } finally {
-            unsubRewind()
-            releaseRewind()
+            unsubscribe()
+            releaseRewind?.()
           }
         } else {
           value = await (readAttestedPage === undefined ? gateway.invoke(invocation) : readAttestedPage(hangUp.signal))
@@ -2216,26 +2220,20 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           responseJson(res, code === 'history-version-unavailable' ? 409 : 403, { ok: false, error: { code } })
           return
         }
-        if (
-          (namespace === 'session' && (method === 'create' || method === 'fork')) ||
-          (namespace === 'sidechat' && method === 'fork')
-        ) {
-          const created = isPlainObject(value) && typeof value.sessionId === 'string' ? value.sessionId : undefined
-          if (created !== undefined) store.share(created)
-        } else if (namespace === 'rewind' && method === 'rewind') {
+        if (namespace === 'session' && method === 'create') {
+          if (isPlainObject(value) && typeof value.sessionId === 'string') store.share(value.sessionId)
+        } else if (isFork || isRewind) {
           if (!decideInvoke(namespace, method, args, isAccessible).allow) {
             responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
             return
           }
-          const created =
-            isPlainObject(value) && typeof value.newSessionId === 'string' && value.newSessionId !== ''
-              ? value.newSessionId
-              : undefined
+          const id = isPlainObject(value) ? value[isFork ? 'sessionId' : 'newSessionId'] : undefined
+          const created = typeof id === 'string' && id !== '' ? id : undefined
           if (created === undefined) {
             await responseCompressedJson(req, res, 200, { ok: false, error: { code: 'gateway/internal' } })
             return
           }
-          if (unsharedDuringRewind?.has(created)) {
+          if (unsharedDuringCreation?.has(created)) {
             responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
             return
           }
@@ -2294,7 +2292,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         const wire = isBinaryMethod ? markInvokeBinary(travels) : travels
         await responseCompressedJson(req, res, 200, { ok: true, value: wire }, authorizeHistoryPage)
       } catch (error) {
-        if (namespace === 'rewind' && method === 'rewind') {
+        if (isFork || isRewind) {
           if (!decideInvoke(namespace, method, args, isAccessible).allow) {
             responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
             return
@@ -2307,11 +2305,11 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
               env.error.details.sessionId !== ''
                 ? env.error.details.sessionId
                 : undefined
-            if (partialChild !== undefined && unsharedDuringRewind?.has(partialChild)) {
+            if (partialChild !== undefined && unsharedDuringCreation?.has(partialChild)) {
               responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
               return
             }
-            if (partialChild === undefined || !isAccessible(partialChild)) {
+            if (partialChild === undefined ? isRewind : !isAccessible(partialChild)) {
               await responseCompressedJson(req, res, 200, { ok: false, error: { code: 'gateway/internal' } })
               return
             }

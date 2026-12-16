@@ -20,6 +20,7 @@
  *   `validateSessionHeader` in dsh-session.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import type { ShareStore } from './share-store.js'
 
 /** The slice of a live agent the busy restore reads. Declared structurally
@@ -177,6 +178,14 @@ export interface OnSessionCreatedOptions {
   isDeferredRewindParent?: (parentSession: string) => boolean
 }
 
+// A local fork of the same parent can run concurrently. Defer only the
+// creation event raised inside this relay invocation, until it is authorized.
+const relayFork = new AsyncLocalStorage<{ store: ShareStore; parent: string }>()
+
+export function withDeferredFork<T>(store: ShareStore, parent: string, invoke: () => T): T {
+  return relayFork.run({ store, parent }, invoke)
+}
+
 export function onSessionCreated(
   header: CreatedSessionHeaderLike | undefined | null,
   options: OnSessionCreatedOptions,
@@ -187,6 +196,8 @@ export function onSessionCreated(
   const { id, parentSession } = header
   if (typeof id !== 'string' || id === '') return false
   if (typeof parentSession === 'string' && parentSession !== '') {
+    const fork = relayFork.getStore()
+    if (fork?.store === store && fork.parent === parentSession && header.origin !== 'rewind') return false
     if (header.origin === 'rewind' && isDeferredRewindParent?.(parentSession) === true) return false
     return store.isAccessible(parentSession, parentOf) || autoShare ? store.share(id) : false
   }
