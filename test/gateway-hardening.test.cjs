@@ -34,8 +34,8 @@ const net = require('node:net')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { spawn } = require('node:child_process')
-const { GATEWAY, REMOTE_HEADERS, startMockAuthTarget, startGateway, startGatewayAt, request, stopAll, pairDevice, pairDesktop } = require('./util.cjs')
+const { spawn, spawnSync } = require('node:child_process')
+const { GATEWAY, REMOTE_HEADERS, gatewayEnv, startMockAuthTarget, startGateway, startGatewayAt, request, stopAll, pairDevice, pairDesktop } = require('./util.cjs')
 
 // The current gateway/target pair; tests run sequentially in this file, so
 // each test's boot overwrites them freely (module scope mirrors relay-e2e's
@@ -299,17 +299,42 @@ test('sequential: A finishes, B streams on the same socket — revoking B discon
   }
 })
 
-// Exercise both startup after reparenting and loss of the parent while listening.
-// In the first case the test process stands in for a live subreaper.
+test('gateway fixtures isolate Host paths and only use explicit gateway settings', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-env-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const env = gatewayEnv(home, { LAN_GATE_PORT: '0' }, {
+    DSH_PROFILE_DIR: 'other-profile', DSH_HOME: 'other-home', DSH_PROFILE: 'other',
+    DSH_INSTALL_DIR: 'other-install', LAN_GATE_OWNER_PID: '1', LAN_GATE_PORT: '9999',
+    LAN_GATE_RELAY_SECRET: 'fixture', NODE_OPTIONS: '--inspect', NODE_TEST_CONTEXT: 'child-v8',
+  })
+  assert.equal(env.HOME, home)
+  assert.equal(env.DSH_HOME, home)
+  assert.equal(env.DSH_PROFILE_DIR, path.join(home, 'profiles', 'test'))
+  assert.equal(env.LAN_GATE_OWNER_PID, String(process.pid))
+  assert.equal(env.LAN_GATE_PORT, '0')
+  for (const key of ['DSH_PROFILE', 'DSH_INSTALL_DIR', 'LAN_GATE_RELAY_SECRET', 'NODE_OPTIONS', 'NODE_TEST_CONTEXT']) {
+    assert.equal(Object.hasOwn(env, key), false, key)
+  }
+})
+
+test('gateway fixtures remove their own home when startup fails before listening', { timeout: 10000 }, async t => {
+  const gw = startGateway(-1, 0)
+  t.after(() => stopAll(null, gw.child))
+  await assert.rejects(gw.ready, /gateway exited before listening/)
+  assert.equal(fs.existsSync(gw.home), false)
+})
+
+// The test process stands in for a live subreaper.
 test('orphan guard: an already adopted gateway exits before listening if the Host is gone', t => {
-  const { spawnSync } = require('node:child_process')
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-owner-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
-  const owner = spawnSync(process.execPath, ['-e', 'process.exit(0)'])
+  const opts = { cwd: home, timeout: 5000, encoding: 'utf8', killSignal: 'SIGKILL' }
+  const owner = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { ...opts, env: gatewayEnv(home) })
+  assert.ifError(owner.error)
   assert.equal(owner.status, 0)
   const child = spawnSync(process.execPath, [GATEWAY], {
-    env: { ...process.env, DSH_HOME: home, LAN_GATE_PORT: '0', LAN_GATE_OWNER_PID: String(owner.pid) },
-    timeout: 5000, encoding: 'utf8', killSignal: 'SIGKILL',
+    ...opts,
+    env: gatewayEnv(home, { LAN_GATE_PORT: '0', LAN_GATE_TARGET_PORT: '0', LAN_GATE_OWNER_PID: String(owner.pid) }),
   })
   assert.ifError(child.error)
   assert.equal(child.status, 0)
@@ -317,72 +342,75 @@ test('orphan guard: an already adopted gateway exits before listening if the Hos
   assert.deepEqual(fs.readdirSync(home), [])
 })
 
-test('orphan guard: a gateway whose parent died exits within a few seconds', { timeout: 30000 }, async (t) => {
+async function withOrphanGateway(t, run, checkMs = 80) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-orphan-'))
-  const SPAWNER = 'const { spawn } = require("node:child_process");' +
-    'const c = spawn(process.execPath, [process.env.GW], { env: process.env, stdio: ["ignore", "pipe", "pipe"] });' +
-    'c.stdout.on("data", (d) => process.stdout.write(d)); c.stderr.on("data", (d) => process.stderr.write(d));' +
-    'c.on("exit", () => process.exit(0))'
-  const dummyTarget = net.createServer(() => {})
-  await new Promise((resolve) => dummyTarget.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => dummyTarget.close(resolve)))
-  const parent = spawn(process.execPath, ['-e', SPAWNER], {
-    env: {
-      ...process.env,
-      GW: GATEWAY,
-      DSH_HOME: home,
-      LAN_GATE_PORT: '0',
-      LAN_GATE_TARGET_PORT: String(dummyTarget.address().port),
-      LAN_GATE_ORPHAN_CHECK_MS: '80',
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  t.after(() => { try { parent.kill('SIGKILL') } catch (e) {} })
+  const runtimeFile = path.join(home, 'lan-gate-runtime.json')
+  let parent, spawnError, cleanup
+  let closed = false
   let out = ''
-  parent.stdout.on('data', (d) => { out += d })
-  parent.stderr.on('data', (d) => { out += d })
-  try {
-    let timer
-    await new Promise((resolve, reject) => {
-      const check = () => {
-        if (out.includes('[lan-gate] listening')) {
-          clearTimeout(timer)
-          parent.stdout.off('data', check)
-          parent.stderr.off('data', check)
-          resolve()
-        }
-      }
-      timer = setTimeout(() => {
-        parent.stdout.off('data', check)
-        parent.stderr.off('data', check)
-        reject(new Error('gateway never came up: ' + out))
-      }, 5000)
-      if (typeof timer.unref === 'function') timer.unref()
-      parent.stdout.on('data', check)
-      parent.stderr.on('data', check)
-      check()
-    })
-    const listened = out.match(/listening on \S+:(\d+)/)
-    assert.ok(listened, 'the listening line names the port: ' + out)
-    const livePort = Number(listened[1])
-    parent.kill('SIGKILL') // the crash: no SIGTERM reaches the gateway
-    const deadline = Date.now() + 5000
-    let freed = false
-    while (Date.now() < deadline && !freed) {
-      await new Promise((r) => setTimeout(r, 40))
-      freed = await new Promise((resolve) => {
-        const probe = http.get({ host: '127.0.0.1', port: livePort, path: '/lan-gate/status', timeout: 500 }, (res) => {
-          res.resume()
-          resolve(false)
-        })
-        probe.on('error', () => resolve(true))
-        probe.on('timeout', () => { probe.destroy(); resolve(false) })
-      })
+  // The gateway inherits the pipes. 'exit' observes just the disposable Host,
+  // while 'close' also waits for its gateway to release the descriptors.
+  const waitClosed = () => waitFor(() => closed, 5000, 'gateway did not close its pipes')
+  async function dispose() {
+    if (parent) {
+      parent.stdio[3]?.destroy()
+      if (parent.exitCode === null && parent.signalCode === null) parent.kill('SIGKILL')
+      await waitClosed()
     }
-    assert.strictEqual(freed, true, 'the orphaned gateway gave the port back on its own\n--- gateway output ---\n' + out)
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+  const stop = () => cleanup ??= dispose()
+  t.after(stop)
+  try {
+    parent = spawn(process.execPath, [require.resolve('./helpers/orphan-gateway.cjs'), String(checkMs)], {
+      cwd: home,
+      env: gatewayEnv(home),
+      stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+    })
+    parent.once('error', error => { spawnError = error })
+    parent.once('close', () => { closed = true })
+    parent.stdout.on('data', d => { out += d })
+    parent.stderr.on('data', d => { out += d })
+    async function crashAfterListening() {
+      const ready = () => /\[fixture\] spawned \d+\n/.test(out) && /\[lan-gate\] listening on .*\n/.test(out)
+      await waitFor(() => spawnError || closed || ready(), 5000, 'gateway never came up')
+      assert.ifError(spawnError)
+      assert.equal(closed, false, out)
+      const { pid, port } = JSON.parse(fs.readFileSync(runtimeFile, 'utf8'))
+      assert.ok(out.includes(`[fixture] spawned ${pid}\n`), out)
+      assert.ok(out.includes(`listening on 127.0.0.1:${port} `), out)
+      assert.ok(parent.kill('SIGKILL'))
+      return pid
+    }
+    await run({ home, runtimeFile, crashAfterListening, waitClosed, logs: () => out })
   } finally {
-    try { parent.kill('SIGKILL') } catch (e) {}
-    try { fs.rmSync(home, { recursive: true, force: true }) } catch (e) {}
+    await stop()
+  }
+}
+
+test('orphan guard: a gateway whose parent died exits within a few seconds', { timeout: 30000 }, async t => {
+  await withOrphanGateway(t, async gw => {
+    const pid = await gw.crashAfterListening()
+    await gw.waitClosed()
+    assert.ok(gw.logs().includes(`[fixture] exited ${pid} 0\n`), gw.logs())
+    assert.equal(fs.existsSync(gw.runtimeFile), false, 'gateway removed its runtime port on shutdown')
+  })
+})
+
+test('orphan guard: cleanup also runs on early throws and failed checks after a crash', { timeout: 30000 }, async t => {
+  for (const stage of ['immediate', 'spawned', 'crashed']) {
+    const failure = new Error('deliberate fixture failure')
+    let gw, pid
+    await assert.rejects(withOrphanGateway(t, async fixture => {
+      gw = fixture
+      if (stage === 'spawned') {
+        await waitFor(() => /\[fixture\] spawned \d+\n/.test(gw.logs()), 5000, 'gateway was not spawned')
+      }
+      if (stage === 'crashed') pid = await gw.crashAfterListening()
+      throw failure
+    }, 60000), error => error === failure)
+    assert.equal(fs.existsSync(gw.home), false)
+    if (stage === 'crashed') assert.ok(gw.logs().includes(`[fixture] exited ${pid} 86\n`), gw.logs())
   }
 })
 

@@ -108,21 +108,46 @@ function freePort() {
   })
 }
 
+// Direct `node --test` runs bypass the suite's environment filter. A gateway
+// only needs the platform settings and the options supplied by its fixture.
+function gatewayEnv(home, extraEnv, source = process.env) {
+  const env = {
+    HOME: home, TMPDIR: home, DSH_HOME: home, DSH_PROFILE_DIR: path.join(home, 'profiles', 'test'),
+    NO_PROXY: '*', LAN_GATE_OWNER_PID: String(process.pid),
+  }
+  if (process.platform === 'win32') Object.assign(env, { USERPROFILE: home, TEMP: home, TMP: home })
+  for (const key of ['PATH', 'SystemRoot', 'ComSpec', 'PATHEXT', 'LANG', 'TZ']) {
+    if (source[key]) env[key] = source[key]
+  }
+  for (const [key, value] of Object.entries(extraEnv || {})) {
+    if (key.startsWith('LAN_GATE_')) env[key] = value
+  }
+  return env
+}
+
 function startGateway(port, targetPort, extraEnv) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mobile-pwa-test-'))
-  const gw = startGatewayAt(home, port, targetPort, extraEnv)
-  gw.child._zrHome = home
-  return gw
+  try {
+    const gw = startGatewayAt(home, port, targetPort, extraEnv)
+    gw.child._zrHome = home
+    gw.ready = gw.ready.catch(async error => {
+      await stopAll(null, gw.child)
+      throw error
+    })
+    return gw
+  } catch (error) {
+    fs.rmSync(home, { recursive: true, force: true })
+    throw error
+  }
 }
 function startGatewayAt(home, port, targetPort, extraEnv) {
   const child = spawn(process.execPath, [GATEWAY], {
-    env: {
-      ...process.env,
-      DSH_HOME: home,
+    cwd: home,
+    env: gatewayEnv(home, {
       LAN_GATE_PORT: String(port),
       LAN_GATE_TARGET_PORT: String(targetPort),
       ...(extraEnv || {})
-    },
+    }),
     stdio: ['ignore', 'pipe', 'pipe']
   })
   let out = ''
@@ -165,6 +190,7 @@ function startGatewayAt(home, port, targetPort, extraEnv) {
       if (settled) return
       settled = true
       cleanup()
+      child.kill('SIGKILL')
       reject(new Error(`gateway did not become ready within 4000ms: ${out}`))
     }, 4000)
     if (typeof timer.unref === 'function') timer.unref()
@@ -303,10 +329,15 @@ function stopAll(target, child, opts) {
     }
     if (target) target.close(done)
     if (child) {
-      if (child.exitCode !== null || child.signalCode !== null) cleanupHome()
-      else { child.once('exit', cleanupHome); child.kill('SIGTERM') }
+      if (!child.pid || child.exitCode !== null || child.signalCode !== null) cleanupHome()
+      else {
+        const force = setTimeout(() => child.kill('SIGKILL'), 2000)
+        force.unref()
+        child.once('exit', () => { clearTimeout(force); cleanupHome() })
+        child.kill('SIGTERM')
+      }
     }
   })
 }
 
-module.exports = { GATEWAY, REMOTE_HEADERS, startMockTarget, startMockAuthTarget, startGateway, startGatewayAt, startResetServer, request, cookieFrom, pairDevice, pairDesktop, startRecordingTarget, rawUpgrade, stopAll, freePort }
+module.exports = { GATEWAY, REMOTE_HEADERS, gatewayEnv, startMockTarget, startMockAuthTarget, startGateway, startGatewayAt, startResetServer, request, cookieFrom, pairDevice, pairDesktop, startRecordingTarget, rawUpgrade, stopAll, freePort }
