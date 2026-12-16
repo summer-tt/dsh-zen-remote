@@ -12,7 +12,7 @@ const { installIntercept, behaviorSelfCheck, runSelfCheck, CLIENT_METHOD_FIELDS,
 const { toVirtual } = require('../lib/virtual-id.js')
 const { encodeSessionReferenceUri, decodeSessionReferenceUri } = require('../lib/relay-server.js')
 const { RelayError } = require('../lib/relay-client.js')
-const { symbols } = require('@deepseek-ai/cordis')
+const { Context, symbols } = require('@deepseek-ai/cordis')
 const {
   SERVER_ID,
   LOCAL_ID,
@@ -131,6 +131,7 @@ class Alpha3TypertGateway {
   async openWireStream(endpoint, payload, uplink, peer, signal, control, uplinkWindow) {
     if (peer === undefined) throw new TypeError("Cannot read properties of undefined (reading 'signal')")
     this.streamCalls.push({ endpoint, payload, uplink, peer, signal, control, uplinkWindow })
+    if (endpoint === 'workspace/follow' && this.workspaceFollow) return this.workspaceFollow(signal)
     return (async function* () { yield { type: 'baseline', value: { items: [] } } })()
   }
 }
@@ -189,10 +190,18 @@ test('client activation reconnects existing browser streams after the intercepto
   const { apply } = await import(INDEX_URL)
   const gateway = new Alpha3TypertGateway()
   const peer = { principal: { kind: 'owner' }, interactions: 'answer', signal: new AbortController().signal }
+  const windows = [new AbortController(), new AbortController()]
+  const follow = control => gateway.muxTap('workspace/follow', { args: {} }, undefined, peer, control)
+  const existing = await Promise.all(windows.map(follow))
+  const reopened = []
   const reconnected = []
   gateway.reconnectBrowserStreams = function () {
     assert.equal(this, gateway)
     reconnected.push(this.streamCalls.at(-1)?.endpoint)
+    for (const control of windows) {
+      control.abort()
+      reopened.push(follow(new AbortController()))
+    }
   }
   const wired = makeWiringCtx({
     connection: { createPeer: () => peer },
@@ -201,12 +210,20 @@ test('client activation reconnects existing browser streams after the intercepto
   t.after(() => { for (const dispose of wired.effects) dispose() })
   apply(wired.ctx, { role: 'client' })
   assert.deepEqual(reconnected, [], 'the browser stays connected while the probe is pending')
+  assert.ok(windows.every(control => !control.signal.aborted))
   const deadline = Date.now() + 2_000
   while (!wired.infos.some((args) => String(args[0]).includes('self-check passed'))) {
     if (Date.now() > deadline) assert.fail('the interceptor did not pass self-check')
     await flushAsync()
   }
   assert.deepEqual(reconnected, ['workspace/follow'])
+  assert.ok(windows.every(control => control.signal.aborted))
+  assert.equal(reopened.length, existing.length)
+  for (const stream of reopened) {
+    const iterator = (await stream)[Symbol.asyncIterator]()
+    assert.equal((await iterator.next()).value.type, 'baseline')
+    await iterator.return()
+  }
 })
 
 test('issue #53: the intercept waits for the connection service — absent means no install, present means install + self-check pass', async () => {
@@ -249,6 +266,79 @@ test('issue #53: the intercept waits for the connection service — absent means
   }
   assert.equal(gateway.streamCalls.at(-1).peer, ownerPeer,
     'the probe reached the gateway as the minted owner Peer, never undefined')
+})
+
+// Keep the same Cordis row and gateway across controller registration changes.
+// The real gateway cannot dispatch workspace/follow without its provider.
+async function mountWorkspaceClient(t, root) {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.after(() => root.fiber.dispose())
+  const { apply } = await import(INDEX_URL)
+  const gateway = new Alpha3TypertGateway()
+  const peer = { principal: { kind: 'owner' }, interactions: 'answer', signal: new AbortController().signal }
+  const reconnected = []
+  gateway.reconnectBrowserStreams = () => reconnected.push(gateway.openWireStream)
+  gateway.workspaceFollow = signal => {
+    const controller = root.get('workspaceController')
+    if (!controller) {
+      throw Object.assign(new Error('typert gateway: workspace/follow: active Service "workspaceController" is unavailable'), {
+        code: 'gateway/service-unavailable',
+      })
+    }
+    return controller.follow(signal)
+  }
+  root.provide('typertGateway', { [symbols.original]: gateway })
+  root.provide('connection', { createPeer: () => peer })
+  await root.plugin({ name: 'zen-workspace-test', apply(ctx) {
+    apply(ctx.extend({ plugin() {} }), { role: 'client' })
+  } })
+  await flushAsync()
+  return { gateway, peer, reconnected }
+}
+
+test('workspaceController arriving after the retry interval gets the first probe and activates the interceptor', async t => {
+  const root = new Context()
+  const { gateway, peer, reconnected } = await mountWorkspaceClient(t, root)
+  t.mock.timers.tick(3_500)
+  await flushAsync()
+  assert.equal(gateway.streamCalls.length, 0)
+  assert.deepEqual(reconnected, [])
+  const gate = createGate()
+  root.provide('workspaceController', { follow: () => gate.iterable })
+  await flushAsync()
+  assert.deepEqual(gateway.streamCalls.map(call => call.endpoint), ['workspace/follow'],
+    'startup must not spend both probes before the controller exists')
+  assert.equal(gateway.streamCalls[0].peer, peer)
+  assert.deepEqual(reconnected, [], 'no reconnect until there is a valid baseline')
+  gate.push(LOCAL_BASELINE)
+  await flushAsync()
+  assert.ok(Object.hasOwn(gateway, 'openWireStream'))
+  assert.ok(Object.hasOwn(gateway, 'dispatchRpc'))
+  assert.deepEqual(reconnected, [gateway.openWireStream])
+})
+
+test('workspaceController reload retires the old probe and only the replacement can reconnect browsers', async t => {
+  const root = new Context()
+  const old = createGate()
+  const remove = root.provide('workspaceController', { follow: () => old.iterable })
+  const { gateway, reconnected } = await mountWorkspaceClient(t, root)
+  assert.equal(gateway.streamCalls.length, 1)
+  const previous = gateway.openWireStream
+  await remove()
+  await flushAsync()
+  assert.equal(Object.hasOwn(gateway, 'openWireStream'), false, 'the expired service releases its interceptor')
+  assert.equal(Object.hasOwn(gateway, 'dispatchRpc'), false)
+  const current = createGate()
+  root.provide('workspaceController', { follow: () => current.iterable })
+  await flushAsync()
+  assert.notEqual(gateway.openWireStream, previous)
+  assert.equal(gateway.streamCalls.length, 2, 'the new service gets a fresh probe')
+  old.push(LOCAL_BASELINE)
+  await flushAsync()
+  assert.deepEqual(reconnected, [], 'a late success from the disposed interceptor is ignored')
+  current.push(LOCAL_BASELINE)
+  await flushAsync()
+  assert.deepEqual(reconnected, [gateway.openWireStream])
 })
 
 test('a call without virtual ids reaches the original method untouched', async () => {
@@ -925,7 +1015,7 @@ function makeWiringCtx(services = {}) {
   const infos = []
   const registered = []
   const webServer = { register(route) { registered.push(route); return () => {} } }
-  const provided = { webServer, ...services }
+  const provided = { webServer, workspaceController: {}, ...services }
   const ctx = {
     plugin() {},
     on() { return () => {} },
@@ -982,7 +1072,7 @@ test('the wiring installs on a good gateway and the status route surfaces it', a
   const { apply } = await import(INDEX_URL)
   const gateway = new FakeTypertGateway()
   // The wiring builds its OWN relay client from the row; the fake services
-  // only need webServer + connection + typertGateway. The row carries no
+  // need webServer, connection, typertGateway and workspaceController. The row carries no
   // credentials, so the startup connect() stays silently unpaired.
   const { ctx, effects, registered } = makeWiringCtx({ connection: { admit: () => ({}) }, typertGateway: { [symbols.original]: gateway } })
   apply(ctx, { role: 'client' })

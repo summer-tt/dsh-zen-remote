@@ -2152,6 +2152,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // or not at all); the declaration just moved up so the wiring reads
     // top-down.
     let interceptHandle: InterceptHandle | undefined
+    publishNewRemoteSession = id => interceptHandle?.nudgeSummarySync([id])
     const legacyCredentials = (): { serverUrl?: string; deviceToken?: string } | undefined => {
       const url = unwrapVolatile(row.serverUrl)
       const token = unwrapVolatile(row.deviceToken)
@@ -2570,7 +2571,10 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       }
       return undefined
     }
-    ctx.inject(['typertGateway', 'connection'], (gatewayCtx) => {
+    // The self-check opens workspace/follow as a connection-owned Peer. Both
+    // services can arrive after the gateway. Let Cordis start a fresh check
+    // when either returns, so startup delays never consume the probe retry.
+    ctx.inject(['typertGateway', 'connection', 'workspaceController'], (gatewayCtx) => {
       const proxy = (gatewayCtx as Context & { typertGateway?: unknown }).typertGateway
       const raw = proxy !== null && typeof proxy === 'object'
         ? (proxy as Record<PropertyKey, unknown>)[symbols.original]
@@ -2632,7 +2636,6 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         const release = controller?.registerDesktopRelayPageReader?.(handle.readDesktopHistoryPage)
         if (release !== undefined) scope.effect(() => release, 'dsh-zen-remote: Desktop history reader')
       })
-      publishNewRemoteSession = id => handle.nudgeSummarySync([id])
       gatewayCtx.effect(() => () => {
         handle.uninstall()
         if (interceptHandle === handle) interceptHandle = undefined
@@ -2646,15 +2649,6 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       // second failure uninstalls (a half-trusted interception is worse than
       // none). Failure handling lives in runSelfCheck, which records the
       // verdict via noteSelfCheck.
-      // DSH 0.2.1-alpha.3: the probe needs an owner Peer of its own (the
-      // gateway's operatorPeer fallback is gone), and a Peer can only be
-      // minted from the connection service — which the host gateway's own
-      // constructor pulls in through a NESTED inject, so typertGateway alone
-      // never guarantees it is up. `connection` therefore rides the inject
-      // declaration (issue #53): the install WAITS for the peer source
-      // instead of running a probe that cannot pass and tearing the
-      // interception down (one retry, then uninstall, no recovery) on hosts
-      // where connection merely lags startup.
       void runSelfCheck(raw, {
         handle,
         log: logWarn,
