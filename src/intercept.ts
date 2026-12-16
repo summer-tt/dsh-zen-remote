@@ -1856,6 +1856,10 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
         const result = await localIterator.next()
         if (result.done === true) break
         informCurrentSession()
+        if ('forwardLocal' in merger) {
+          merger.forwardLocal(result.value, channel.push)
+          continue
+        }
         const out = merger.onLocal(result.value)
         for (const frame of out) channel.push(frame)
         noteForwardedSessions(out)
@@ -1907,11 +1911,12 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
             }
             informCurrentSession()
             deps.onRemoteFrame?.(identity.serverId, endpoint, frame)
-            const out = merger.onRemote(frame, delivery.current)
             // A workspace diff has already changed the merger's state at this point. Keep its
             // output ordered across a same-pairing rollover. Control updates can be superseded.
             const allowed = endpoint === 'workspace/follow' ? delivery.authorized : delivery.current
-            for (const outFrame of out) channel.push(outFrame, () => !controller.signal.aborted && allowed())
+            const current = (): boolean => !controller.signal.aborted && allowed()
+            const out = merger.onRemote(frame, current)
+            for (const outFrame of out) channel.push(outFrame, current)
             noteForwardedSessions(out)
             ensureSessionPoll()
           }
@@ -2998,14 +3003,15 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
             }
             informCurrentSession()
             deps.onRemoteFrame?.(slot.serverId, endpoint, frame)
-            const out = slot.merger.onRemote(frame, delivery.current)
+            const current = (): boolean => !slot.removed && !controller.signal.aborted && delivery.current()
+            const out = slot.merger.onRemote(frame, current)
             if (out.length > 0) {
               if (isWorkspace) {
                 const allowed = (): boolean => !controller.signal.aborted && delivery.authorized()
                 pushOut(out.filter((outFrame) => isPlainObject(outFrame) && (outFrame.type === 'upsert' || outFrame.type === 'remove')), allowed)
                 pushCanonicalTrio(allowed)
               } else {
-                pushOut(out, () => !controller.signal.aborted && delivery.current())
+                pushOut(out, current)
               }
             }
             ensureSessionPoll()
@@ -3174,9 +3180,10 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
       localBaselineFrame = frame
       pushOut([frame])
       for (const slot of [...slots.values()]) {
-        for (const out of slot.merger.onLocal(frame)) {
-          if (out !== frame) pushOut([out])
-        }
+        if (!('forwardLocal' in slot.merger)) continue
+        slot.merger.forwardLocal(frame, (out, current) => {
+          if (out !== frame) channel.push(out, current)
+        })
       }
       return
     }

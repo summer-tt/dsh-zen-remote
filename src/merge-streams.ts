@@ -683,6 +683,8 @@ export interface ControlMerger {
   readonly serverId: string
   readonly serverName: string
   onLocal(frame: unknown): unknown[]
+  /** For asynchronous queues, keep each buffered delivery's validity check until dequeue. */
+  forwardLocal(frame: unknown, push: (frame: unknown, current?: () => boolean) => void): void
   /** A remote baseline becomes one projection per session and a live update
    * stays together on batch-capable clients. Unknown types are dropped. Frames
    * arriving before the local baseline are buffered (the host's snapshot
@@ -818,6 +820,17 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
     return []
   }
 
+  function forwardLocal(frame: unknown, push: (frame: unknown, current?: () => boolean) => void): void {
+    push(frame)
+    if (localSeen || !isPlainObject(frame) || frame.type !== 'baseline') return
+    localSeen = true
+    const pending = buffered
+    buffered = []
+    for (const item of pending) {
+      if (item.current?.() !== false) push(item.frame, item.current)
+    }
+  }
+
   return {
     get serverId(): string {
       return identity.serverId
@@ -830,15 +843,11 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
       identity = { serverId: next.serverId, serverName: next.serverName }
     },
 
+    forwardLocal,
     onLocal(frame: unknown): unknown[] {
-      if (isPlainObject(frame) && frame.type === 'baseline' && !localSeen) {
-        localSeen = true
-        // The baseline opens the stream; the buffered remote output follows.
-        const out = [frame, ...buffered.filter(entry => entry.current?.() !== false).map(entry => entry.frame)]
-        buffered = []
-        return out
-      }
-      return [frame]
+      const out: unknown[] = []
+      forwardLocal(frame, item => out.push(item))
+      return out
     },
 
     onRemote(frame: unknown, current?: () => boolean): unknown[] {

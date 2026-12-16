@@ -611,6 +611,48 @@ test('control merge: the local Core determines the frame format across mixed rem
   }
 })
 
+for (const mode of ['pool', 'single']) {
+  for (const [localDshVersion, batched] of [['0.3.0-rc.2', true], ['0.2.2-alpha.2', false]]) {
+    test(`control merge: recheck buffered projections after revocation (${mode}, ${localDshVersion})`, async t => {
+      const relay = createMultiRelay(SID_A)
+      const { gateway, localGate } = createMergeGateway()
+      const handle = mode === 'pool'
+        ? installPool(gateway, createFakePool([makeEntry(SID_A, 'A', relay)]), { localDshVersion }).handle
+        : installIntercept({ raw: gateway, relay, getServerId: () => SID_A, localDshVersion })
+      const controller = new AbortController()
+      t.after(() => { controller.abort(); localGate.finish(); handle.uninstall() })
+      const stream = await gateway.wireTap('session/control', { args: {} }, undefined, undefined, undefined, controller)
+      const iterator = stream[Symbol.asyncIterator]()
+      const opening = readSome(iterator, 1)
+      await settle()
+      const remote = relay.streams.find(leg => leg.method === 'control').gate
+      remote.push({ type: 'baseline', value: { projections: {
+        first: { asOfSeq: 1, values: { title: 'first', pinned: false } },
+        second: { asOfSeq: 2, values: { title: 'second', pinned: true } },
+      } } })
+      await settle()
+      const local = { type: 'baseline', value: { projections: {} } }
+      localGate.push(local)
+      assert.deepEqual(await opening, [local])
+      const frame = { type: 'projection', sessionId: VA('first'), seq: 1 }
+      const changes = [{ key: 'title', val: 'first' }, { key: 'pinned', val: false }]
+      const expected = batched
+        ? [{ ...frame, changes }]
+        : changes.map(change => ({ ...frame, key: change.key, value: change.val, changes: [change] }))
+      assert.deepEqual(await readSome(iterator, expected.length), expected)
+
+      // Both sessions entered the output queue when the local baseline opened it.
+      // Revoke while the consumer is paused between those sessions.
+      relay.authenticatedCredentialsIdentity = undefined
+      relay.transition('revoked')
+      const marker = { type: 'projection', sessionId: 'local', seq: 3, changes: [{ key: 'title', val: 'local' }] }
+      localGate.push(marker)
+      assert.deepEqual(await readSome(iterator, 1), [marker], 'skip all pending fields of the revoked session')
+      await iterator.return()
+    })
+  }
+}
+
 test('MS-3 control merge: local baseline before peer joins pool still forwards late peer live projections immediately', async () => {
   const pool = createFakePool([])
   const { gateway, localGate } = createMergeGateway()

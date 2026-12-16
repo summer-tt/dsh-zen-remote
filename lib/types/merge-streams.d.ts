@@ -91,6 +91,8 @@ export interface ControlMerger {
     readonly serverId: string;
     readonly serverName: string;
     onLocal(frame: unknown): unknown[];
+    /** For asynchronous queues, keep each buffered delivery's validity check until dequeue. */
+    forwardLocal(frame: unknown, push: (frame: unknown, current?: () => boolean) => void): void;
     /** A remote baseline becomes one projection per session and a live update
      * stays together on batch-capable clients. Unknown types are dropped. Frames
      * arriving before the local baseline are buffered (the host's snapshot
