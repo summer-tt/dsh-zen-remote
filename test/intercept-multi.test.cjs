@@ -632,7 +632,7 @@ test('MS-3 control merge: local baseline before peer joins pool still forwards l
   handle.uninstall()
 })
 
-function listFixture(t) {
+function listFixture(t, clock = undefined) {
   const { relayA, relayB } = bothRelays()
   const pool = bothPool(relayA, relayB)
   const { gateway, localGate } = createMergeGateway()
@@ -642,16 +642,16 @@ function listFixture(t) {
   pool.views[0].historyPairing = {}
   let eventsGate = localGate
   gateway.openWireStream = async () => eventsGate.iterable
-  const handle = installIntercept({ raw: gateway, pool, getHistoryBrowserPeer: () => peer })
+  const handle = installIntercept({ raw: gateway, pool, clock, getHistoryBrowserPeer: () => peer })
   const signal = new AbortController()
   t.after(() => { signal.abort(); handle.uninstall() })
   const list = (_request = { incrementalRelay: true }, controller) =>
     gateway.rpcBridge('session/list', { args: { _request } }, controller?.signal, peer)
-  const start = async (gate = localGate) => {
+  const start = async (gate = localGate, clientId = 'window-1') => {
     eventsGate = gate
     const stream = await gateway.wireTap('$events', { args: {} }, undefined, peer, undefined, { signal: signal.signal })
     const iterator = stream[Symbol.asyncIterator]()
-    gate.push({ type: 'ready' })
+    gate.push({ type: 'ready', clientId })
     const [ready, catalog] = await readSome(iterator, 2)
     assert.equal(ready.type, 'ready')
     assert.equal(catalog.event, 'llm/adapters-updated')
@@ -669,7 +669,7 @@ test('incremental list before ready returns local rows, each peer publishes with
   relayA.invokeValues['session/list'] = slow.promise
   relayB.invokeValues['session/list'] = { items: [{ sessionId: 'fast' }] }
   const local = await list()
-  assert.deepEqual(local.value, { items: [{ sessionId: 'local1' }], deferredRelayServers: [SID_A, SID_B] })
+  assert.deepEqual(local.value, { items: [{ sessionId: 'local1' }], deferredRelayServers: [SID_A, SID_B], relaySnapshotVersion: 1 })
   assert.equal(listCalls(relayA).length, 0)
   const iterator = await start()
   assert.equal((await readSome(iterator, 1))[0].args[0].sessionId, VB('fast'))
@@ -693,6 +693,184 @@ test('incremental list before ready returns local rows, each peer publishes with
   await list()
   assert.deepEqual(await readSome(iterator, 1), [{ type: 'emit', event: 'api-session/removed', args: [VB('fast')] }])
   await iterator.return()
+})
+
+const confirmList = (list, relayEventClientId = 'window-1') => list({ incrementalRelay: true, relaySnapshotVersion: 1, relayEventClientId })
+
+test('each window negotiates its own snapshots and can restore all previously announced rows', async t => {
+  const { relayA, relayB, list, start, handle } = listFixture(t)
+  relayB.transition('offline')
+  relayA.invokeValues['session/list'] = { items: [{ sessionId: 'one' }, { sessionId: 'two' }] }
+  const active = await start()
+  const legacy = await start(createGate(), 'older-window')
+  for (const reader of [active, legacy]) {
+    assert.deepEqual((await readSome(reader, 2)).map(f => f.event), ['api-session/added', 'api-session/added'])
+  }
+  assert.equal((await confirmList(list)).value.relaySnapshotVersion, 1)
+  const [first] = await readSome(active, 1)
+  assert.equal(first.event, 'api-session/relay-snapshot')
+  assert.equal(first.args[0].complete, true)
+  assert.deepEqual(first.args[0].items.map(r => r.sessionId), [VA('one'), VA('two')])
+  relayA.invokeValues['session/list'].items.push({ sessionId: 'three' })
+  handle.nudgeSummarySync([VA('three')])
+  const [next] = await readSome(active, 1)
+  assert.ok(next.args[0].revision > first.args[0].revision)
+  assert.deepEqual(next.args[0].items.map(r => r.sessionId), [VA('one'), VA('two'), VA('three')])
+  const [added] = await readSome(legacy, 1)
+  assert.equal(added.event, 'api-session/added')
+  assert.equal(added.args[0].sessionId, VA('three'))
+  await active.return()
+  await legacy.return()
+})
+
+test('one online Host timeout retries without user actions or queries to healthy peers', async t => {
+  const clock = fakeClock()
+  const { relayA, relayB, list, start, handle } = listFixture(t, clock)
+  relayA.invokeValues['session/list'] = { items: [{ sessionId: 'one' }] }
+  relayB.invokeValues['session/list'] = { items: [] }
+  const reader = await start()
+  await readSome(reader, 1)
+  delete relayA.invokeValues['session/list']
+  relayA.invokeThrow = new RelayError('request-timeout')
+  await confirmList(list)
+  await nextLoop()
+  const [fast] = await readSome(reader, 1)
+  assert.equal(fast.args[0].serverId, SID_B)
+  const state = () => handle.sessionSyncStatus().find(s => s.serverId === SID_A)
+  assert.equal(state().state, 'retrying')
+  assert.equal(state().nextRetryAt, clock.now() + 800)
+  assert.equal(handle.refreshSessions('visible'), 0)
+  const b = listCalls(relayB).length
+  clock.advance(800)
+  await nextLoop()
+  assert.equal(state().retryAttempt, 2)
+  relayA.invokeValues['session/list'] = { items: [{ sessionId: 'one' }] }
+  clock.advance(2400)
+  const [restored] = await readSome(reader, 1)
+  assert.equal(restored.event, 'api-session/relay-snapshot')
+  assert.equal(restored.args[0].items[0].sessionId, VA('one'))
+  assert.equal(state().state, 'ready')
+  assert.equal(state().retryAttempt, 0)
+  assert.equal(handle.refreshSessions('periodic'), 0)
+  assert.equal(handle.refreshSessions('manual', SID_A), 1)
+  assert.equal(listCalls(relayB).length, b)
+  await reader.return()
+  assert.equal(clock.pending, 0)
+})
+
+test('a partial snapshot keeps absent rows and a late snapshot respects mutations made during the read', async t => {
+  const { relayA, relayB, list, start } = listFixture(t)
+  relayB.transition('offline')
+  relayA.invokeValues['session/list'] = { items: [], hasMore: true }
+  const reader = await start()
+  await confirmList(list)
+  assert.equal((await readSome(reader, 1))[0].args[0].complete, false)
+  const slow = Promise.withResolvers()
+  relayA.invokeValues['session/list'] = slow.promise
+  await confirmList(list)
+  const gate = relayA.streams[0].gate
+  gate.push({ type: 'emit', event: 'api-session/status', args: ['new', true] })
+  gate.push({ type: 'emit', event: 'api-session/status', args: ['ended', false] })
+  await readSome(reader, 2)
+  slow.resolve({ items: [{ sessionId: 'ended', running: true }] })
+  const [frame] = await readSome(reader, 1)
+  assert.equal(frame.event, 'api-session/relay-snapshot')
+  assert.deepEqual(frame.args[0].changedSessionIds, [VA('new')])
+  assert.deepEqual(frame.args[0].items, [{ sessionId: VA('ended'), running: false }])
+  await reader.return()
+})
+
+test('a create during an older read survives omission and is rechecked only on the destination Host', async t => {
+  const { relayA, relayB, handle, list, start } = listFixture(t)
+  relayA.invokeValues['session/list'] = relayB.invokeValues['session/list'] = { items: [] }
+  const reader = await start()
+  await confirmList(list)
+  await readSome(reader, 2)
+  const before = listCalls(relayB).length
+  const old = Promise.withResolvers()
+  relayA.invokeValues['session/list'] = old.promise
+  assert.equal(handle.refreshSessions('manual', SID_A), 1)
+  handle.nudgeSummarySync([VA('created')])
+  await nextLoop()
+  relayA.invokeValues['session/list'] = { items: [{ sessionId: 'created' }] }
+  old.resolve({ items: [] })
+  const [first, second] = await readSome(reader, 2)
+  assert.deepEqual(first.args[0].changedSessionIds, [VA('created')])
+  assert.equal(second.args[0].items[0].sessionId, VA('created'))
+  assert.equal(listCalls(relayB).length, before)
+  await reader.return()
+})
+
+test('invalid lists never withdraw rows, valid empty lists notify draft cleanup after the batch', async t => {
+  const { relayA, relayB, list, start, handle } = listFixture(t)
+  relayB.transition('offline')
+  relayA.invokeValues['session/list'] = { items: [{ sessionId: 'old' }] }
+  const reader = await start()
+  await readSome(reader, 1)
+  relayA.invokeValues['session/list'] = { items: [{ sessionId: '' }] }
+  await confirmList(list)
+  await nextLoop()
+  assert.equal(handle.sessionSyncStatus()[0].lastError, 'invalid-list')
+  relayA.invokeValues['session/list'] = { items: [] }
+  handle.refreshSessions('manual')
+  const [empty, notice] = await readSome(reader, 2)
+  assert.equal(empty.event, 'api-session/relay-snapshot')
+  assert.deepEqual(empty.args[0].items, [])
+  assert.equal(notice.event, 'api-session/removed')
+  assert.deepEqual(notice.args, [VA('old'), { relayRevision: empty.args[0].revision }])
+  await reader.return()
+})
+
+test('two windows share retry backoff, foreground checks and cancellation', async t => {
+  const clock = fakeClock()
+  clock.random = () => 0.5
+  const { relayA, relayB, list, start, handle } = listFixture(t, clock)
+  relayB.transition('offline')
+  relayA.invokeValues['session/list'] = { items: [] }
+  const first = await start()
+  const second = await start(createGate(), 'window-2')
+  await confirmList(list)
+  await confirmList(list, 'window-2')
+  await nextLoop()
+  clock.advance(59_999)
+  assert.equal(handle.refreshSessions('visible'), 0)
+  clock.advance(1)
+  assert.equal(handle.refreshSessions('visible'), 1)
+  await nextLoop()
+  clock.advance(299_999)
+  assert.equal(handle.refreshSessions('periodic'), 0)
+  clock.advance(1)
+  delete relayA.invokeValues['session/list']
+  relayA.invokeThrow = new RelayError('gateway/service-unavailable')
+  assert.equal(handle.refreshSessions('periodic'), 1)
+  for (const delay of [1000, 3000, 10_000, 30_000, 60_000, 300_000, 300_000]) {
+    await nextLoop()
+    const before = listCalls(relayA).length
+    assert.equal(clock.pending, 1)
+    clock.advance(delay - 1)
+    assert.equal(listCalls(relayA).length, before)
+    clock.advance(1)
+    assert.equal(listCalls(relayA).length, before + 1)
+  }
+  await nextLoop()
+  relayA.transition('offline')
+  assert.equal(clock.pending, 0)
+  relayA.invokeThrow = new RelayError('unauthorized')
+  relayA.transition('online')
+  await nextLoop()
+  assert.equal(handle.sessionSyncStatus()[0].state, 'failed')
+  const afterAuth = listCalls(relayA).length
+  clock.advance(300_000) // let the independent event-stream reopen timers settle
+  await nextLoop()
+  assert.equal(listCalls(relayA).length, afterAuth)
+  assert.equal(clock.pending, 0)
+  relayA.invokeThrow = new RelayError('http-503', undefined, 503)
+  handle.refreshSessions('manual', SID_A)
+  await nextLoop()
+  await first.return()
+  assert.equal(clock.pending, 1)
+  await second.return()
+  assert.equal(clock.pending, 0)
 })
 
 test('a new events stream reconciles rows withdrawn while the browser was disconnected', async t => {
@@ -754,6 +932,34 @@ test('a late list cannot re-add a row removed during the read', async t => {
   localGate.push({ type: 'marker' })
   assert.deepEqual(await readSome(iterator, 1), [{ type: 'marker' }])
   await iterator.return()
+})
+
+test('negotiated streams discard late and queued snapshots across a share epoch change', async t => {
+  const { relayA, relayB, list, start, localGate, handle } = listFixture(t)
+  relayB.transition('offline')
+  relayA.invokeValues['session/list'] = { items: [] }
+  const reader = await start()
+  localGate.push({ type: 'emit', event: 'api-session/history-owner', args: [{}] })
+  await readSome(reader, 1)
+  const { gate } = relayA.streams[0]
+  gate.push({ type: 'history-ready', leg: 'a'.repeat(32), shareEpoch: 'b'.repeat(32) })
+  await readSome(reader, 1)
+  relayA.invokeValues['session/list'] = { items: [{ sessionId: 'gone' }] }
+  await confirmList(list)
+  await nextLoop() // snapshot queued but not consumed yet
+  const slow = Promise.withResolvers()
+  relayA.invokeValues['session/list'] = slow.promise
+  handle.refreshSessions('manual')
+  gate.push({ type: 'history-unshared', leg: 'c'.repeat(32), shareEpoch: 'd'.repeat(32), sessionId: 'gone' })
+  await nextLoop()
+  const notifications = await readSome(reader, 4)
+  assert.equal(notifications[1].event, 'api-session/history-unshared')
+  relayA.invokeValues['session/list'] = { items: [{ sessionId: 'current' }] }
+  slow.resolve({ items: [{ sessionId: 'gone' }, { sessionId: 'old' }] })
+  const [fresh] = await readSome(reader, 1)
+  assert.equal(fresh.event, 'api-session/relay-snapshot')
+  assert.deepEqual(fresh.args[0].items.map(item => item.sessionId), [VA('current')])
+  await reader.return()
 })
 
 test('replacing a pairing on the same client isolates old requests and readers', async t => {

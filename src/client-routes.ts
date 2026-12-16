@@ -188,6 +188,7 @@ export interface ClientHandlerOptions {
    * `bridgedPlugins` list reads `[]`. */
   getPluginBridgeStatusForServer?: (serverId: string | undefined, client: RelayClient) => BridgeStatus[]
   getIntercept?: () => InterceptDiagnostics | undefined
+  getSessionSync?: () => Pick<import('./intercept.js').InterceptHandle, 'sessionSyncStatus' | 'refreshSessions'> | undefined
   getFetchRouteIntercept?: () => FetchRouteInterceptDiagnostics | undefined
   getPluginRouteIntercept?: () => PluginRouteInterceptDiagnostics | undefined
   getPluginBridgeStatus?: () => BridgeStatus[]
@@ -1396,6 +1397,28 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           return
         }
         responseJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'entryId (non-empty string) or all (true) is required' } })
+        return
+      }
+      if (route === `${CLIENT_ROUTE_PREFIX}/session-sync`) {
+        const sync = options.getSessionSync?.()
+        if (!sync) throw new ClientRouteError(404, 'not-found', 'Session synchronization is unavailable')
+        if (method === 'GET') {
+          responseJson(res, 200, { ok: true, servers: sync.sessionSyncStatus() })
+          return
+        }
+        if (method !== 'POST') {
+          res.setHeader('Allow', 'GET, POST')
+          throw new ClientRouteError(405, 'method-not-allowed', 'Use GET or POST')
+        }
+        if (!sameOriginPost(req)) throw new ClientRouteError(403, 'origin-rejected', 'Expected same origin')
+        const body = await readJsonBody(req)
+        const { serverId, reason } = body
+        if ((serverId !== undefined && (typeof serverId !== 'string' || !/^[a-f0-9]{8}$/.test(serverId))) ||
+          (reason !== 'manual' && reason !== 'periodic' && reason !== 'visible' && reason !== 'online') ||
+          Object.keys(body).some(key => key !== 'serverId' && key !== 'reason')) {
+          throw new ClientRouteError(400, 'bad-request', 'Invalid synchronization request')
+        }
+        responseJson(res, 200, { ok: true, requested: sync.refreshSessions(reason, serverId) })
         return
       }
       if (route === CLIENT_STATUS_ROUTE) {

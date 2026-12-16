@@ -151,7 +151,8 @@ test('filterSessionListResult: items narrow, every other field rides along', () 
   }
   const input = snapshot(result)
   const out = filterSessionListResult(result, only(['S-shared']))
-  assert.deepEqual(out, { items: [{ sessionId: 'S-shared', running: false }], extra: { kept: true } })
+  assert.deepEqual(out, { items: [{ sessionId: 'S-shared', running: false }], hasMore: true, extra: { kept: true } })
+  assert.deepEqual(filterSessionListResult({ items: [{ sessionId: 'S-secret' }] }, no), { items: [] })
   assert.deepEqual(result, input)
 })
 

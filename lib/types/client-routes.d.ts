@@ -116,6 +116,7 @@ export interface ClientHandlerOptions {
      * `bridgedPlugins` list reads `[]`. */
     getPluginBridgeStatusForServer?: (serverId: string | undefined, client: RelayClient) => BridgeStatus[];
     getIntercept?: () => InterceptDiagnostics | undefined;
+    getSessionSync?: () => Pick<import('./intercept.js').InterceptHandle, 'sessionSyncStatus' | 'refreshSessions'> | undefined;
     getFetchRouteIntercept?: () => FetchRouteInterceptDiagnostics | undefined;
     getPluginRouteIntercept?: () => PluginRouteInterceptDiagnostics | undefined;
     getPluginBridgeStatus?: () => BridgeStatus[];

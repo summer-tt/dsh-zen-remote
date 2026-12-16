@@ -44,6 +44,7 @@ import { SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover,
 import { RemoteComposerBanner } from './RemoteComposerBanner.tsx'
 import { registerRemoteStatusUi } from './remote-status-register.ts'
 import { mountCurrentSessionReporter } from './current-session-report.ts'
+import { startSessionSync } from './session-sync.ts'
 import { mountRemoteDropGuard } from './effects/remote-drop.ts'
 import { mountRemoteGroupExpansionKeeper } from './remote-group-expansion.ts'
 import { installRemoteApiFetch } from './remote-fetch.ts'
@@ -162,6 +163,7 @@ export function apply(ctx: ClientContext): void {
   // 的桌面端 App 正是远程会话所在；只在探测出的子客户端角色下运行，主
   // 服务端的页面探测一次后就静默。
   mountCurrentSessionReporter(ctx)
+  ctx.effect(() => startSessionSync(ctx.sessions), 'dsh-zen-remote: foreground session sync')
   // 远程会话拖拽附件（RD-2）：document 级 capture 阶段的 drop 拦截。桌面端
   // 的同机零拷贝会把拖入的文件变成 `@本机绝对路径` chip，远程会话里服务端
   // 读不到这个路径——守卫把远程会话的文件拖拽改写成无路径 File 的合成

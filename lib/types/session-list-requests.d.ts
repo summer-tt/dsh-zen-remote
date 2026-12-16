@@ -9,6 +9,7 @@ export interface SessionListDiagnostic {
     bytes?: number;
     code: string;
 }
+export declare function listFailureCode(error: unknown): string;
 /** One install owns the pending reads. A serving-period change cancels all readers of that client. */
 export declare class SessionListRequests {
     private readonly clock;

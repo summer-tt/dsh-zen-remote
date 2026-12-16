@@ -82,6 +82,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { SessionListRequests, type SessionListDiagnostic } from './session-list-requests.js'
+import { HostSessionSync, type SyncTrigger, type SyncReason, type SessionSyncStatus } from './session-sync.js'
 import { RelayError, defaultClock } from './relay-client.js'
 import { SharedReadStreams } from './shared-read-streams.js'
 import { CONVERSATION_SEARCH_NAMESPACE } from './conversation-search.js'
@@ -757,6 +758,7 @@ export interface InterceptDiagnostics {
   selfCheck?: SelfCheckResult
   recentFailures: InterceptFailureRecord[]
   recentSessionLists?: SessionListDiagnostic[]
+  sessionSync?: Array<SessionSyncStatus & { serverId: string }>
   incompatibleCalls: IncompatibleCallRecord[]
   closedSessions: ClosedSessionRecord[]
 }
@@ -813,6 +815,8 @@ export interface InterceptHandle {
    * re-judges NOW — the mergers dedupe no-change calls — instead of
    * waiting for the next frame or the 1s fallback poll. */
   currentSessionChanged(): void
+  sessionSyncStatus(): Array<SessionSyncStatus & { serverId: string; displayName: string }>
+  refreshSessions(reason: SyncTrigger, serverId?: string): number
   nudgeSummarySync(ids: readonly string[]): void
   notePoolEvent(detail?: PoolEventDetail): void
   /** P55-2: resolve which remote session (serverId + real sessionId) should
@@ -2083,6 +2087,7 @@ function reconcileRemoteRunning(
   snapshots: Map<string, RemoteRunningSnapshot>,
   delivered: Map<string, boolean>, live: Map<string, boolean>, liveSeq: Map<string, number>,
   announced: Map<string, number>, activity: Map<string, number>, summaryTitles: Map<string, string>, push: (frame: unknown) => void,
+  protectedIds?: ReadonlySet<string>,
 ): void {
   if (!isPlainObject(value) || !Array.isArray(value.items)) return
   const running = new Map<string, boolean>()
@@ -2105,7 +2110,7 @@ function reconcileRemoteRunning(
   // A partial page cannot prove a session disappeared or was unshared.
   if (!complete) return
   for (const id of delivered.keys()) {
-    if (fromVirtual(id)?.serverId !== serverId || running.has(id)
+    if (fromVirtual(id)?.serverId !== serverId || running.has(id) || protectedIds?.has(id)
       || (liveSeq.get(id) ?? 0) > seq || (announced.get(id) ?? 0) > seq) continue
     delivered.delete(id)
     live.delete(id)
@@ -3523,7 +3528,11 @@ interface PoolEventSlot {
   notedIdentity: string | undefined
   stateSeen: RelayState | undefined
   listPairing: object | undefined
-  pendingList?: { period: number; queued: Set<string>; changed: Set<string>; reconcile: boolean }
+  sync: HostSessionSync
+  offSync: () => void
+  authorizationRevision: number
+  retryIds: Set<string>
+  pendingList?: { period: number; queued: Set<string>; changed: Set<string>; active: Set<string>; reconcile: boolean }
   summaryServingPeriod: number
 }
 
@@ -3538,7 +3547,9 @@ interface MergedEventsStreamMultiDeps {
   sessionLists: SessionListRequests
   listedRows: Map<string, Set<string>>
   incremental: boolean
-  watchListRefresh(refresh: () => void): () => void
+  hostSync(serverId: string, client: RelayClient, pairing?: object): HostSessionSync
+  nextRevision(): number
+  watchListRefresh(refresh: (clientId?: string) => void): () => void
   getRemoteDefault: (serverId: string) => unknown
   watchPool(fn: () => void): () => void
   isServerTransientOffline?: (serverId: string) => boolean
@@ -3663,8 +3674,10 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       scheduleRetry()
     }, Math.max(0, earliest - clock.now()))
   }
-  // A slow Host must never delay publication, retry or reconnection of a sibling.
-  const syncSlot = (slot: PoolEventSlot, ids: string[], reconcile: boolean): void => {
+  // A browser peer may serve several windows running different Core versions.
+  let eventClientId: string | undefined
+  let snapshots = false
+  const syncSlot = (slot: PoolEventSlot, ids: string[], reconcile: boolean, reason: SyncReason = 'summary'): void => {
     if (!alive || !localOpened || slot.removed || slot.client.state !== 'online') return
     const { serverId, summaryServingPeriod: period } = slot
     if (slot.pendingList?.period === period) {
@@ -3672,32 +3685,65 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       slot.pendingList.reconcile ||= reconcile
       return
     }
-    const round = { period, queued: new Set<string>(), changed: new Set<string>(), reconcile }
+    if (slot.retryIds.size) {
+      ids = [...slot.retryIds, ...ids]
+      slot.retryIds.clear()
+    }
+    const round = { period, queued: new Set<string>(), changed: new Set<string>(), active: new Set<string>(), reconcile }
     slot.pendingList = round
     const seq = ++statusSeq
+    const pairing = deps.sessionLists.pairingOf(slot.client, serverId)
+    const settled = slot.sync.start(reason)
+    const authorization = slot.authorizationRevision
+    const current = () => alive && !slot.removed && slots.get(serverId) === slot && slot.summaryServingPeriod === period &&
+      deps.history?.liveOwner() !== false && pairing !== undefined && deps.sessionLists.pairingOf(slot.client, serverId) === pairing
     void deps.sessionLists.read(slot.client, serverId, { _request: {} },
       reconcile ? ['summary', 'status'] : ['summary'], listLifetime.signal).then(value => {
       if (slot.pendingList !== round) return
       delete slot.pendingList
-      if (!alive || slot.removed || slots.get(serverId) !== slot || slot.client.state !== 'online' ||
-        slot.summaryServingPeriod !== period || !isPlainObject(value) || !Array.isArray(value.items)) return
+      if (!current() || !isPlainObject(value) || !Array.isArray(value.items)) return
+      if (snapshots && authorization !== slot.authorizationRevision) {
+        // A share change can invalidate several rows. Read under the new
+        // authorization rather than treating omissions in the old read as final.
+        settled(undefined, undefined, false)
+        syncSlot(slot, [...ids, ...round.queued].filter(id => !round.changed.has(id)), true, 'reconnect')
+        return
+      }
+      const complete = value.hasMore !== true && value.nextCursor == null && value.cursor == null
+      settled(undefined, value.items.length, complete)
+      const batch = snapshots && round.reconcile
+      const snapshotItems: Record<string, unknown>[] = []
+      const authRevision = slot.authorizationRevision
+      const authorized = () => current() && authRevision === slot.authorizationRevision
+      // Core applies a batch once. Draft cleanup and completion notifications
+      // also listen to these two events, independently of the session list.
+      const revision = batch ? deps.nextRevision() : undefined
+      const notifications: unknown[] = []
+      const publish = (frame: unknown) => {
+        if (!batch) channel.push(frame, authorized)
+        else if (isPlainObject(frame) && Array.isArray(frame.args) &&
+          (frame.event === 'api-session/status' || frame.event === 'api-session/removed')) {
+          notifications.push({ ...frame, args: [...frame.args, { relayRevision: revision }] })
+        }
+      }
       // An add, removal or authorization change delivered during this pull
       // owns that identity until the next fresh read.
       const snapshot = round.changed.size === 0 ? value : {
         ...value, items: value.items.filter(row => !isPlainObject(row) || typeof row.sessionId !== 'string' ||
           !round.changed.has(toVirtual(serverId, row.sessionId))),
       }
+      const active = new Set([...round.active, ...ids, ...round.queued])
       if (round.reconcile) {
         reconcileRemoteRunning(snapshot, serverId, seq, statusSnapshots, deliveredRunning,
-          latestLiveStatus, liveStatusSeq, announced, activity, summaryTitles, channel.push)
+          latestLiveStatus, liveStatusSeq, announced, activity, summaryTitles, publish, active)
         const status = statusSnapshots.get(serverId)
         if (status?.complete && status.seq === seq) {
           // The previous stream may have missed a removal while disconnected.
           for (const id of previousRows) {
             if (fromVirtual(id)?.serverId !== serverId) continue
             previousRows.delete(id)
-            if (!status.running.has(id) && !round.changed.has(id) && (liveStatusSeq.get(id) ?? 0) <= seq) {
-              channel.push({ type: 'emit', event: 'api-session/removed', args: [id] })
+            if (!status.running.has(id) && !round.changed.has(id) && !active.has(id) && (liveStatusSeq.get(id) ?? 0) <= seq) {
+              publish({ type: 'emit', event: 'api-session/removed', args: [id] })
             }
           }
         }
@@ -3716,15 +3762,27 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         listed.add(id)
         const known = announced.has(id)
         announced.set(id, seq)
-        publishSummaryTitle(id, row, summaryTitles, channel.push, known)
-        if (known) continue
+        publishSummaryTitle(id, row, summaryTitles, publish, known)
+        if (known && !batch) continue
         rememberRemoteActivity(activity, id, row.updatedAt)
         const updatedAt = activity.get(id) ?? row.updatedAt
         const running = (liveStatusSeq.get(id) ?? 0) > seq ? latestLiveStatus.get(id) === true : row.running === true
         deliveredRunning.set(id, running)
-        channel.push({ type: 'emit', event: 'api-session/added', args: [{
-          ...row, running, ...(updatedAt === undefined ? {} : { updatedAt }),
-        }] })
+        const summary = { ...row, running, ...(updatedAt === undefined ? {} : { updatedAt }) }
+        if (batch) snapshotItems.push(summary)
+        else publish({ type: 'emit', event: 'api-session/added', args: [summary] })
+      }
+      if (batch) {
+        // A create can be acknowledged before its row is visible in a list.
+        const protectedIds = new Set(round.changed)
+        for (const id of active) if (!returned.has(id)) protectedIds.add(id)
+        for (const [id, live] of liveStatusSeq) {
+          if (live > seq && !returned.has(id) && fromVirtual(id)?.serverId === serverId) protectedIds.add(id)
+        }
+        channel.push({ type: 'emit', event: 'api-session/relay-snapshot', args: [{
+          serverId, revision, complete, items: snapshotItems, changedSessionIds: [...protectedIds],
+        }] }, authorized)
+        for (const notification of notifications) channel.push(notification, authorized)
       }
       for (const id of new Set(ids)) {
         if (returned.has(id) || round.changed.has(id)) {
@@ -3740,26 +3798,30 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       // The snapshot can predate a create notification. Only re-read if the
       // requested row was still missing when this Host answered.
       if (round.queued.size) runSummarySync([...round.queued])
-    }, () => {
+    }, (error: unknown) => {
       if (slot.pendingList !== round) return
       delete slot.pendingList
-      if (slot.summaryServingPeriod === period && round.queued.size) runSummarySync([...round.queued])
+      if (!current()) return
+      for (const id of [...ids, ...round.queued]) if (!round.changed.has(id)) slot.retryIds.add(id)
+      settled(error)
     })
   }
   const runSummarySync = (ids: readonly string[]): void => {
     for (const slot of slots.values()) {
       const requested = ids.filter(id => fromVirtual(id)?.serverId === slot.serverId &&
         !announced.has(id) && !askedForGood.has(id) && !retryAt.has(id))
-      if (requested.length) syncSlot(slot, requested, false)
+      if (requested.length) syncSlot(slot, requested, snapshots)
     }
   }
   const noteFirstOnline = (slot: PoolEventSlot): void => {
     for (const collection of [askedForGood, askAttempts, retryAt, latestLiveStatus]) {
       for (const id of collection.keys()) if (fromVirtual(id)?.serverId === slot.serverId) collection.delete(id)
     }
-    syncSlot(slot, [], true)
+    syncSlot(slot, [], true, 'reconnect')
   }
   const forgetRow = (slot: PoolEventSlot, id: string): void => {
+    slot.authorizationRevision++
+    slot.retryIds.delete(id)
     slot.pendingList?.changed.add(id)
     slot.pendingList?.queued.delete(id)
     deps.listedRows.get(slot.serverId)?.delete(id)
@@ -3876,6 +3938,8 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   let historyRoutesReplayed = false
   const pendingCacheRevocations: unknown[] = []
   const offCacheRevocation = deps.history?.watchCacheRevocation((serverId, authorization) => {
+    const slot = slots.get(serverId)
+    if (slot) slot.authorizationRevision++
     const frame = { type: 'emit', event: 'api-session/history-route', args: [{
       serverId, routeEpoch: randomUUID(), available: false,
       revokedCacheEpoch: authorization.cacheEpoch, cacheRevision: authorization.cacheRevision,
@@ -3927,6 +3991,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       return
     }
     delete slot.historyRoute
+    slot.authorizationRevision++
     // A legacy Host (no share epoch on the ready) can never suspend: without
     // the epoch the client cannot prove no unshare happened while detached.
     const authorization = route.cacheAuthorization
@@ -4032,6 +4097,9 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     slot.historyRoute = route
     deps.history.change(route, true)
     if (localOpened) historyRouteFrame(route, true)
+    // A fast reconnect read can arrive while Core still has a suspended
+    // history route. Publish again after the route becomes usable.
+    if (snapshots && slot.authorizationRevision > 0) syncSlot(slot, [], true, 'reconnect')
     return true
   }
 
@@ -4105,8 +4173,9 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
             if (isPlainObject(rewritten) && rewritten.type === 'emit' && Array.isArray(rewritten.args)) {
               const [id, updatedAt] = rewritten.args
               if (typeof id === 'string') {
-                if (rewritten.event === 'api-session/activity') rememberRemoteActivity(activity, id, updatedAt)
-                else if (rewritten.event === 'api-session/removed') forgetRow(slot, id)
+                if (rewritten.event === 'api-session/activity') {
+                  if (rememberRemoteActivity(activity, id, updatedAt)) slot.pendingList?.active.add(id)
+                } else if (rewritten.event === 'api-session/removed') forgetRow(slot, id)
               }
             }
             const eventId =
@@ -4170,6 +4239,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   const retireSlot = (serverId: string, slot: PoolEventSlot): void => {
     slots.delete(serverId)
     slot.removed = true
+    slot.offSync()
     slot.offState()
     closeHistoryRoute(slot)
     slot.controller?.abort()
@@ -4262,8 +4332,14 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         stateSeen: undefined,
         listPairing: entry.historyPairing,
         summaryServingPeriod: 0,
+        retryIds: new Set(),
+        authorizationRevision: 0,
+        sync: deps.hostSync(serverId, entry.client, entry.historyPairing),
+        offSync: () => {},
       }
+      slot.offSync = slot.sync.subscribe(reason => syncSlot(slot, [], true, reason))
       slot.offState = slot.client.subscribe((state) => {
+        if (state !== 'online') slot.sync.pause()
         try {
           const firstOnline = state === 'online' && slot.stateSeen !== 'online'
           if (state !== slot.stateSeen) slot.summaryServingPeriod += 1
@@ -4279,6 +4355,9 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
             }
             dropSuspendedContinuity(serverId)
             slot.controller?.abort()
+            slot.retryIds.clear()
+            retireServerSessions(serverId, [...(deps.listedRows.get(serverId) ?? [])])
+            deps.listedRows.delete(serverId)
             noteSlotIdentity(slot)
             return
           }
@@ -4332,8 +4411,11 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   }
 
   const offSyncRequest = deps.summarySync.onForwardedSessionIds(runSummarySync)
-  const offList = deps.watchListRefresh(() => {
-    for (const slot of slots.values()) syncSlot(slot, [], true)
+  const offList = deps.watchListRefresh(clientId => {
+    if (clientId !== undefined && eventClientId !== clientId) return
+    const negotiating = !snapshots && clientId !== undefined
+    if (negotiating) snapshots = true
+    for (const slot of slots.values()) syncSlot(slot, [], true, negotiating ? 'negotiate' : 'refresh')
   })
   const offPool = deps.watchPool(() => {
     try {
@@ -4362,6 +4444,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     // The routes close while `alive` still reads true: closeHistoryRoute's
     // keep-guard checks it, and the transient entry IS a live-stream event.
     for (const slot of [...slots.values()]) {
+      slot.offSync()
       closeHistoryRoute(slot, transient)
       slot.controller?.abort()
     }
@@ -4385,7 +4468,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   }
   const onLocalLegEnded = (): void => onExternalAbort(true)
   if (signal !== undefined) signal.addEventListener('abort', onCallerAbort)
-  const offUninstall = deps.history === undefined ? () => {} : deps.watchUninstall(onCallerAbort)
+  const offUninstall = deps.watchUninstall(onCallerAbort)
 
   if (alive) scanSlots()
 
@@ -4408,9 +4491,12 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
             deferredRefresh = false
             channel.push(catalogRefreshFrame())
           }
+          if (isPlainObject(result.value) && result.value.type === 'ready' && typeof result.value.clientId === 'string') {
+            eventClientId = result.value.clientId
+          }
           const pendingBatch = deps.summarySync.consumePendingRequest()
           for (const slot of slots.values()) {
-            syncSlot(slot, pendingBatch.filter(id => fromVirtual(id)?.serverId === slot.serverId), true)
+            syncSlot(slot, pendingBatch.filter(id => fromVirtual(id)?.serverId === slot.serverId), true, 'startup')
           }
           // The history-route replay waits for the Core's own
           // `api-session/history-owner` frame (next local frame after `ready`,
@@ -4444,6 +4530,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     while (true) {
       const result = await channel.next()
       if (result.done === true) break
+      if (result.current?.() === false) continue
       if (isPlainObject(result.value) && historySignals.has(result.value)) {
         const args = result.value.args as { serverId: string; routeEpoch: string }[]
         const route = slots.get(args[0].serverId)?.historyRoute
@@ -4478,6 +4565,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     // `preserveSuspended` has nothing to preserve there.
     for (const slot of [...slots.values()]) {
       slot.removed = true
+      slot.offSync()
       slot.offState()
       closeHistoryRoute(slot, false, true)
       slot.controller?.abort()
@@ -4846,6 +4934,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   }
   const purgeRemovedServer = (oldServerId: string): void => {
     sessionLists.invalidate(oldServerId)
+    hostSyncs.get(oldServerId)?.sync.pause()
+    hostSyncs.delete(oldServerId)
     listedRows.delete(oldServerId)
     revokeCacheAuthorization(oldServerId)
     const drained = new Set<string>()
@@ -5079,8 +5169,26 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     noteRemoteSessionListCwds(value, serverId)
     prewarmScheduler?.noteSessionList(serverId, value)
   }, recordFailure)
-  const listRefresh = new Set<() => void>()
-  const watchListRefresh = (refresh: () => void): (() => void) => {
+  const hostSyncs = new Map<string, { client: RelayClient; pairing?: object; sync: HostSessionSync }>()
+  const hostSync = (serverId: string, client: RelayClient, pairing?: object): HostSessionSync => {
+    const prior = hostSyncs.get(serverId)
+    if (prior?.client === client && prior.pairing === pairing) return prior.sync
+    prior?.sync.pause()
+    const sync = new HostSessionSync(clock)
+    hostSyncs.set(serverId, { client, pairing, sync })
+    return sync
+  }
+  const sessionSyncStatus: InterceptHandle['sessionSyncStatus'] = () => (pool?.entries() ?? []).flatMap(entry => {
+    const { serverId, client, displayName, historyPairing } = entry
+    if (!serverId || entry.historyPairingReplacing || client.state === 'revoked' || client.state === 'unpaired') return []
+    const status = hostSync(serverId, client, historyPairing).snapshot()
+    if (client.state !== 'online') status.state = 'stale'
+    return [{ ...status, serverId, displayName }]
+  })
+  let revision = 0
+  type ListRefresh = (clientId?: string, requester?: unknown) => void
+  const listRefresh = new Set<ListRefresh>()
+  const watchListRefresh = (refresh: ListRefresh): (() => void) => {
     listRefresh.add(refresh)
     return () => { listRefresh.delete(refresh) }
   }
@@ -5387,6 +5495,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
       if ((endpoint === 'session/create' || endpoint === 'session/fork' || endpoint === 'sidechat/fork') && isPlainObject(rewrittenValue)) {
         rememberVirtualSessionId(rewrittenValue.sessionId)
+        if (typeof rewrittenValue.sessionId === 'string') summarySync.noteForwardedSessionIds([rewrittenValue.sessionId])
       }
       return { ok: true, value: rewrittenValue }
     } catch (error) {
@@ -6121,7 +6230,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     if (isPlainObject(request) && request.cursor !== undefined) return localEnvelope
     // The caller explicitly consumes $events. Its stream can open AFTER the
     // speculative PWA fetch, in which case ready initiates the first sync.
-    if (installed && isPlainObject(request) && request.incrementalRelay === true && Object.keys(request).length === 1 &&
+    const confirmed = isPlainObject(request) && request.relaySnapshotVersion === 1 &&
+      typeof request.relayEventClientId === 'string' && request.relayEventClientId.length > 0 && Object.keys(request).length === 3
+    if (installed && isPlainObject(request) && request.incrementalRelay === true && (Object.keys(request).length === 1 || confirmed) &&
       isPlainObject(localEnvelope.value) && Array.isArray(localEnvelope.value.items)) {
       incrementalRequested = true
       const servers = new Set(transientOfflineServers)
@@ -6133,8 +6244,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         const id = singleGetServerId()
         if (id && singleRelay.state !== 'unpaired' && singleRelay.state !== 'revoked') servers.add(id)
       }
-      if (installed && !signal?.aborted) for (const refresh of listRefresh) refresh()
-      return { ...localEnvelope, value: { ...localEnvelope.value, deferredRelayServers: [...servers] } }
+      if (installed && !signal?.aborted) {
+        for (const refresh of listRefresh) refresh(confirmed ? request.relayEventClientId as string : undefined, peer)
+      }
+      return { ...localEnvelope, value: { ...localEnvelope.value, deferredRelayServers: [...servers],
+        ...(pool ? { relaySnapshotVersion: 1 } : {}),
+      } }
     }
     if (pool !== undefined) {
       const online = pool.entries().filter((entry) => entry.serverId !== undefined && entry.client.state === 'online')
@@ -6738,8 +6853,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             log,
             clock,
             summarySync,
-            sessionLists, watchListRefresh,
+            sessionLists,
+            watchListRefresh: refresh => watchListRefresh((id, requester) => {
+              if (id === undefined || requester === peer) refresh(id)
+            }),
             listedRows, incremental: incrementalRequested,
+            hostSync, nextRevision: () => ++revision,
             getRemoteDefault: remoteDefaultOf,
             watchPool,
             isServerTransientOffline: (sid) => transientOfflineServers.has(sid),
@@ -7182,6 +7301,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (!installed) return
       installed = false
       sessionLists.invalidate()
+      for (const { sync } of hostSyncs.values()) sync.pause()
+      hostSyncs.clear()
       listRefresh.clear()
       for (const serverId of cacheAuthorizations.keys()) revokeCacheAuthorization(serverId)
       for (const route of historyRoutes.values()) route.controller.abort()
@@ -7221,6 +7342,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         ...(selfCheck !== undefined ? { selfCheck } : {}),
         recentFailures: [...failures],
         recentSessionLists: [...sessionLists.recent],
+        ...(pool && installed && { sessionSync: sessionSyncStatus().map(({ displayName, ...row }) => row) }),
         incompatibleCalls: [...incompatible],
         closedSessions: [...closedSessions].map(([sessionId, reason]) => ({ sessionId, reason })),
       }
@@ -7233,6 +7355,16 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     },
     currentSessionChanged() {
       for (const listener of [...currentSessionListeners]) listener()
+    },
+    sessionSyncStatus,
+    refreshSessions(reason, serverId) {
+      let requested = 0
+      for (const entry of pool?.entries() ?? []) {
+        if (!installed || !entry.serverId || entry.client.state !== 'online' || entry.historyPairingReplacing ||
+          (serverId !== undefined && serverId !== entry.serverId)) continue
+        if (hostSync(entry.serverId, entry.client, entry.historyPairing).request(reason)) requested++
+      }
+      return requested
     },
     nudgeSummarySync(ids: readonly string[]) {
       const virtualIds = ids.filter((id) => typeof id === 'string' && id !== '' && isVirtual(id))

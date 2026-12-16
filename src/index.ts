@@ -2664,6 +2664,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       getLocalServerIcon,
       bridgeRegistry: registry,
       getIntercept: interceptDiagnostics,
+      getSessionSync: () => interceptHandle,
       getFetchRouteIntercept: fetchRouteDiagnostics,
       getServiceProbe: uploadServiceProbe(probeCtx),
       getPluginRouteIntercept: pluginRouteDiagnostics,

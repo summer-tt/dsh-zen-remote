@@ -130,6 +130,7 @@ function createClientRoutesHarness() {
       ...(overrides.probeTimeoutMs !== undefined ? { probeTimeoutMs: overrides.probeTimeoutMs } : {}),
       ...(overrides.getPluginBridgeStatusForServer !== undefined ? { getPluginBridgeStatusForServer: overrides.getPluginBridgeStatusForServer } : {}),
       ...(overrides.getIntercept !== undefined ? { getIntercept: overrides.getIntercept } : {}),
+      getSessionSync: overrides.getSessionSync,
       ...(overrides.getPluginBridgeStatus !== undefined ? { getPluginBridgeStatus: overrides.getPluginBridgeStatus } : {}),
       ...(overrides.remoteStatusOnly !== undefined ? { remoteStatusOnly: overrides.remoteStatusOnly } : {}),
       ...(overrides.onCurrentSession !== undefined ? { onCurrentSession: overrides.onCurrentSession } : {}),

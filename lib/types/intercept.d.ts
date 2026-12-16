@@ -79,6 +79,7 @@
  *   generation (client face: pumpEvents aborts on answer failures).
  */
 import { type SessionListDiagnostic } from './session-list-requests.js';
+import { type SyncTrigger, type SessionSyncStatus } from './session-sync.js';
 import type { RelayClient, RelayClock } from './relay-client.js';
 import type { RelayPool } from './relay-pool.js';
 import type { GatewayShapeCheck } from './intercept-shape.js';
@@ -313,6 +314,9 @@ export interface InterceptDiagnostics {
     selfCheck?: SelfCheckResult;
     recentFailures: InterceptFailureRecord[];
     recentSessionLists?: SessionListDiagnostic[];
+    sessionSync?: Array<SessionSyncStatus & {
+        serverId: string;
+    }>;
     incompatibleCalls: IncompatibleCallRecord[];
     closedSessions: ClosedSessionRecord[];
 }
@@ -377,6 +381,11 @@ export interface InterceptHandle {
      * re-judges NOW — the mergers dedupe no-change calls — instead of
      * waiting for the next frame or the 1s fallback poll. */
     currentSessionChanged(): void;
+    sessionSyncStatus(): Array<SessionSyncStatus & {
+        serverId: string;
+        displayName: string;
+    }>;
+    refreshSessions(reason: SyncTrigger, serverId?: string): number;
     nudgeSummarySync(ids: readonly string[]): void;
     notePoolEvent(detail?: PoolEventDetail): void;
     /** P55-2: resolve which remote session (serverId + real sessionId) should

@@ -109,6 +109,45 @@ export const SETTINGS_CSS = `
   background: var(--dsw-alias-bg-layer-2);
   padding: 4px 16px;
 }
+[data-zen-remote="settings"] .zr-session-sync {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+[data-zen-remote="settings"] .zr-session-sync summary {
+  cursor: pointer;
+  padding-block: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+}
+[data-zen-remote="settings"] .zr-session-sync summary .zr-settings-badge {
+  margin-inline-start: 8px;
+  display: inline-block;
+}
+[data-zen-remote="settings"] .zr-session-sync :is(.zr-settings-head, .zr-settings-row) {
+  flex-wrap: wrap;
+}
+[data-zen-remote="settings"] .zr-session-sync .zr-settings-head-title {
+  flex-basis: 8em;
+  min-width: 0;
+}
+[data-zen-remote="settings"] .zr-session-sync button {
+  cursor: pointer;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-module-platform);
+  font-size: 13px;
+  min-height: 32px;
+}
+[data-zen-remote="settings"] .zr-session-sync button:hover:not(:disabled) {
+  background: var(--dsw-alias-bg-layer-3);
+}
+[data-zen-remote="settings"] .zr-session-sync button:disabled { opacity: 0.6; cursor: default; }
+@media (pointer: coarse) {
+  [data-zen-remote="settings"] .zr-session-sync button { min-height: 44px; }
+}
 [data-zen-remote="settings"] .zr-settings-card-title {
   font-size: 15px;
   font-weight: 600;

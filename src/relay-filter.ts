@@ -148,8 +148,11 @@ export function filterSessionListResult(result: unknown, isAccessible: Accessibi
   if (!Array.isArray(items)) return { ...result }
   return {
     ...result,
+    // Filter inaccessible rows normally. A damaged identity makes omissions
+    // inconclusive even when all surviving rows form an empty page.
+    ...(items.some(row => !isPlainObject(row) || typeof row.sessionId !== 'string' || !row.sessionId) && { hasMore: true }),
     items: items.flatMap((item) => {
-      if (!isPlainObject(item) || typeof item.sessionId !== 'string' || !isAccessible(item.sessionId)) return []
+      if (!isPlainObject(item) || typeof item.sessionId !== 'string' || !item.sessionId || !isAccessible(item.sessionId)) return []
       if (typeof item.parentSessionId === 'string' && !isAccessible(item.parentSessionId)) {
         const row = { ...item }
         delete row.parentSessionId

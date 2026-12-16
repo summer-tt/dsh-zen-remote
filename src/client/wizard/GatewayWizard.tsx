@@ -104,6 +104,7 @@ import {
   type WizardVerifyStart,
 } from '../../client-data/wizard.ts'
 import { NS } from '../locales.ts'
+import { SessionSyncPanel } from '../settings/SessionSyncPanel.tsx'
 import { HostAppearanceEditor, HostAppearanceFields, LocalHostAppearance } from './HostAppearanceFields.tsx'
 import { getRemoteStatusStore } from '../../client-data/remote-status.ts'
 import { DEFAULT_PAIRED_HOST_ICON, isSessionHostId, resolveHostStyle, type HostAppearanceStore, type HostStyle } from '../../client-data/session-host-appearance.ts'
@@ -2658,6 +2659,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           </button>
         </div>
       )}
+
+      {(effectiveClient || effectivePeer) && !viaGateway && <SessionSyncPanel t={t} />}
 
       {modalOpen ? (
         <div

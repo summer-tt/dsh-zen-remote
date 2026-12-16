@@ -606,6 +606,24 @@ test('T43 status: a failed live connect carries nextRetryAt + lastError, never t
   }
 })
 
+test('session sync is restricted to admitted direct clients, checks origin and scopes requests', async t => {
+  const calls = []
+  const servers = [{ serverId: 'aaa11111', displayName: 'Test', state: 'pending' }]
+  const { server, port } = await startClientServer(makeRow(), { getSessionSync: () => ({
+    sessionSyncStatus: () => servers, refreshSessions: (...args) => calls.push(args),
+  }) })
+  t.after(() => closeServer(server))
+  const path = '/_dsh/zen-remote/client/session-sync'
+  const post = (body, headers = sameOrigin(port)) => request(port, { method: 'POST', path, body, headers })
+  assert.deepEqual(JSON.parse((await request(port, { method: 'GET', path })).body), { ok: true, servers })
+  assert.equal((await post({ reason: 'manual' }, { 'x-zen-remote-via': '1' })).status, 403)
+  assert.equal((await post({ reason: 'manual' }, { 'sec-fetch-site': 'cross-site' })).status, 403)
+  assert.equal((await post({ reason: 'other' })).status, 400)
+  assert.equal((await post({ reason: 'visible', serverId: '' })).status, 400)
+  assert.equal((await post({ reason: 'manual', serverId: 'aaa11111' })).status, 200)
+  assert.deepEqual(calls, [['manual', 'aaa11111']])
+})
+
 test('T43 reconnect: wrong method 405, cross-site 403, unadmitted 401, missing relay client 503', async () => {
   const { server, port } = await startClientServer(makeRow())
   try {

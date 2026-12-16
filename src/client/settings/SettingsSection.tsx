@@ -98,6 +98,7 @@ import type {
   ZenRemoteSettingsForm,
 } from '../../client-data/settings-form.ts'
 import { NS } from '../locales.ts'
+import { SessionSyncPanel } from './SessionSyncPanel.tsx'
 import { remoteDropDiagnostics } from '../effects/remote-drop.ts'
 import { describeShare } from '../../client-data/shares.ts'
 import type { ShareEntryView, SharesStore } from '../../client-data/shares.ts'
@@ -1409,6 +1410,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
         </SettingsForm>
       </div>
 
+      {(clientRole || peerRole) && !data?.viaGateway && <SessionSyncPanel t={t} />}
       {peerRole && (
         <div className="zr-settings-card">
           <h3 className="zr-settings-card-title">{t('settings.peer.title')}</h3>

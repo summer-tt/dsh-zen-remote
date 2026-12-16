@@ -25,16 +25,29 @@ interface Flight {
   started: number
 }
 
-function failureCode(error: unknown): string {
+export function listFailureCode(error: unknown): string {
   if (!(error instanceof RelayError)) return 'internal'
   // A relay may supply arbitrary text in the code field. Never copy it into diagnostics.
   switch (error.code) {
     case 'offline': case 'server-restart': case 'request-timeout': case 'aborted':
+    case 'gateway/service-unavailable': case 'invalid-list': case 'forbidden': case 'unauthorized':
     case 'incompatible': case 'unpaired': case 'revoked': case 'not-shared':
     case 'gateway/arguments-invalid': case 'gateway/input-invalid': case 'gateway/method-not-found': case 'gateway/invocation-unavailable':
       return error.code
     default: return 'relay-error'
   }
+}
+
+/** A damaged row must not turn a partial inventory into evidence for deletion. */
+function validSessionList(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || !('items' in value) || !Array.isArray(value.items)) return false
+  if ('hasMore' in value && typeof value.hasMore !== 'boolean') return false
+  const seen = new Set<string>()
+  for (const row of value.items) {
+    if (!row || typeof row.sessionId !== 'string' || !row.sessionId || seen.has(row.sessionId)) return false
+    seen.add(row.sessionId)
+  }
+  return true
 }
 
 /** One install owns the pending reads. A serving-period change cancels all readers of that client. */
@@ -112,7 +125,8 @@ export class SessionListRequests {
     flight.off()
     const { client, serverId, started, sources } = flight
     if (this.pairingOf(client, serverId) !== flight.pairing) error = new RelayError('aborted')
-    const code = error === undefined ? 'ok' : failureCode(error)
+    if (error === undefined && !validSessionList(value)) error = new RelayError('invalid-list')
+    const code = error === undefined ? 'ok' : listFailureCode(error)
     const record: SessionListDiagnostic = {
       time: new Date().toISOString(), serverId, sources: [...sources], code,
       elapsedMs: Math.max(0, this.clock.now() - started),

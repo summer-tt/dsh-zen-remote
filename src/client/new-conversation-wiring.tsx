@@ -573,6 +573,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     ? peerSessionTarget(hosts, hostId, sessionId) : undefined
   let targetHostsRequest: Promise<void> | undefined
   let targetHostsRefreshedAt = 0
+  let lastMentionRefresh = -Infinity
   function refreshTargetHosts(): Promise<void> {
     if (targetHostsRequest !== undefined) return targetHostsRequest
     if (Date.now() - targetHostsRefreshedAt < 1000) return Promise.resolve()
@@ -1154,6 +1155,11 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       return isCurrent() ? candidates : []
     },
     refreshSessionCandidates() {
+      // Keep rendering the subscribed catalog while the user edits or reopens a mention.
+      const now = Date.now()
+      if (now >= lastMentionRefresh && now - lastMentionRefresh < 30_000 &&
+        directory.getSnapshot().phase === 'ready' && ctx.sessions.list.getSnapshot().phase === 'ready') return
+      lastMentionRefresh = now
       void Promise.allSettled([refreshTargetHosts(), ctx.sessions.refresh()])
     },
     locateSessionTarget,
