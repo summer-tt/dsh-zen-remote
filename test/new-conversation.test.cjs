@@ -28,9 +28,10 @@ const screenshot = {
   data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWOQlJQEAACaAEy6nTjCAAAAAElFTkSuQmCC',
 }
 
-async function fixture(t) {
+async function fixture(t, { agentCtx = {}, journalSubdir = '' } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'zr-conversation-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
+  const journalDirectory = join(directory, journalSubdir)
   const { NewConversationHost } = await modulePromise
   const log = []
   const stored = new Map()
@@ -48,7 +49,7 @@ async function fixture(t) {
       create: async (options) => {
         const { sessionId: id } = options
         assert.equal(stored.has(id), false)
-        const journal = await readdir(directory)
+        const journal = await readdir(journalDirectory)
         assert.ok(journal.some(file => file.endsWith('.json')))
         const state = { header: { id, ...options.meta }, events: [] }
         stored.set(id, state)
@@ -98,13 +99,13 @@ async function fixture(t) {
         log.push(['select', model])
       },
     } }
-    await options.setup({}, agent)
+    await options.setup(agentCtx, agent)
     live.set(agent.id, agent)
     log.push(['publish', agent.id])
     return { agent }
   }
   const newHost = () => new NewConversationHost({
-    get: (key) => services[key], journalDirectory: directory,
+    get: (key) => services[key], journalDirectory,
     installModelSelection: () => { log.push(['install notice']) },
   })
   return { directory, log, stored, live, currentModel, workspace, services, newHost }
@@ -383,6 +384,87 @@ test('requires a persistence acknowledgement before sharing or returning', async
   const { services, newHost } = await fixture(t)
   services.sessions.flush = async () => false
   await assert.rejects(newHost().submit('device-1', request, { confirmShare: () => assert.fail('shared') }), { code: 'persistence-unavailable' })
+})
+
+test('the Cordis plugin resolves live draft services and submits once through its paired Host relay', async t => {
+  const { Context } = await import('@deepseek-ai/cordis')
+  const { default: AgentRegistry } = await import('@deepseek-ai/dsh-agent')
+  const root = new Context()
+  const { directory, services, workspace, log } = await fixture(t, {
+    agentCtx: root, journalSubdir: 'zen-remote-new-conversations',
+  })
+  const home = process.env.DSH_HOME
+  process.env.DSH_HOME = directory
+  t.after(() => {
+    if (home === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = home
+  })
+  t.after(() => root.fiber.dispose())
+  const { apply: applyZen } = await import('../lib/index.js')
+  const routes = []
+  root.provide('webServer', { register(route) { routes.push(route); return () => {} } })
+  root.provide('typertGateway', { invoke() { assert.fail('unexpected gateway forwarding') } })
+  root.provide('sessionProjections', { register: async () => ({}) })
+  await root.plugin(AgentRegistry)
+  // Keep the real registry for DSH's model-selection listener, with in-memory agents only.
+  Object.assign(root.agents, services.agents)
+  services.sessionPersistence.list = async () => []
+  for (const [name, service] of Object.entries(services)) {
+    if (name !== 'agents') root.provide(name, service)
+  }
+  let secret
+  await root.plugin({ name: 'zen-draft-test', apply(ctx) {
+    // Retain Cordis property access checks while suppressing the gateway and push processes.
+    applyZen(ctx.extend({ plugin(module, config) {
+      if (module.name === 'dsh-zen-remote-gateway') secret = config.relaySecret
+    } }), { role: 'host' })
+  } })
+  const route = routes.find(row => row.path === '/_dsh/zen-remote/relay')
+  const origin = await listenForDraftRequests(t, route.handler)
+  const invoke = async (method, input) => (await postDraftLookup(`${origin}${route.path}/v1/invoke`,
+    { namespace: 'session', method, args: { request: input } }, {
+      'x-zen-remote-secret': secret, 'x-zen-remote-via': 'gateway',
+      'x-zen-remote-role': 'desktop-client', 'x-zen-remote-device': 'draft-device',
+    })).body
+
+  const { workspaceId } = request
+  const address = { workspaceId, provider: selection.provider, model: selection.model }
+  assert.deepEqual(await invoke('draftModelControls', address), { ok: true, value: {} })
+  assert.deepEqual(await invoke('createWithFirstMessage', { ...request, workspaceId: 'missing' }),
+    { ok: false, error: { code: 'workspace-not-found' } })
+  const controls = {
+    speed: { options: ['standard', 'fast'], value: 'standard' },
+    contextWindow: { options: [272000, 500000], value: 272000 },
+  }
+  root.provide('magpieDraftModelControls', {
+    describe: () => controls, validate() {}, initialize: ({ controls }) => log.push(['controls', controls]),
+  })
+  const permissionPreset = 'danger-full-access'
+  const catalog = { defaultPreset: permissionPreset, options: [{ value: permissionPreset, name: 'Full' }] }
+  root.provide('permissionPresets', {
+    catalog: () => catalog, resolve: () => ({ sandbox: permissionPreset, approval: 'never' }),
+    current: session => session.preset, set(session, preset) { session.preset = preset; log.push(['permission', preset]) },
+  })
+  assert.deepEqual(await invoke('draftModelControls', address), { ok: true, value: controls })
+  assert.deepEqual(await invoke('draftPermissionCatalog', { workspaceId }), { ok: true, value: catalog })
+  workspace.path = await realpath(directory)
+  const query = join(workspace.path, 'example.txt')
+  root.provide('draftExternalFileReferences', { list: async path => [{ path, kind: 'file' }] })
+  assert.deepEqual(await invoke('draftFileCandidates', { workspaceId, query, permissionPreset }),
+    { ok: true, value: [{ path: query, kind: 'file', external: true }] })
+  assert.deepEqual(log, [])
+
+  const modelControls = { speed: 'fast', contextWindow: 500000 }
+  const payload = { ...request, permissionPreset, modelControls }
+  const created = await invoke('createWithFirstMessage', payload)
+  assert.equal(created.ok, true, JSON.stringify(created))
+  assert.deepEqual(await invoke('createWithFirstMessage', payload), created)
+  assert.deepEqual(workspace.sessionIds, [created.value.sessionId])
+  assert.deepEqual(log.filter(([event]) => ['permission', 'controls', 'prompt'].includes(event)).map(row => row.slice(0, 2)),
+    [['permission', permissionPreset], ['controls', modelControls], ['prompt', selection]])
+  const skills = [{ name: 'example', scope: 'project' }]
+  root.provide('sessionSkillCatalog', { previewDraft: async () => ({ skills }) })
+  assert.deepEqual(await invoke('draftSkillCandidates', { workspaceId }), { ok: true, value: skills })
 })
 
 test('relay creation authenticates the device, enforces reference access, and preserves revocation across a restart', async (t) => {

@@ -918,10 +918,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
    * historic owner of the stop — never fires). */
   const cliManagedChildren: Array<{ stop(): void }> = []
   const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
-  // Cordis 0.2.2 exposes the root context directly. Newer hosts expose reflection on the current context.
-  type ServiceContext = { reflect?: { get(key: string): unknown } }
-  const serviceContext = ctx as unknown as ServiceContext & { root?: ServiceContext }
-  const getHostService = (name: string) => (serviceContext.root ?? serviceContext).reflect?.get(name)
+  // Resolve on each request. Reading ctx.root throws inside a Cordis plugin on newer hosts.
+  const getHostService = (name: string) => reflectNow()?.get(name)
   const newConversation = new NewConversationHost({
     get: getHostService,
     journalDirectory: join(home, 'zen-remote-new-conversations'),
