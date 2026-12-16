@@ -520,7 +520,7 @@ export async function main(env: NodeJS.ProcessEnv = process.env, argv: readonly 
       ...(cert !== undefined && key !== undefined ? { tls: { cert: fs.readFileSync(cert), key: fs.readFileSync(key) } } : {}),
       onError: (message) => console.warn(`[relay edge] ${message}`),
     });
-    const stopHealth = startHealthMonitor('edge', readPackageVersion(resolveAppRootPackagePath(import.meta.url)));
+    const stopHealth = startHealthMonitor('edge', readPackageVersion(resolveAppRootPackagePath()));
     const rawDrainWait = Number(env['ZR_EDGE_DRAIN_WAIT_MS'] ?? 2000);
     const drainWaitMs = Number.isFinite(rawDrainWait) ? Math.max(0, Math.min(5000, Math.trunc(rawDrainWait))) : 2000;
     let stopping = false;
@@ -576,7 +576,7 @@ export async function main(env: NodeJS.ProcessEnv = process.env, argv: readonly 
   const activeSource: 'hot-update' | 'base' =
     env['ZR_GATEWAY_ACTIVE_SOURCE'] === 'hot-update' ? 'hot-update' : 'base';
   const gw = await startGateway(config, { supervisorManaged, activeSource });
-  const currentVersion = readPackageVersion(resolveAppRootPackagePath(import.meta.url));
+  const currentVersion = readPackageVersion(resolveAppRootPackagePath());
   const stopHealth = startHealthMonitor('primary', currentVersion, gw.hub.diagnosticTiming());
 
   let shuttingDown = false;

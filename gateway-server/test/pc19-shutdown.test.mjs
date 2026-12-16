@@ -73,6 +73,7 @@ describe('PC-19 第二片：真实 SIGTERM 子进程（SQLite os.tmpdir 零 skip
     const child = spawn(process.execPath, ['--experimental-sqlite', CHILD_PATH], {
       env: {
         ...process.env,
+        ZEN_GATEWAY_LOG_LEVEL: 'info',
         ZR_GATEWAY_PORT: String(port),
         ZR_GATEWAY_UDP_ALT_PORT: '0',
         ZR_GATEWAY_DATA_DIR: dataDir,
@@ -91,6 +92,10 @@ describe('PC-19 第二片：真实 SIGTERM 子进程（SQLite os.tmpdir 零 skip
     assert.equal(outcome.fallbackKilled, false, '正常关停必须在兜底 deadline 内自行退出');
     assert.equal(outcome.signal, null);
     assert.equal(outcome.code, 0, `stderr=${capture.stderr.slice(0, 400)}`);
+    const started = outcome.stdout.split('\n').find(line => line.includes('"event":"gateway.started"'));
+    assert.ok(started, 'the actual gateway entry emits a startup record');
+    const pkg = JSON.parse(fs.readFileSync(path.join(TEST_ROOT, '../package.json'), 'utf8'));
+    assert.equal(JSON.parse(started).version, pkg.version);
 
     const reopened = new SqliteStore({ path: path.join(dataDir, 'gateway.sqlite') });
     try {
