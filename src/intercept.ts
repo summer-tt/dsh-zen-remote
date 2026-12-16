@@ -3677,9 +3677,16 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   // A browser peer may serve several windows running different Core versions.
   let eventClientId: string | undefined
   let snapshots = false
+  const verifiedHosts = new Set<string>()
   const syncSlot = (slot: PoolEventSlot, ids: string[], reconcile: boolean, reason: SyncReason = 'summary'): void => {
     if (!alive || !localOpened || slot.removed || slot.client.state !== 'online') return
     const { serverId, summaryServingPeriod: period } = slot
+    // A legacy leg cannot announce a new verified route after revocation.
+    // Renegotiate on a fresh Core generation before delivering its rows.
+    if (snapshots && verifiedHosts.has(serverId) && slot.historyPairing === undefined) {
+      onLocalLegEnded()
+      return
+    }
     if (slot.pendingList?.period === period) {
       for (const id of ids) slot.pendingList.queued.add(id)
       slot.pendingList.reconcile ||= reconcile
@@ -3693,7 +3700,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     slot.pendingList = round
     const seq = ++statusSeq
     const pairing = deps.sessionLists.pairingOf(slot.client, serverId)
-    const settled = slot.sync.start(reason)
+    const settled = slot.sync.start(reason, slot)
     const authorization = slot.authorizationRevision
     const current = () => alive && !slot.removed && slots.get(serverId) === slot && slot.summaryServingPeriod === period &&
       deps.history?.liveOwner() !== false && pairing !== undefined && deps.sessionLists.pairingOf(slot.client, serverId) === pairing
@@ -3957,6 +3964,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     // Core that saw a continuityEpoch here would park the route on a later
     // physical disconnect, with nothing that could ever resume it.
     const continuous = route.shareEpoch !== undefined
+    if (available && continuous) verifiedHosts.add(route.serverId)
     const entry: Record<string, unknown> = {
       serverId: route.serverId, routeEpoch: route.epoch, available,
       ...(continuous ? { continuityEpoch: route.continuityEpoch } : {}),
@@ -4118,6 +4126,10 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         try {
           slot.historyEvents = deps.history !== undefined && slot.historyPairing !== undefined &&
             slot.client.handshakeInfo?.supportsVerifiedHistoryWindow === true
+          if (!slot.historyEvents && snapshots && verifiedHosts.has(slot.serverId)) {
+            onLocalLegEnded()
+            return
+          }
           const openingRevision = slot.historyPairing === undefined ? 0 : deps.history?.cacheObservationRevision(slot.historyPairing) ?? 0
           const stream = slot.historyEvents
             ? slot.client.openStream('$zr', 'events', {}, controller.signal, { historyEvents: true })
@@ -4337,7 +4349,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         sync: deps.hostSync(serverId, entry.client, entry.historyPairing),
         offSync: () => {},
       }
-      slot.offSync = slot.sync.subscribe(reason => syncSlot(slot, [], true, reason))
+      slot.offSync = slot.sync.subscribe(slot, reason => syncSlot(slot, [], true, reason))
       slot.offState = slot.client.subscribe((state) => {
         if (state !== 'online') slot.sync.pause()
         try {

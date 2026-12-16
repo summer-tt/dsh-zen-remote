@@ -19,18 +19,21 @@ const retryable = new Set(['request-timeout', 'server-restart', 'offline', 'gate
 
 /** One retry timer per authorized Host, even with several open windows. */
 export class HostSessionSync {
-  private readonly readers = new Set<(reason: SyncReason) => void>()
+  private readonly readers = new Map<object, (reason: SyncReason) => void>()
+  private readonly participants = new Set<object>()
   private timer?: unknown
   private generation = 0
   private status: SessionSyncStatus = { state: 'pending', retryAttempt: 0 }
 
   constructor(private readonly clock: RelayClock) {}
 
-  subscribe(refresh: (reason: SyncReason) => void): () => void {
-    this.readers.add(refresh)
+  subscribe(reader: object, refresh: (reason: SyncReason) => void): () => void {
+    this.readers.set(reader, refresh)
     return () => {
-      this.readers.delete(refresh)
-      if (!this.readers.size) this.pause()
+      if (!this.readers.delete(reader)) return
+      // A targeted refresh may belong to just one of several open windows.
+      const participated = this.participants.delete(reader)
+      if (!this.readers.size || (participated && !this.participants.size)) this.pause()
     }
   }
 
@@ -43,7 +46,7 @@ export class HostSessionSync {
       const age = this.clock.now() - (this.status.lastSuccessAt ?? -Infinity)
       if (age >= 0 && age < (reason === 'periodic' ? 300_000 : 60_000)) return false
     }
-    for (const refresh of [...this.readers]) refresh(reason)
+    for (const refresh of [...this.readers.values()]) refresh(reason)
     return true
   }
 
@@ -54,13 +57,15 @@ export class HostSessionSync {
   }
 
   pause(): void {
+    this.participants.clear()
     this.generation++
     this.cancel()
     this.status.state = 'stale'
   }
 
   /** Concurrent stream consumers of the same physical read settle it only once. */
-  start(reason: SyncReason) {
+  start(reason: SyncReason, reader: object) {
+    this.participants.add(reader)
     if (this.status.state !== 'syncing') {
       this.cancel()
       this.generation++
@@ -69,7 +74,8 @@ export class HostSessionSync {
     }
     const generation = this.generation
     return (error: unknown, count?: number, complete = true): void => {
-      if (generation !== this.generation || this.status.state !== 'syncing') return
+      if (generation !== this.generation || this.status.state !== 'syncing' || !this.participants.has(reader)) return
+      this.participants.clear()
       if (error === undefined) {
         if (complete) this.status = { state: 'ready', reason, lastSuccessAt: this.clock.now(), count, retryAttempt: 0 }
         else this.status.state = 'stale'

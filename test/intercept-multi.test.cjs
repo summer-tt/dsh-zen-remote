@@ -723,6 +723,68 @@ test('each window negotiates its own snapshots and can restore all previously an
   await legacy.return()
 })
 
+test('closing the only window refreshing a Host leaves the other window able to sync', async t => {
+  const { relayA, relayB, list, start, handle } = listFixture(t)
+  relayB.transition('offline')
+  relayA.invokeValues['session/list'] = { items: [] }
+  const first = await start()
+  const second = await start(createGate(), 'window-2')
+  await confirmList(list, 'window-2')
+  assert.equal((await readSome(second, 1))[0].event, 'api-session/relay-snapshot')
+
+  const slow = Promise.withResolvers()
+  relayA.invokeValues['session/list'] = slow.promise
+  await confirmList(list, 'window-1')
+  const request = listCalls(relayA).at(-1)
+  assert.equal(request.signal.aborted, false)
+  await first.return()
+  await nextLoop()
+  assert.equal(request.signal.aborted, true)
+
+  relayA.invokeValues['session/list'] = { items: [{ sessionId: 'restored' }] }
+  assert.equal(handle.refreshSessions('manual', SID_A), 1, 'the remaining window can start a fresh read')
+  slow.resolve({ items: [{ sessionId: 'obsolete' }] })
+  const [restored] = await readSome(second, 1)
+  assert.equal(restored.event, 'api-session/relay-snapshot')
+  assert.deepEqual(restored.args[0].items.map(row => row.sessionId), [VA('restored')])
+  await second.return()
+})
+
+test('an online Host downgrade ends the snapshot stream after revoking the verified route', { timeout: 3000 }, async t => {
+  const { relayA, relayB, list, start, localGate, handle } = listFixture(t)
+  relayB.transition('offline')
+  relayA.invokeValues['session/list'] = { items: [] }
+  const reader = await start()
+  localGate.push({ type: 'emit', event: 'api-session/history-owner', args: [{}] })
+  await readSome(reader, 1)
+  relayA.streams[0].gate.push({ type: 'history-ready', leg: 'a'.repeat(32), shareEpoch: 'b'.repeat(32) })
+  const [opened] = await readSome(reader, 1)
+  assert.equal(opened.event, 'api-session/history-route')
+  const route = opened.args[0]
+  assert.equal(route.available, true)
+  assert.ok(route.continuityEpoch)
+  await confirmList(list)
+  assert.equal((await readSome(reader, 1))[0].event, 'api-session/relay-snapshot')
+
+  delete relayA.handshakeInfo.supportsVerifiedHistoryWindow
+  handle.notePoolEvent()
+  await nextLoop()
+  localGate.push({ type: 'marker' })
+  let revoked = false
+  for await (const frame of reader) {
+    assert.notEqual(frame.event, 'api-session/relay-snapshot', 'legacy snapshots require a new window generation')
+    assert.notEqual(frame.type, 'marker', 'the old event stream must end on downgrade')
+    if (frame.event !== 'api-session/history-route') continue
+    const notice = frame.args[0]
+    assert.equal(notice.available, false)
+    if (notice.routeEpoch === route.routeEpoch) {
+      assert.notEqual(notice.suspended, true)
+      revoked = true
+    }
+  }
+  assert.equal(revoked, true, 'the verified route was closed permanently')
+})
+
 test('one online Host timeout retries without user actions or queries to healthy peers', async t => {
   const clock = fakeClock()
   const { relayA, relayB, list, start, handle } = listFixture(t, clock)
