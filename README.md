@@ -494,6 +494,12 @@ The plugin and self-hosted `gateway-server` are MIT-licensed open source. If you
 
 This project is published on [Linux.do](https://linux.do) — discover us there and join the discussion.
 
+## Connection diagnostics
+
+Filter for `component=zen-remote` in the Web service's stderr or the Desktop connection journal. The plugin uses the live Zen log level (default `info`) unless `DSH_CONNECTION_LOG_LEVEL` is set at startup (`off`, `error`, `warn`, `info`, `debug`). Host processes without the Desktop diagnostic IPC capability write to stderr. The service manager controls retention for that stream.
+
+Match `connectionId` with the [relay gateway](gateway-server/README.md#connection-diagnostics) to investigate a socket closure. Older peers may omit the ID. `previousConnectionId` links a recovery to the previous connection. `operationId` links `gateway.reconnect_requested` to the Core browser disconnect request after interceptor installation. All IDs are diagnostic hints only. `peerId` in path events is local to the member's lifetime.
+
 ## License
 
 [MIT](LICENSE)

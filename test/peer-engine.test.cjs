@@ -1454,7 +1454,7 @@ async function startProbeListener() {
   return { port: sock.address().port, packets, replyNonce, close: () => new Promise((resolve) => sock.close(resolve)) }
 }
 
-async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin } = {}) {
+async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, diagnostic } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-bare-node-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const stateFile = path.join(home, 'zen-remote-state.json')
@@ -1474,6 +1474,7 @@ async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin } = {}) {
     relayHandler: () => undefined,
     relaySecret: () => 'test',
     serverName: () => 'bare',
+    diagnostic,
     stunProbeTimeoutMs: 120,
     wsReconnectBaseMs: 40,
     ...(udpProbe === undefined ? {} : { udpProbe }),
@@ -1486,6 +1487,36 @@ async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin } = {}) {
 }
 
 const authorizedWelcome = (extra = {}) => ({ type: 'welcome', status: 'authorized', maxPeers: 8, peers: [], ...extra })
+
+test('diagnostics correlate gateway close and recovery without carrying IDs into a legacy socket', async (t) => {
+  const gateway = await startFakeWsGateway()
+  t.after(() => gateway.close())
+  const first = crypto.randomUUID()
+  const second = crypto.randomUUID()
+  const events = []
+  gateway.welcome = { type: 'challenge', challengeHex: randomHex(32), diagnosticConnectionId: first }
+  await startBareNode(t, gateway, { diagnostic: (event, level, fields) => events.push({ event, level, ...fields }) })
+  await waitFor(() => gateway.upgradeCount() === 1)
+  gateway.send(authorizedWelcome())
+  await waitFor(() => events.some(e => e.event === 'gateway.authorized'))
+  gateway.welcome = authorizedWelcome({ diagnosticConnectionId: second })
+  gateway.dropCurrentConnection()
+  await waitFor(() => events.some(e => e.event === 'gateway.recovered'))
+  assert.equal(events.find(e => e.event === 'gateway.closed').connectionId, first)
+  assert.equal(events.find(e => e.event === 'gateway.retry').attempt, 1)
+  const recovered = events.find(e => e.event === 'gateway.recovered')
+  assert.equal(recovered.connectionId, second)
+  assert.equal(recovered.previousConnectionId, first)
+  assert.equal(recovered.attempts, 1)
+  assert.ok(recovered.durationMs >= 0)
+  gateway.welcome = authorizedWelcome()
+  gateway.sendClose(1012, 'sensitive text')
+  await waitFor(() => events.filter(e => e.event === 'gateway.recovered').length === 2)
+  const legacy = events.findLast(e => e.event === 'gateway.recovered')
+  assert.equal(legacy.connectionId, undefined)
+  assert.equal(legacy.previousConnectionId, second)
+  assert.doesNotMatch(JSON.stringify(events), /sensitive text/)
+})
 
 test('PC-01b: missing/malformed welcome stun degrades to unknown; explicit udpProbe null/object overrides work', async (t) => {
   const gateway = await startFakeWsGateway()

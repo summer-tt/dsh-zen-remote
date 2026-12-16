@@ -18,6 +18,7 @@
 // 落库、成功后才确认该批（PC-19：失败保留待写累计，不丢字节）。
 // 拓扑订阅（SSE）在成员变动、path-report、3s 速率跳动时重渲染快照推送。
 import { randomBytes } from 'node:crypto';
+import { authenticated, closing, diagnostic, eventLoopLag, heartbeat, socketId, trackSocket } from '../diagnostics.js';
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import { isIP } from 'node:net';
 import type { Duplex } from 'node:stream';
@@ -265,16 +266,19 @@ function peerView(conn: ConnState, stripDirectEndpoints = false): PeerView {
 
 function sendJson(ws: WebSocket, message: Record<string, unknown>): void {
   if (ws.readyState !== ws.OPEN) return;
+  if (message.type === 'welcome') message.diagnosticConnectionId = socketId(ws);
   ws.send(JSON.stringify(message), () => {/* 写失败由 close/error 事件兜底 */});
 }
 
 /** 拒绝并关闭：先发原因再发 close 帧，同一条 TCP 流上按序到达（仅限未入网连接） */
 function deny(ws: WebSocket, reason: string): void {
+  closing(ws, reason.includes('storage') ? 'storage' : reason.includes('auth') || reason.includes('signature') ? 'invalid-auth' : 'rejected', true);
   sendJson(ws, { type: 'denied', reason });
   ws.close(1008, reason.slice(0, 120));
 }
 
 function denyWithVersion(ws: WebSocket, reason: string, gatewayVersion: string | null): void {
+  closing(ws, 'version', true);
   sendJson(ws, {
     type: 'denied',
     reason,
@@ -623,7 +627,10 @@ export class PeerWsHub {
     this.preAuthTimers.clear();
     this.preAuthSockets.clear();
     this.preAuthCountByIp.clear();
-    for (const ws of this.acceptedSockets) ws.terminate();
+    for (const ws of this.acceptedSockets) {
+      closing(ws, 'shutdown');
+      ws.terminate();
+    }
     this.acceptedSockets.clear();
     for (const client of this.wss.clients) client.terminate();
     for (const net of this.conns.values()) {
@@ -718,7 +725,9 @@ export class PeerWsHub {
   }
 
   private setupConnection(ws: WebSocket, remoteIp: string | null): void {
+    const diagnosticConnectionId = trackSocket(ws, 'primary');
     if (this.closed) {
+      closing(ws, 'shutdown');
       ws.close(1013, 'gateway shutting down');
       return;
     }
@@ -729,6 +738,7 @@ export class PeerWsHub {
       this.preAuthSockets.size + this.inFlightAuthGlobal >= this.maxPreAuthSockets ||
       idleIpCount + inFlightIpCount >= this.maxPreAuthPerIp
     ) {
+      closing(ws, 'capacity', true);
       ws.close(1013, 'too many pending connections');
       return;
     }
@@ -776,11 +786,12 @@ export class PeerWsHub {
       if (phase !== 'preauth' && phase !== 'authenticating') return;
       phase = 'closed';
       releaseIdlePreAuth();
+      closing(ws, 'timeout', true);
       ws.close(1008, 'auth timeout');
     }, this.preAuthTimeoutMs);
     preAuthTimer.unref?.();
     this.preAuthTimers.set(ws, preAuthTimer);
-    sendJson(ws, { type: 'challenge', challengeHex, ...(this.reconnectGraceMs > 0 ? { peerReconnectVersion: 1 } : {}) });
+    sendJson(ws, { type: 'challenge', challengeHex, diagnosticConnectionId, ...(this.reconnectGraceMs > 0 ? { peerReconnectVersion: 1 } : {}) });
 
     ws.on('message', (data: RawData, isBinary: boolean) => {
       if (phase === 'closed') return;
@@ -811,6 +822,7 @@ export class PeerWsHub {
             if (state !== null && !isAborted()) {
               phase = 'authed';
               conn = state;
+              authenticated(ws, state, { status: state.state });
             } else if (phase === 'authenticating') {
               phase = 'closed';
             }
@@ -838,6 +850,7 @@ export class PeerWsHub {
     });
 
     ws.on('pong', () => {
+      heartbeat(ws, 'pong');
       if (conn !== null && conn.state !== 'closed') this.touchConnAlive(conn);
     });
 
@@ -880,7 +893,9 @@ export class PeerWsHub {
     const checkTimeout = (): void => {
       if (this.closed || conn.state === 'closed' || conn.ws.readyState !== conn.ws.OPEN) return;
       if (this.now() - conn.lastAliveAt > this.pingIntervalMs + this.pongTimeoutMs) {
-        console.warn(`[gateway] ws keepalive timeout; terminating peer=${conn.nodeId} net=${conn.networkId}`);
+        diagnostic('warn', 'peer.heartbeat_timeout', { lastAliveAgoMs: this.now() - conn.lastAliveAt,
+          pingIntervalMs: this.pingIntervalMs, pongTimeoutMs: this.pongTimeoutMs, eventLoopLagMs: eventLoopLag() }, conn.ws);
+        closing(conn.ws, 'heartbeat-timeout');
         this.clearConnHeartbeat(conn);
         conn.ws.terminate();
       }
@@ -895,6 +910,7 @@ export class PeerWsHub {
       }
       try {
         conn.ws.ping();
+        heartbeat(conn.ws, 'ping');
       } catch {
         /* close/error handler will clean up */
       }
@@ -930,11 +946,13 @@ export class PeerWsHub {
         const left = { type: 'peer-left', nodeId: conn.nodeId, reason: 'offline' };
         if (!this.closed && (code === 1006 || code === 1012) && conn.continuityId !== undefined) {
           const key = connKey(conn.networkId, conn.nodeId);
-          const timer = setTimeout(() => this.finishReconnectGrace(key, 'offline'), this.reconnectGraceMs);
+          diagnostic('info', 'peer.reconnect_grace_started', { graceMs: this.reconnectGraceMs, closeCode: code }, conn.ws);
+          const timer = setTimeout(() => this.finishReconnectGrace(key, 'offline', true), this.reconnectGraceMs);
           timer.unref();
           this.reconnecting.set(key, { conn, timer, deadline: this.now() + this.reconnectGraceMs });
           this.broadcast(conn.networkId, left, conn.nodeId, 'legacy');
         } else {
+          diagnostic('info', 'peer.offline', { closeCode: code }, conn.ws);
           this.broadcast(conn.networkId, left, conn.nodeId);
         }
         void this.publishTopology(conn.networkId);
@@ -968,11 +986,19 @@ export class PeerWsHub {
     this.broadcast(networkId, { type: 'peer-left', nodeId }, nodeId);
   }
 
-  private finishReconnectGrace(key: string, outcome: 'silent' | 'offline' | 'left'): void {
+  private finishReconnectGrace(key: string, outcome: 'silent' | 'offline' | 'left', expired = false, restored?: WebSocket): void {
     const entry = this.reconnecting.get(key);
     if (entry === undefined) return;
     clearTimeout(entry.timer);
     this.reconnecting.delete(key);
+    const durationMs = Math.max(0, this.now() - entry.deadline + this.reconnectGraceMs);
+    if (restored) {
+      diagnostic('info', 'peer.reconnect_grace_recovered', { previous: entry.conn.ws, durationMs }, restored);
+    } else {
+      diagnostic(expired ? 'warn' : 'info', expired ? 'peer.reconnect_grace_expired' : 'peer.reconnect_grace_ended',
+        { reason: outcome, durationMs }, entry.conn.ws);
+      if (outcome === 'offline') diagnostic('info', 'peer.offline', {}, entry.conn.ws);
+    }
     if (outcome === 'silent') return;
     const { networkId, nodeId } = entry.conn;
     this.broadcast(networkId, {
@@ -991,7 +1017,8 @@ export class PeerWsHub {
     }
     const resumed = conn.continuityId !== undefined && previous?.continuityId === conn.continuityId;
     // 同一公钥重启进程会更换 runtimeId，原连接离线但成员资格仍有效。
-    this.finishReconnectGrace(key, resumed ? 'silent' : grace?.conn.publicKeyHex === conn.publicKeyHex ? 'offline' : 'left');
+    this.finishReconnectGrace(key, resumed ? 'silent' : grace?.conn.publicKeyHex === conn.publicKeyHex ? 'offline' : 'left',
+      false, resumed ? conn.ws : undefined);
   }
 
   /** 登记进内存路由表并通知全网（welcome 已由调用方先行下发） */
@@ -1347,6 +1374,7 @@ export class PeerWsHub {
     // Revalidate after the async join write, before any routing/hanging registration.
     if (!await this.checkOwnerAdmission(ws, network.ownerId, epoch) || isAborted() || !this.admissionCurrent(ws, network.ownerId, epoch)) return null;
     if ((this.memberEpochs.get(connKey(networkId, nodeId)) ?? 0) !== memberEpoch) {
+      closing(ws, 'membership', true);
       ws.close(1013, 'membership changed during authentication');
       return null;
     }
@@ -1401,7 +1429,7 @@ export class PeerWsHub {
     switch (member.status) {
       case 'authorized': {
         this.assignContinuity(conn);
-        this.replaceExisting(networkId, nodeId);
+        this.replaceExisting(networkId, nodeId, ws);
         this.welcomeAuthorized(conn);
         this.registerAndAnnounce(conn);
         this.startConnHeartbeat(conn);
@@ -1412,7 +1440,7 @@ export class PeerWsHub {
         this.revokeOfflineMember(networkId, nodeId);
         const hangKey = connKey(networkId, nodeId);
         const oldHang = this.hanging.get(hangKey);
-        if (oldHang !== undefined) this.killConn(oldHang, 'replaced by a new connection');
+        if (oldHang !== undefined) this.killConn(oldHang, 'replaced by a new connection', ws);
         sendJson(ws, {
           type: 'welcome',
           status: 'pending',
@@ -1429,7 +1457,7 @@ export class PeerWsHub {
         this.revokeOfflineMember(networkId, nodeId);
         const hangKey = connKey(networkId, nodeId);
         const oldHang = this.hanging.get(hangKey);
-        if (oldHang !== undefined) this.killConn(oldHang, 'replaced by a new connection');
+        if (oldHang !== undefined) this.killConn(oldHang, 'replaced by a new connection', ws);
         sendJson(ws, {
           type: 'welcome',
           status: 'mismatch',
@@ -1452,9 +1480,9 @@ export class PeerWsHub {
         }
         const hangKey = connKey(networkId, nodeId);
         const oldPaused = this.pausedConns.get(hangKey);
-        if (oldPaused !== undefined) this.killConn(oldPaused, 'replaced by a new connection');
+        if (oldPaused !== undefined) this.killConn(oldPaused, 'replaced by a new connection', ws);
         const oldHang = this.hanging.get(hangKey);
-        if (oldHang !== undefined) this.killConn(oldHang, 'replaced by a new connection');
+        if (oldHang !== undefined) this.killConn(oldHang, 'replaced by a new connection', ws);
         conn.state = 'paused';
         sendJson(ws, {
           type: 'welcome',
@@ -1495,20 +1523,20 @@ export class PeerWsHub {
   }
 
   /** 踢掉同 (networkId, nodeId) 的旧连接（authorized / 挂起 / 暂停各查一遍） */
-  private replaceExisting(networkId: string, nodeId: string): void {
+  private replaceExisting(networkId: string, nodeId: string, ws: WebSocket): void {
     const net = this.conns.get(networkId);
     const old = net?.get(nodeId);
     if (old !== undefined) {
-      this.killConn(old, 'replaced by a new connection');
+      this.killConn(old, 'replaced by a new connection', ws);
     }
     const hangKey = connKey(networkId, nodeId);
     const oldHang = this.hanging.get(hangKey);
     if (oldHang !== undefined) {
-      this.killConn(oldHang, 'replaced by a new connection');
+      this.killConn(oldHang, 'replaced by a new connection', ws);
     }
     const oldPaused = this.pausedConns.get(hangKey);
     if (oldPaused !== undefined) {
-      this.killConn(oldPaused, 'replaced by a new connection');
+      this.killConn(oldPaused, 'replaced by a new connection', ws);
     }
   }
 
@@ -1533,7 +1561,10 @@ export class PeerWsHub {
     if (header.srcNodeId !== conn.nodeId) return; // 严禁源地址欺骗
     if (header.dstNodeId === conn.nodeId) return; // 自环不发
     const target = this.conns.get(conn.networkId)?.get(header.dstNodeId);
-    if (target === undefined || target.ws.readyState !== target.ws.OPEN) return;
+    if (target === undefined || target.ws.readyState !== target.ws.OPEN) {
+      diagnostic('warn', 'relay.route_unavailable', {}, conn.ws);
+      return;
+    }
     const quota = this.currentOwnerQuota(conn.networkId);
     const isDataFrame = header.frameType === RELAY_FRAME_TYPE_DATA;
     const isHelloFrame = header.frameType === RELAY_FRAME_TYPE_HELLO;
@@ -1541,11 +1572,13 @@ export class PeerWsHub {
       return;
     }
     if (isDataFrame && target.ws.bufferedAmount > this.maxTargetBufferedBytes) {
+      diagnostic('warn', 'relay.backpressure', { target: target.ws, bufferedBytes: target.ws.bufferedAmount }, conn.ws);
       return;
     }
     if (!isDataFrame) {
       const maxControlBufferedBytes = Math.max(this.maxTargetBufferedBytes * 2, 1024 * 1024);
       if (target.ws.bufferedAmount > maxControlBufferedBytes) {
+        diagnostic('warn', 'relay.backpressure', { target: target.ws, bufferedBytes: target.ws.bufferedAmount }, conn.ws);
         return;
       }
     }
@@ -1568,12 +1601,16 @@ export class PeerWsHub {
         })) return;
       }
       this.recordMonthlyQuotaDrop(conn.networkId);
+      diagnostic('warn', 'relay.quota_exceeded', { target: target.ws }, conn.ws);
       return;
     }
     if (traffic.kind !== 'ok') {
+      diagnostic('warn', traffic.kind === 'rate' ? 'relay.rate_limited' : traffic.kind === 'quota' ? 'relay.quota_exceeded' : 'relay.meter_unavailable', { target: target.ws }, conn.ws);
       return;
     }
-    target.ws.send(buf, { binary: true }, () => {/* 写失败由 close 事件兜底 */});
+    target.ws.send(buf, { binary: true }, err => {
+      if (err) diagnostic('warn', 'relay.send_failed', { target: target.ws }, conn.ws);
+    });
     if (traffic.usedMeter) {
       return;
     }
@@ -1826,6 +1863,14 @@ export class PeerWsHub {
         const old = conn.pathReports.get(peerId);
         return old === undefined || old.path !== report.path || old.rttMs !== report.rttMs;
       });
+    if (changed) {
+      for (const peerId of new Set([...conn.pathReports.keys(), ...next.keys()])) {
+        const path = next.get(peerId)?.path;
+        const target = online?.get(peerId)?.ws;
+        if (path !== conn.pathReports.get(peerId)?.path) diagnostic('info', 'relay.path_changed',
+          { path: path ?? 'removed', ...(target ? { target } : {}) }, conn.ws);
+      }
+    }
     conn.pathReports = next;
     if (changed) void this.publishTopology(conn.networkId);
   }
@@ -2033,7 +2078,7 @@ export class PeerWsHub {
         (this.memberEpochs.get(key) ?? 0) !== memberEpoch) return;
     this.hanging.delete(key);
     const prevAuth = this.conns.get(event.networkId)?.get(event.nodeId);
-    if (prevAuth !== undefined) this.killConn(prevAuth, 'replaced by a new connection');
+    if (prevAuth !== undefined) this.killConn(prevAuth, 'replaced by a new connection', conn.ws);
     const limits = this.resolveNetworkLimits(event.networkId, preReadSeq, freshCapacity, {
       maxPeers: conn.maxPeers,
       peerDirectMaxRttMs: conn.peerDirectMaxRttMs,
@@ -2123,10 +2168,12 @@ export class PeerWsHub {
     // fix1：旧授权代次的 STUN 准入随暂停失效（暂停期间 admitStunProbe 本就
     // 查不到此连接；这里换发保证 resume 换代后旧 token 一定不匹配）
     conn.stunAdmission = Symbol();
+    diagnostic('info', 'peer.paused', {}, conn.ws);
     sendJson(conn.ws, { type: 'paused' });
     if (conn.continuityId !== undefined) {
       conn.state = 'closed';
       this.clearConnHeartbeat(conn);
+      closing(conn.ws, 'paused');
       conn.ws.close(1000, 'membership paused');
       const timer = setTimeout(() => conn.ws.terminate(), KICK_GRACE_MS);
       timer.unref();
@@ -2185,8 +2232,17 @@ export class PeerWsHub {
    * 再发 denied、走 close 握手，并安排宽限期后 terminate 强拆，防止恶意
    * 客户端挂住握手让 socket 迟迟不释放。
    */
-  private killConn(conn: ConnState, reason: string): void {
+  private killConn(conn: ConnState, reason: string, replacement?: WebSocket): void {
     if (conn.state === 'closed') return;
+    if (replacement) {
+      diagnostic('info', 'peer.replaced', { previous: conn.ws }, replacement);
+      closing(conn.ws, 'replaced');
+    } else if (reason === 'gateway storage unavailable') {
+      closing(conn.ws, 'storage');
+    } else {
+      diagnostic('info', 'peer.revoked', {}, conn.ws);
+      closing(conn.ws, 'revoked');
+    }
     conn.state = 'closed';
     this.clearConnHeartbeat(conn);
     this.removeFromRouting(conn);
@@ -2694,6 +2750,10 @@ export class PeerWsHub {
     for (const subscribedNetId of this.subscribers.keys()) {
       void this.publishTopology(subscribedNetId);
     }
+  }
+
+  diagnosticTiming(): { pingIntervalMs: number; pongTimeoutMs: number; graceMs: number } {
+    return { pingIntervalMs: this.pingIntervalMs, pongTimeoutMs: this.pongTimeoutMs, graceMs: this.reconnectGraceMs };
   }
 
   /** 在线设备数（authorized 连接），供网络视图与管理员用户列表 */

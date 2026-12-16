@@ -2,6 +2,14 @@
 
 > [English](README.md)
 
+## 连接诊断
+
+主网关和独立中继的 stdout 由服务管理器收集和轮转。筛选 `component=zen-gateway` 的 JSON 记录，时间统一采用 UTC，节点和网络标识只保留哈希摘要。用 `connectionId` 对照插件日志，通过 `previousConnectionId` 追踪连接替换和宽限期内的恢复。转发异常时可查看 `targetConnectionId`。`gateway.suppressed` 汇总限频省略的记录数。握手帧中的可选字段 `diagnosticConnectionId` 是 UUIDv4，仅供日志关联。
+
+启动时可设置 `ZEN_GATEWAY_LOG_LEVEL`，支持 `off`、`error`、`warn`、`info`（默认）、`debug`。使用 `info` 时还可将 `ZEN_GATEWAY_DEBUG_FILE` 设为私有目录中标记文件的绝对路径。用 `touch` 创建或更新标记后，从修改时间起开启 30 分钟心跳和健康详情。网关每秒检查一次，移除标记可提前结束。
+
+## 概述
+
 `dsh-zen-remote` 插件的**独立自建网关**：一台自托管的虚拟网络中继服务 + Web 管理控制台。只在你要为自己的多台电脑（或一个团队）搭一条自建组网通道，或免去逐台电脑配隧道直接扫码进手机 PWA 时才需要部署它；只用插件本体做单机 / 局域网桌面配对不需要这个服务。
 
 它做四件事：

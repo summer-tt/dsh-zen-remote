@@ -124,7 +124,7 @@ test('single ping miss does not bypass hysteresis while receiver WS is open, and
     socket.on('close', () => sockets.delete(socket))
     socket.write(encodeWsText(JSON.stringify({ type: 'challenge', challengeHex: 'ab'.repeat(32) })))
     socket.once('data', () => {
-      socket.write(encodeWsText(JSON.stringify({ type: 'ready', purpose: 'receive', generation: 1, stun: { primaryPort: 19393, altPort: 19394 } })))
+      socket.write(encodeWsText(JSON.stringify({ type: 'ready', diagnosticConnectionId, purpose: 'receive', generation: 1, stun: { primaryPort: 19393, altPort: 19394 } })))
     })
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -132,8 +132,11 @@ test('single ping miss does not bypass hysteresis while receiver WS is open, and
 
   let round = 0
   const controls = []
+  const diagnosticConnectionId = '7cda99f8-a8f4-408d-92d2-4b1a12e75470'
+  const diagnostics = []
   const relay = new PeerEdgeRelay({
     identity,
+    diagnostic: (event, level, fields) => diagnostics.push({ event, level, ...fields }),
     probeImpl: async (origin) => {
       if (origin.endsWith(`:${edgePort}`)) {
         // Round 1: edge1 responds 80ms; Round 2: edge1 misses once; Round 3: edge1 responds 80ms;
@@ -167,6 +170,8 @@ test('single ping miss does not bypass hysteresis while receiver WS is open, and
     relay.handle(catalog)
     await new Promise((r) => setTimeout(r, 80))
     assert.equal(relay.relayId, 'edge1')
+    assert.equal(diagnostics.find(e => e.event === 'edge.receive_ready').connectionId, diagnosticConnectionId)
+    assert.doesNotMatch(JSON.stringify(diagnostics), /ticket-1/)
 
     // Single transient ping miss on edge1 must NOT switch to edge2
     round = 2

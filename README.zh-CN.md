@@ -494,6 +494,12 @@ SSH 给你一条通往 shell 的通道；`dsh-zen-remote` 共享的是 DSH 会�
 
 本项目已发布到 [Linux.do](https://linux.do) 平台，可以在那里发现我们、参与讨论。
 
+## 连接诊断
+
+在 Web 服务的 stderr 或桌面版连接日志中筛选 `component=zen-remote`。插件默认跟随 Zen 的实时日志级别（默认 `info`）。启动时指定 `DSH_CONNECTION_LOG_LEVEL` 可覆盖这一设置，支持 `off`、`error`、`warn`、`info`、`debug`。没有桌面诊断 IPC 能力时，Host 会写入 stderr，由服务管理器负责保留日志。
+
+用 `connectionId` 对照[中继网关的连接诊断](gateway-server/README.zh-CN.md#连接诊断)，旧网关可能不提供此字段。恢复时可用 `previousConnectionId` 找到上一条连接。拦截器安装后，可用 `operationId` 将 `gateway.reconnect_requested` 与 Core 关闭浏览器连接的请求关联起来。这些标识仅供诊断，路径事件中的 `peerId` 仅在当前成员记录存续期间有效。
+
 ## License
 
 [MIT](LICENSE)

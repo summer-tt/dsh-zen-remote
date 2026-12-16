@@ -84,6 +84,12 @@ function encodeClientFrame(opcode: number, payload: Uint8Array): Buffer {
 
 export type WsClientState = 'connecting' | 'open' | 'closed'
 
+export class WsTimeoutError extends Error {
+  constructor(readonly kind: 'handshake_timeout' | 'heartbeat_timeout', readonly timeoutMs: number, readonly lastAliveAgoMs?: number) {
+    super(kind === 'handshake_timeout' ? 'ws client: handshake timeout' : 'ws client: keepalive pong timeout')
+  }
+}
+
 export interface WsClientEvents {
   open: []
   message: [data: Buffer, isBinary: boolean]
@@ -160,7 +166,7 @@ export class WsClient extends EventEmitter {
       ...(secure ? { rejectUnauthorized: true } : {}),
     })
     // Wall-clock deadline includes DNS/TCP/TLS, not only socket inactivity.
-    this.handshakeTimer = setTimeout(() => this.fail(new Error('ws client: handshake timeout')), handshakeTimeoutMs)
+    this.handshakeTimer = setTimeout(() => this.fail(new WsTimeoutError('handshake_timeout', handshakeTimeoutMs)), handshakeTimeoutMs)
     this.handshakeTimer.unref?.()
     req.on('upgrade', (res, socket, head) => {
       if (this.state !== 'connecting') {
@@ -369,7 +375,7 @@ export class WsClient extends EventEmitter {
     const elapsed = Date.now() - this.lastActivityAt
     const deadlineMs = this.pingIntervalMs + this.pongTimeoutMs
     if (elapsed > deadlineMs) {
-      this.fail(new Error('ws client: keepalive pong timeout'))
+      this.fail(new WsTimeoutError('heartbeat_timeout', deadlineMs, elapsed))
       return
     }
     try {
@@ -381,8 +387,9 @@ export class WsClient extends EventEmitter {
       this.pongTimer = setTimeout(() => {
         this.pongTimer = null
         if (this.state !== 'open') return
-        if (Date.now() - this.lastActivityAt > this.pingIntervalMs + this.pongTimeoutMs) {
-          this.fail(new Error('ws client: keepalive pong timeout'))
+        const inactiveMs = Date.now() - this.lastActivityAt
+        if (inactiveMs > deadlineMs) {
+          this.fail(new WsTimeoutError('heartbeat_timeout', deadlineMs, inactiveMs))
         }
       }, waitMs)
       this.pongTimer.unref?.()

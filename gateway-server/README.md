@@ -2,6 +2,14 @@
 
 > [中文文档](README.zh-CN.md)
 
+## Connection diagnostics
+
+Capture stdout for both primary and edge services and rotate it with your service manager. JSON records with `component=zen-gateway` use UTC and hashed node and network identifiers. Match `connectionId` against the plugin, `previousConnectionId` across replacements and grace-period recoveries, and `targetConnectionId` for relay failures. `gateway.suppressed` summarizes rate-limited output. The optional `diagnosticConnectionId` in handshake frames is a UUIDv4 for log correlation only.
+
+Set `ZEN_GATEWAY_LOG_LEVEL` before startup (`off`, `error`, `warn`, `info` by default, `debug`). At `info`, optionally set `ZEN_GATEWAY_DEBUG_FILE` to an absolute marker path in a private directory. Touch the file to enable heartbeat and health details for 30 minutes from modification time. The gateway checks once a second. Remove the marker to stop early.
+
+## Overview
+
 The **standalone self-hosted gateway** for the `dsh-zen-remote` plugin: a self-hosted virtual-network relay server + Web management console. Deploy this when you want to link multiple computers into a self-hosted peer mesh or give every joined peer a zero-config wildcard phone PWA login; standalone `host` / `client` single-machine pairing works without this service.
 
 It performs four core jobs:

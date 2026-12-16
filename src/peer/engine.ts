@@ -25,7 +25,7 @@
  *    保留，中继路径绝不沿用过期 UDP 延迟（PC-16a）。
  */
 
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { createSocket } from 'node:dgram'
 import type { Socket as DgramSocket } from 'node:dgram'
 import { hostname as osHostname, networkInterfaces } from 'node:os'
@@ -66,8 +66,9 @@ import {
 import type { PeerRevokedNotice } from '../state-store.js'
 import type { RelayPool, RelayPoolEntryView } from '../relay-pool.js'
 import type { AgentSessionPeer, AgentSessionPeerRequest } from '../agent-sessions-rpc.js'
-import { WsClient } from './ws-client.js'
+import { WsClient, WsTimeoutError } from './ws-client.js'
 import { PeerEdgeRelay } from './edge-relay.js'
+import { diagnosticId, type ConnectionDiagnostic } from '../connection-diagnostics.js'
 import type { RelayEdgeProbe } from './edge-relay.js'
 import { parseHostedPwaGuidance, type HostedPwaGuidance } from '../hosted-pwa/guidance.js'
 import { isHostedFrameBuffer } from '../hosted-pwa/protocol.js'
@@ -139,6 +140,7 @@ export interface PeerEnginePunchTimings {
 }
 
 export interface PeerEngineOptions {
+  diagnostic?: ConnectionDiagnostic
   stateFile: string
   identity: Pick<PeerIdentityKeyPair, 'publicKeyHex' | 'privateKeyHex' | 'nodeId'>
   relayPool: RelayPool
@@ -225,6 +227,7 @@ export interface PeerEngine {
 }
 
 interface MemberRec {
+  diagnosticPeerId?: string
   nodeId: string
   publicKeyHex: string
   name: string
@@ -471,6 +474,13 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let nextStunRefreshAt = 0
   let ws: WsClient | null = null
   let wsAttempt = 0
+  const diagnostic = options.diagnostic ?? (() => {})
+  let activeTrace: { connectionId?: string } = {}
+  let outage: { previousConnectionId?: string; since: number; attempts: number } | undefined
+  const traceRetry = (delayMs: number): void => {
+    outage ??= { since: clock.now(), previousConnectionId: activeTrace.connectionId, attempts: 0 }
+    diagnostic('gateway.retry', 'info', { ...activeTrace, attempt: ++outage.attempts, delayMs })
+  }
   let wsReconnectTimer: unknown = null
   let incompatibleRetryTimer: unknown = null
   let wsAuthTimer: unknown = null
@@ -559,6 +569,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     mux.handleGatewayFrame(data)
   }
   const edgeRelay = new PeerEdgeRelay({
+    diagnostic,
     identity,
     control: sendControl,
     receive: receiveRelayFrame,
@@ -947,6 +958,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   }
 
   const onConnectionReplaced = (): void => {
+    diagnostic('gateway.replaced', 'warn', activeTrace)
     resetActiveSession()
     deniedReason = CONNECTION_REPLACED_REASON
     gatewayState = 'replaced'
@@ -962,10 +974,15 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
     networkId = net.networkId
     gatewayState = 'connecting'
+    const started = clock.now()
+    const trace: { connectionId?: string } = {}
+    activeTrace = trace
+    diagnostic('gateway.opening', 'debug', { attempt: outage?.attempts ?? 0, previousConnectionId: outage?.previousConnectionId })
     let client: WsClient
     try {
       client = new WsClient(`${net.gatewayWsUrl.replace(/\/+$/, '')}/peer/v1/ws`, {}, { maxPendingBytes: 16 * 1024 * 1024 })
     } catch (err) {
+      diagnostic('gateway.error', 'warn')
       log(`peer engine: ws dial failed: ${err instanceof Error ? err.message : String(err)}`)
       try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'ws_handshake_failed' }) } catch {}
       gatewayState = 'offline'
@@ -987,6 +1004,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         clearAuthDeadline()
         authTimedOut = true
         gatewayState = 'offline'
+        diagnostic('gateway.auth_timeout', 'warn', { ...trace, timeoutMs: wsAuthTimeoutMs })
         log('peer engine: gateway authentication timeout')
         try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'ws_keepalive_timeout' }) } catch {}
         client.close(1000, 'authentication timeout')
@@ -1015,10 +1033,14 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       } catch {
         return
       }
+      if (message['type'] === 'challenge' || message['type'] === 'welcome') {
+        trace.connectionId ??= diagnosticId(message['diagnosticConnectionId'])
+      }
       handleControl(message)
     })
     client.on('close', (code, reason) => {
-      log(`peer engine: gateway ws closed (code=${code} reason=${reason || '—'} state=${gatewayState})`)
+      diagnostic('gateway.closed', code === 1000 ? 'info' : 'warn', { ...trace, code, durationMs: clock.now() - started })
+      log(`peer engine: gateway ws closed (code=${code} state=${gatewayState})`)
       if (ws !== client) return
       stopAddressWatch()
       clearAuthDeadline()
@@ -1040,6 +1062,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       }
     })
     client.on('error', (err) => {
+      if (err instanceof WsTimeoutError) {
+        diagnostic(`gateway.${err.kind}`, 'warn', { ...trace, timeoutMs: err.timeoutMs, lastAliveAgoMs: err.lastAliveAgoMs })
+      } else diagnostic('gateway.error', 'warn', trace)
       log(`peer engine: gateway ws error: ${err.message}`)
       try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'ws_handshake_failed' }) } catch {}
     })
@@ -1052,6 +1077,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       ? Math.max(50, Math.round(baseDelay * (0.7 + Math.random() * 0.3)))
       : baseDelay
     wsAttempt += 1
+    traceRetry(delay)
     wsReconnectTimer = clock.setTimeout(() => {
       wsReconnectTimer = null
       if (!stopped) connectWs()
@@ -1101,6 +1127,13 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (type === 'welcome') {
       const status = message['status']
       if (status !== 'authorized' && status !== 'pending' && status !== 'mismatch' && status !== 'paused') return
+      diagnostic(`gateway.${status}`, 'info', activeTrace)
+      if (outage !== undefined) {
+        diagnostic('gateway.recovered', 'info', {
+          ...activeTrace, attempts: outage.attempts, previousConnectionId: outage.previousConnectionId, durationMs: clock.now() - outage.since,
+        })
+        outage = undefined
+      }
       pendingJoinPermit = undefined
       if (!edgeRelayEnabled || gatewayState !== 'authorized' || status !== 'authorized') edgeRelay.reset()
       if (wsClosedAfterOpen) {
@@ -1257,6 +1290,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       return
     }
     if (type === 'denied') {
+      diagnostic('gateway.denied', 'warn', activeTrace)
       clearAuthDeadline()
       // 拒绝在握手前后都可能到达（挂起时被踢 / 入网后被暂停）——必须在
       // authorized 闸之前处理，否则挂在 connecting/pending 的连接会把拒绝
@@ -1278,6 +1312,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           options.relayPool.unmountVirtual(id)
         }
         log(`peer engine: gateway version incompatible (${reason}) — retrying in 5m`)
+        traceRetry(5 * 60_000)
         try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'version_incompatible' }) } catch {}
         if (incompatibleRetryTimer !== null) clock.clearTimeout(incompatibleRetryTimer)
         incompatibleRetryTimer = clock.setTimeout(() => {
@@ -1343,6 +1378,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       return
     }
     if (type === 'paused') {
+      diagnostic('gateway.paused', 'info', activeTrace)
       selfContinuityId = null
       stopAddressWatch()
       edgeRelay.reset()
@@ -1972,8 +2008,12 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         }
       },
       onPathChanged: (peerNodeId, path) => {
-        if (path !== 'ws' && path !== 'udp') return
         const member = members.get(peerNodeId)
+        if (member !== undefined) member.diagnosticPeerId ??= randomUUID()
+        diagnostic(path === 'udp' ? 'path.direct' : path === 'ws' ? 'path.relay' : 'path.none', 'info', {
+          ...activeTrace, peerId: member?.diagnosticPeerId,
+        })
+        if (path !== 'ws' && path !== 'udp') return
         if (member?.state !== 'eligible') return
         if (member.resumePending) {
           member.resumePending = false
@@ -2009,6 +2049,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   }
 
   const resetActiveSession = (): void => {
+    outage = undefined
+    activeTrace = {}
     edgeRelay.reset()
     pendingJoinPermit = undefined
     pauseReason = null

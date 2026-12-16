@@ -74,6 +74,7 @@ test('relay performs device-key authentication, forwards traffic and settles dur
     try { if (!edgeClosed) await edge.close(); }
     finally { await new Promise((resolve) => server.close(resolve)); }
   });
+  const ids = new WeakMap();
   async function dial(admission, identity, purpose) {
     const ticket = authority.issue(admission, relayId, purpose, 'in');
     assert.ok(ticket);
@@ -81,6 +82,8 @@ test('relay performs device-key authentication, forwards traffic and settles dur
     sockets.push(ws);
     const [raw] = await once(ws, 'message');
     const challenge = JSON.parse(raw);
+    assert.match(challenge.diagnosticConnectionId, /^[a-f0-9-]{36}$/);
+    ids.set(ws, challenge.diagnosticConnectionId);
     const proof = signRelayEdgeProof(identity.publicKeyHex, identity.privateKeyHex, challenge.challengeHex, ticket);
     ws.send(JSON.stringify({ type: 'auth', ticket, proof }));
     return ws;
@@ -88,6 +91,7 @@ test('relay performs device-key authentication, forwards traffic and settles dur
   const rx = await dial(receiver, b, 'receive');
   const ready = JSON.parse((await once(rx, 'message'))[0]);
   assert.equal(ready.type, 'ready');
+  assert.equal(ready.diagnosticConnectionId, ids.get(rx));
   const probe = await probeStunNatType({
     primaryHost: '127.0.0.1', primaryPort: ready.stun.primaryPort, networkId: network.id,
     identity: b, generation: ready.generation, timeoutMs: 200,
@@ -102,7 +106,10 @@ test('relay performs device-key authentication, forwards traffic and settles dur
   });
   assert.equal(stale.status, 409);
   const tx = await dial(sender, a, 'send');
-  assert.equal(JSON.parse((await once(tx, 'message'))[0]).type, 'ready');
+  const txReady = JSON.parse((await once(tx, 'message'))[0]);
+  assert.equal(txReady.type, 'ready');
+  assert.equal(txReady.diagnosticConnectionId, ids.get(tx));
+  assert.notEqual(ids.get(tx), ids.get(rx));
   const frame = Buffer.alloc(64);
   frame.writeUInt16BE(0x5a52);
   frame[2] = 1;

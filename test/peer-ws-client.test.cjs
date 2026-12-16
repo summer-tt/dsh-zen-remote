@@ -175,14 +175,16 @@ test('upgrade wait expires and closes a silent HTTP connection', async t => {
   const pending = once(server, 'upgrade');
   const client = dial(t, server, 'ws', 'localhost', { handshakeTimeoutMs: 40 });
   const errors = [], closes = [];
-  client.on('error', error => errors.push(error.message));
+  client.on('error', error => errors.push(error));
   client.on('close', code => closes.push(code));
   const [, socket] = await pending;
   socket.on('end', () => socket.end());
   await delay(120);
   assert.equal(client.state, 'closed');
   assert.deepEqual(closes, [1006]);
-  assert.match(errors[0], /handshake timeout/);
+  assert.match(errors[0].message, /handshake timeout/);
+  assert.equal(errors[0].kind, 'handshake_timeout');
+  assert.equal(errors[0].timeoutMs, 40);
   assert.equal(socket.destroyed, true);
 });
 
@@ -225,7 +227,7 @@ test('keepalive closes a silent server connection after ping/pong timeout', asyn
   });
   const client = dial(t, server, 'ws', 'localhost', { pingIntervalMs: 40, pongTimeoutMs: 60 });
   const errors = [];
-  client.on('error', err => errors.push(err.message));
+  client.on('error', err => errors.push(err));
   const closed = new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('close timeout')), 1000);
     client.once('close', code => { clearTimeout(timer); resolve(code); });
@@ -235,7 +237,10 @@ test('keepalive closes a silent server connection after ping/pong timeout', asyn
   assert.equal(closeCode, 1006);
   assert.equal(client.state, 'closed');
   assert.ok(pings >= 1, `expected at least 1 ping, got ${pings}`);
-  assert.ok(errors.some(msg => /keepalive pong timeout/.test(msg)), `expected keepalive pong timeout error, got ${JSON.stringify(errors)}`);
+  assert.match(errors[0].message, /keepalive pong timeout/);
+  assert.equal(errors[0].kind, 'heartbeat_timeout');
+  assert.equal(errors[0].timeoutMs, 100);
+  assert.ok(errors[0].lastAliveAgoMs > errors[0].timeoutMs);
 });
 
 test('keepalive stays open when server replies with RFC6455 pong or sends data frames', async t => {

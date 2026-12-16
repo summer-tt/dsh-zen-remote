@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { authenticated, closing, diagnostic, trackSocket } from '../diagnostics.js';
 import type { KeyObject } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
@@ -108,6 +109,7 @@ export async function startRelayEdge(options: RelayEdgeOptions) {
       if (time >= conn.expiresAt || !allowed(conn.claims) ||
           (conn.claims.purpose === 'send' && time - conn.lastActivity >= IDLE_SEND_MS)) {
         drop(conn);
+        closing(conn.ws, time >= conn.expiresAt ? 'expired' : !allowed(conn.claims) ? 'authorization-ended' : 'idle');
         conn.ws.close(1008, 'relay authorization ended');
       }
     }
@@ -150,7 +152,10 @@ export async function startRelayEdge(options: RelayEdgeOptions) {
         }
       }
       sweep();
-    })().catch(() => options.onError?.('relay authority heartbeat failed')).finally(() => { heartbeat = undefined; });
+    })().catch(() => {
+      diagnostic('warn', 'relay.authority_unavailable', { role: 'edge' });
+      options.onError?.('relay authority heartbeat failed');
+    }).finally(() => { heartbeat = undefined; });
     return heartbeat;
   };
   const forward = (conn: EdgeSocket, frame: Buffer, expected?: EdgeSocket): void => {
@@ -171,27 +176,39 @@ export async function startRelayEdge(options: RelayEdgeOptions) {
       if (conn.lastActivity - (conn.misses.get(header.dstNodeId) ?? -Infinity) >= 400) {
         if (conn.misses.size >= 64) conn.misses.clear();
         conn.misses.set(header.dstNodeId, conn.lastActivity);
+        diagnostic('warn', 'relay.route_unavailable', {}, conn.ws);
         json(conn.ws, { type: 'relay-miss', nodeId: header.dstNodeId });
       }
       return;
     }
     if (expected !== undefined && dst !== expected) return;
-    if (dst.ws.bufferedAmount > (isData ? MAX_BUFFERED : MAX_BUFFERED * 2)) return;
+    if (dst.ws.bufferedAmount > (isData ? MAX_BUFFERED : MAX_BUFFERED * 2)) {
+      diagnostic('warn', 'relay.backpressure', { target: dst.ws, bufferedBytes: dst.ws.bufferedAmount }, conn.ws);
+      return;
+    }
     const rate = rates[conn.claims.networkId] ?? 0;
     const scope = { networkId: conn.claims.networkId, nodeId: conn.claims.nodeId, peerNodeId: header.dstNodeId };
     try {
       const charge = meter.reserveFrame(conn.claims.networkId, frame.length, isData, conn.claims.direction);
       if (charge === null) {
         const target = dst;
-        if (expected === undefined) meter.deferFrame(conn.claims.networkId, frame.length, isData,
-          () => forward(conn, frame, target));
+        if (expected === undefined && meter.deferFrame(conn.claims.networkId, frame.length, isData,
+          () => forward(conn, frame, target))) return;
+        diagnostic('warn', 'relay.quota_exceeded', { target: dst.ws }, conn.ws);
         return;
       }
       if (isData ? !limiter.tryRelay(scope, frame.length, rate, true)
-        : !limiter.tryRelayControl(scope, frame.length, 64 * 1024)) return;
+        : !limiter.tryRelayControl(scope, frame.length, 64 * 1024)) {
+        diagnostic('warn', 'relay.rate_limited', { target: dst.ws }, conn.ws);
+        return;
+      }
       charge();
-      dst.ws.send(frame, { binary: true });
+      const target = dst.ws;
+      target.send(frame, { binary: true }, err => {
+        if (err) diagnostic('warn', 'relay.send_failed', { target }, conn.ws);
+      });
     } catch {
+      diagnostic('warn', 'relay.send_failed', { target: dst.ws }, conn.ws);
       options.onError?.('relay forwarding or usage journal failed');
     }
   };
@@ -211,11 +228,15 @@ export async function startRelayEdge(options: RelayEdgeOptions) {
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
+      const diagnosticConnectionId = trackSocket(ws, 'edge');
       pending += 1;
       let authenticating = false;
       let released = false;
       const release = () => { if (!released) { pending -= 1; released = true; } };
-      const timer = setTimeout(() => ws.close(1008, 'relay authentication timeout'), 3000);
+      const timer = setTimeout(() => {
+        closing(ws, 'timeout', true);
+        ws.close(1008, 'relay authentication timeout');
+      }, 3000);
       timer.unref();
       const challengeHex = randomBytes(32).toString('hex');
       ws.on('error', () => ws.terminate());
@@ -225,7 +246,7 @@ export async function startRelayEdge(options: RelayEdgeOptions) {
         const conn = sockets.get(ws);
         if (conn !== undefined) drop(conn);
       });
-      json(ws, { type: 'challenge', challengeHex });
+      json(ws, { type: 'challenge', challengeHex, diagnosticConnectionId });
       ws.on('message', (message: RawData, binary: boolean) => {
         if (ws.readyState !== WebSocket.OPEN) return;
         const conn = sockets.get(ws);
@@ -265,11 +286,13 @@ export async function startRelayEdge(options: RelayEdgeOptions) {
           }
           clearTimeout(timer);
           release();
-          json(ws, { type: 'ready', generation: claims.generation, purpose: claims.purpose,
+          authenticated(ws, claims, { purpose: claims.purpose });
+          json(ws, { type: 'ready', diagnosticConnectionId, generation: claims.generation, purpose: claims.purpose,
             ...(claims.purpose === 'receive' && stunPorts !== undefined ? { stun: stunPorts } : {}) });
         })().catch(() => {
           const installed = sockets.get(ws);
           if (installed !== undefined) drop(installed);
+          closing(ws, 'rejected', true);
           ws.close(1008, 'relay authentication rejected');
         });
       });
@@ -305,7 +328,10 @@ export async function startRelayEdge(options: RelayEdgeOptions) {
       stopped = true;
       clearInterval(timer);
       clearInterval(sweeper);
-      for (const ws of wss.clients) ws.terminate();
+      for (const ws of wss.clients) {
+        closing(ws, 'shutdown');
+        ws.terminate();
+      }
       wss.close();
       await stun?.close().catch(() => {});
       try { await meter.close(); }

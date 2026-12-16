@@ -1,10 +1,11 @@
 import { randomBytes } from 'node:crypto'
+import { diagnosticId, type ConnectionDiagnostic } from '../connection-diagnostics.js'
 import http from 'node:http'
 import https from 'node:https'
 import { isHostedFrameBuffer } from '../hosted-pwa/protocol.js'
 import { signRelayEdgeProof } from './crypto.js'
 import { decodeFrameHeader, PeerFrameType } from './wire.js'
-import { WsClient } from './ws-client.js'
+import { WsClient, WsTimeoutError } from './ws-client.js'
 
 type Endpoint = { relayId: string; origin: string; name?: string }
 type Residence = { relayId: string; nodeId: string; generation: number; expiresAt: number }
@@ -139,6 +140,7 @@ export class PeerEdgeRelay {
   readonly #edgeMaxFrameBytes = new Map<string, number>()
 
   constructor(private readonly opts: {
+    diagnostic?: ConnectionDiagnostic
     identity: { nodeId: string; publicKeyHex: string; privateKeyHex: string }
     control: (message: Record<string, unknown>) => void
     receive: (bytes: Buffer) => void
@@ -330,9 +332,14 @@ export class PeerEdgeRelay {
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
     let ws: WsClient
     try { ws = new WsClient(url.href, {}, { handshakeTimeoutMs: 3000, pingIntervalMs: 1000, pongTimeoutMs: 1600, maxPendingBytes: 16 * 1024 * 1024 }) }
-    catch { return null }
+    catch { this.opts.diagnostic?.('edge.error', 'warn'); return null }
     return await new Promise((resolve) => {
-      const timer = setTimeout(() => finish(null), 4500)
+      const started = Date.now()
+      let connectionId: string | undefined
+      const timer = setTimeout(() => {
+        this.opts.diagnostic?.('edge.timeout', 'warn', { connectionId, timeoutMs: 4500 })
+        finish(null)
+      }, 4500)
       timer.unref()
       let ready = false
       const finish = (value: Dialed | null) => {
@@ -340,8 +347,13 @@ export class PeerEdgeRelay {
         if (value === null) ws.close()
         resolve(value)
       }
-      ws.on('error', () => {})
+      ws.on('error', (err) => {
+        if (err instanceof WsTimeoutError) {
+          this.opts.diagnostic?.(`edge.${err.kind}`, 'warn', { connectionId, timeoutMs: err.timeoutMs, lastAliveAgoMs: err.lastAliveAgoMs })
+        } else this.opts.diagnostic?.('edge.error', 'warn', { connectionId })
+      })
       ws.once('close', (code) => {
+        this.opts.diagnostic?.('edge.closed', code === 1000 ? 'info' : 'warn', { connectionId, code, durationMs: Date.now() - started })
         if (!ready) finish(null)
         if (epoch === this.#epoch && this.#receiver?.ws === ws) {
           const now = Date.now()
@@ -385,10 +397,13 @@ export class PeerEdgeRelay {
         try {
           const msg = JSON.parse(data.toString('utf8')) as Record<string, unknown>
           if (!ready && msg['type'] === 'challenge' && typeof msg['challengeHex'] === 'string' && /^[a-f0-9]{64}$/.test(msg['challengeHex'])) {
+            connectionId ??= diagnosticId(msg['diagnosticConnectionId'])
             const { publicKeyHex, privateKeyHex } = this.opts.identity
             ws.send(JSON.stringify({ type: 'auth', ticket, proof: signRelayEdgeProof(publicKeyHex, privateKeyHex, msg['challengeHex'], ticket) }))
           } else if (!ready && msg['type'] === 'ready' && msg['purpose'] === role && typeof msg['generation'] === 'number') {
             ready = true
+            connectionId ??= diagnosticId(msg['diagnosticConnectionId'])
+            this.opts.diagnostic?.(`edge.${role}_ready`, 'info', { connectionId, durationMs: Date.now() - started })
             const rawMax = msg['maxFrameBytes']
             const maxFrameBytes = typeof rawMax === 'number' && Number.isInteger(rawMax) && rawMax >= 1200 ? rawMax : 1200
             this.#edgeMaxFrameBytes.set(ep.relayId, maxFrameBytes)

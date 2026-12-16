@@ -195,8 +195,10 @@ test('client activation reconnects existing browser streams after the intercepto
   const existing = await Promise.all(windows.map(follow))
   const reopened = []
   const reconnected = []
-  gateway.reconnectBrowserStreams = function () {
+  gateway.reconnectBrowserStreams = function (context) {
     assert.equal(this, gateway)
+    assert.match(context.operationId, /^[0-9a-f-]{36}$/)
+    assert.deepEqual(context, { source: 'dsh-zen-remote', reason: 'interceptor-installed', operationId: context.operationId })
     reconnected.push(this.streamCalls.at(-1)?.endpoint)
     for (const control of windows) {
       control.abort()

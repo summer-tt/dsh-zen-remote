@@ -107,6 +107,8 @@ import { createPluginLoopback } from './plugin-loopback.js'
 import { createPluginTunnel } from './plugin-tunnel.js'
 import { resolveUpstreamTokenUrl } from './upstream-token.js'
 import { createLogRing, createPluginLog } from './log-ring.js'
+import { randomUUID as diagnosticUUID } from 'node:crypto'
+import { createConnectionDiagnostic, reconnectContext } from './connection-diagnostics.js'
 import { DEFAULT_MAX_UPLOAD_BYTES } from './upload-limits.js'
 import { applyUnshadowedRowKeys, clearUnshadowedRowKeys, writeCliConfig } from './cli/config-writer.js'
 import { acquireCliIpcServer } from './cli/ipc-server.js'
@@ -718,6 +720,9 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   }
   const ring = createLogRing(undefined, getLevel)
   const pluginLog = createPluginLog(ring, ctx.logger as Parameters<typeof createPluginLog>[1], getLevel)
+  const diagnostic = createConnectionDiagnostic(ctx.logger, process, getLevel)
+  diagnostic('plugin.started', 'info')
+  ctx.effect(() => () => { diagnostic('plugin.stopped', 'info') }, 'dsh-zen-remote: connection diagnostics')
   const logWarn = pluginLog.warn
   const logInfo = pluginLog.info
   // T3 routes per-request noise through this channel.
@@ -2290,6 +2295,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           try {
             const peerIdentity = ensurePeerIdentity(clientStateFile)
             const engine = createPeerEngine({
+          diagnostic,
           stateFile: clientStateFile,
           identity: peerIdentity,
           relayPool,
@@ -2659,7 +2665,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         // A window can have opened local-only streams while the row was absent.
         // A fresh browser carrier reopens them through the verified interceptor.
         const reconnect: unknown = Reflect.get(raw, 'reconnectBrowserStreams')
-        if (typeof reconnect === 'function') Reflect.apply(reconnect, raw, [])
+        if (typeof reconnect === 'function') {
+          const operationId = diagnosticUUID()
+          diagnostic('gateway.reconnect_requested', 'info', { operationId })
+          Reflect.apply(reconnect, raw, [{ ...reconnectContext, operationId }])
+        }
       }).catch((error: unknown) => {
         logWarn('dsh-zen-remote could not reconnect browser streams: %s', message(error))
       })

@@ -580,7 +580,16 @@ async function setupPair(gw, { mode = 'key', maxPeers, runtimeA, runtimeB } = {}
 
 // ---------------------------------------------------------------- 测试
 
+function diagnostics(t) {
+  const rows = [];
+  t.mock.method(console, 'log', line => {
+    if (typeof line === 'string' && line.startsWith('{')) rows.push(JSON.parse(line));
+  });
+  return rows;
+}
+
 test('control reconnect preserves authenticated runtime only within grace; pause and legacy bypass it', async (t) => {
+  const rows = diagnostics(t);
   const gw = await startGateway({ reconnectGraceMs: 1400 });
   t.after(() => gw.close());
   const runtimeA = 'ab'.repeat(16);
@@ -588,9 +597,11 @@ test('control reconnect preserves authenticated runtime only within grace; pause
   const { net, a, wsA, wsB, welcomeA } = await setupPair(gw, { runtimeA, runtimeB });
   const reconnect = async (runtimeId) => {
     const ws = await wsOpen(gw.base);
-    await authNode(ws, a, { networkId: net.id, reconnect: true, pauseHold: true, runtimeId });
+    const challenge = await authNode(ws, a, { networkId: net.id, reconnect: true, pauseHold: true, runtimeId });
     const welcome = await wsJson(ws);
     assert.equal(welcome.status, 'authorized');
+    assert.match(challenge.diagnosticConnectionId, /^[a-f0-9-]{36}$/);
+    assert.equal(welcome.diagnosticConnectionId, challenge.diagnosticConnectionId);
     return { ws, welcome };
   };
   assert.match(welcomeA.continuityId, /^[a-f0-9]{32}$/);
@@ -598,6 +609,9 @@ test('control reconnect preserves authenticated runtime only within grace; pause
   await wsClosed(wsA);
   await wsSilence(wsB);
   const same = await reconnect(runtimeA);
+  assert.notEqual(same.welcome.diagnosticConnectionId, welcomeA.diagnosticConnectionId);
+  assert.ok(rows.some(row => row.event === 'peer.reconnect_grace_recovered' &&
+    row.connectionId === same.welcome.diagnosticConnectionId && row.previousConnectionId === welcomeA.diagnosticConnectionId));
   assert.equal(same.welcome.continuityId, welcomeA.continuityId);
   assert.notEqual(same.welcome.connSeq, welcomeA.connSeq);
   assert.equal((await wsJson(wsB)).type, 'peer-joined');
@@ -625,6 +639,8 @@ test('control reconnect preserves authenticated runtime only within grace; pause
   assert.deepEqual(await wsJson(wsB, { timeoutMs: 2500 }), { type: 'peer-left', nodeId: a.nodeId, reason: 'offline' });
 
   const fresh = await reconnect('ef'.repeat(16));
+  assert.ok(rows.some(row => row.event === 'peer.reconnect_grace_expired' && row.connectionId === different.welcome.diagnosticConnectionId));
+  for (const secret of [runtimeA, a.publicKeyHex, welcomeA.continuityId, net.id]) assert.ok(!JSON.stringify(rows).includes(secret));
   assert.notEqual(fresh.welcome.continuityId, different.welcome.continuityId);
   assert.equal((await wsJson(wsB)).type, 'peer-joined');
   assert.equal((await wsJson(wsB)).type, 'punch-coordinate');
@@ -3375,7 +3391,8 @@ describe('GC-3 用户组限速与月度中转配额', () => {
 });
 
 describe('T1：WS 控制面双向保活与 connSeq 代次分发', () => {
-  test('PeerWsHub 心跳超时主动 terminate 不回 pong 的半开客户端并广播 peer-left，正常客户端保持在线', async () => {
+  test('PeerWsHub 心跳超时主动 terminate 不回 pong 的半开客户端并广播 peer-left，正常客户端保持在线', async (t) => {
+    const rows = diagnostics(t);
     const gw = await startGateway({ pingIntervalMs: 40, pongTimeoutMs: 60 });
     try {
       const net = await createNetwork(gw, { mode: 'key', maxPeers: 4 });
@@ -3417,6 +3434,8 @@ describe('T1：WS 控制面双向保活与 connSeq 代次分发', () => {
 
       // 等待超时：网关应强拆 rawB 并向 wsA 广播 peer-left；wsA 仍在线
       await rawB.waitClosed({ timeoutMs: 1000 });
+      assert.ok(rows.some(row => row.event === 'peer.heartbeat_timeout' && row.connectionId === chB.diagnosticConnectionId &&
+        row.lastAliveAgoMs > row.pingIntervalMs + row.pongTimeoutMs));
       const leftAtA = await wsJson(wsA, { timeoutMs: 1000 });
       assert.deepEqual(leftAtA, { type: 'peer-left', nodeId: b.nodeId, reason: 'offline' });
       assert.equal(wsA.readyState, WebSocket.OPEN);

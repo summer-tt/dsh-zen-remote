@@ -13,6 +13,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { resolveGatewayConfig } from './config.js';
+import { diagnostic, startHealthMonitor } from './diagnostics.js';
 import type { GatewayConfig } from './config.js';
 import { OwnerPermits, type VerifyJoinPermit } from './peer-hub/owner-permits.js';
 import { loadRelayAuthority } from './peer-hub/relay-authority.js';
@@ -519,12 +520,14 @@ export async function main(env: NodeJS.ProcessEnv = process.env, argv: readonly 
       ...(cert !== undefined && key !== undefined ? { tls: { cert: fs.readFileSync(cert), key: fs.readFileSync(key) } } : {}),
       onError: (message) => console.warn(`[relay edge] ${message}`),
     });
+    const stopHealth = startHealthMonitor('edge', readPackageVersion(resolveAppRootPackagePath(import.meta.url)));
     const rawDrainWait = Number(env['ZR_EDGE_DRAIN_WAIT_MS'] ?? 2000);
     const drainWaitMs = Number.isFinite(rawDrainWait) ? Math.max(0, Math.min(5000, Math.trunc(rawDrainWait))) : 2000;
     let stopping = false;
     const shutdown = async () => {
       if (stopping) return;
       stopping = true;
+      stopHealth('shutdown');
       let exitCode = 0;
       try {
         await edge.drain();
@@ -532,7 +535,9 @@ export async function main(env: NodeJS.ProcessEnv = process.env, argv: readonly 
           await new Promise((resolve) => setTimeout(resolve, drainWaitMs));
         }
         await edge.close();
+        diagnostic('info', 'gateway.stopped', { role: 'edge' });
       } catch {
+        diagnostic('error', 'gateway.fatal', { role: 'edge', reason: 'shutdown-failed' });
         console.error('[relay edge] failed to close cleanly');
         exitCode = 1;
       } finally {
@@ -571,19 +576,26 @@ export async function main(env: NodeJS.ProcessEnv = process.env, argv: readonly 
   const activeSource: 'hot-update' | 'base' =
     env['ZR_GATEWAY_ACTIVE_SOURCE'] === 'hot-update' ? 'hot-update' : 'base';
   const gw = await startGateway(config, { supervisorManaged, activeSource });
+  const currentVersion = readPackageVersion(resolveAppRootPackagePath(import.meta.url));
+  const stopHealth = startHealthMonitor('primary', currentVersion, gw.hub.diagnosticTiming());
 
   let shuttingDown = false;
   let scheduler: IdleAutoUpdateScheduler | null = null;
   const shutdown = (signal: string, exitCode = 0): void => {
     if (shuttingDown) return;
     shuttingDown = true;
+    stopHealth(signal);
     scheduler?.stop();
     console.log(`[gateway] received ${signal}, shutting down`);
     void gw
       .close()
-      .then(() => process.exit(exitCode))
-      .catch((err: unknown) => {
-        console.error('[gateway] shutdown failed:', err);
+      .then(() => {
+        diagnostic('info', 'gateway.stopped', { role: 'primary', reason: signal });
+        process.exit(exitCode);
+      })
+      .catch(() => {
+        diagnostic('error', 'gateway.fatal', { role: 'primary', reason: 'shutdown-failed' });
+        console.error('[gateway] shutdown failed');
         process.exit(1);
       });
   };
@@ -604,7 +616,6 @@ export async function main(env: NodeJS.ProcessEnv = process.env, argv: readonly 
     }
   });
 
-  const currentVersion = readPackageVersion(resolveAppRootPackagePath(import.meta.url));
   if (typeof process.send === 'function') {
     process.send({ type: 'zr-gateway-ready', version: currentVersion });
   }
@@ -626,20 +637,20 @@ export async function main(env: NodeJS.ProcessEnv = process.env, argv: readonly 
 // 直接执行 dist/main.js 时启动；被测试/其他模块 import 时不做任何事
 const entry = process.argv[1] !== undefined ? pathToFileURL(path.resolve(process.argv[1])).href : '';
 if (entry === import.meta.url) {
-  const logFatal = (event: string, err: unknown): void => {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error(JSON.stringify({ ts: new Date().toISOString(), level: 'fatal', event, message }));
+  const logFatal = (event: string): void => {
+    diagnostic('error', 'gateway.fatal', { role: process.argv.includes('--relay-edge') ? 'edge' : 'primary', reason: event });
+    console.error(JSON.stringify({ ts: new Date().toISOString(), level: 'fatal', event }));
   };
-  process.on('uncaughtException', (err) => {
-    logFatal('uncaught_exception', err);
+  process.on('uncaughtException', () => {
+    logFatal('uncaught_exception');
     process.exit(1);
   });
-  process.on('unhandledRejection', (reason) => {
-    logFatal('unhandled_rejection', reason);
+  process.on('unhandledRejection', () => {
+    logFatal('unhandled_rejection');
     process.exit(1);
   });
-  main().catch((err: unknown) => {
-    logFatal('main_failed', err);
+  main().catch(() => {
+    logFatal('main_failed');
     process.exit(1);
   });
 }
