@@ -211,6 +211,8 @@ interface ConnState {
   pingTimer: NodeJS.Timeout | null;
   pongTimer: NodeJS.Timeout | null;
   state: 'hanging' | 'authorized' | 'paused' | 'closed';
+  /** Preserve the initial admission result even if the connection changes state. */
+  readonly initialStatus?: string;
   networkId: string;
   nodeId: string;
   ownerId: string;
@@ -822,7 +824,7 @@ export class PeerWsHub {
             if (state !== null && !isAborted()) {
               phase = 'authed';
               conn = state;
-              authenticated(ws, state, { status: state.state });
+              authenticated(ws, state, { status: state.initialStatus ?? state.state });
             } else if (phase === 'authenticating') {
               phase = 'closed';
             }
@@ -1393,6 +1395,7 @@ export class PeerWsHub {
       pingTimer: null,
       pongTimer: null,
       state: 'hanging',
+      initialStatus: member.status,
       networkId,
       nodeId,
       ownerId: network.ownerId,

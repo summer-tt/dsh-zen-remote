@@ -79,7 +79,7 @@ export function createDiagnostics(level: string | undefined, write: (line: strin
       if (fields.reason) row.reason = reasons.has(fields.reason) ? fields.reason : 'other';
       if (fields.errorCode !== undefined) row.errorCode = typeof fields.errorCode === 'string' && codes.has(fields.errorCode) ? fields.errorCode : 'other';
       if (fields.path && ['lan', 'p2p', 'relay', 'blocked', 'removed'].includes(fields.path)) row.path = fields.path;
-      if (fields.status && ['authorized', 'pending', 'paused', 'waiting', 'hanging'].includes(fields.status)) row.status = fields.status;
+      if (fields.status && ['authorized', 'pending', 'mismatch', 'paused', 'waiting', 'hanging'].includes(fields.status)) row.status = fields.status;
       if (fields.purpose === 'send' || fields.purpose === 'receive') row.purpose = fields.purpose;
       if (typeof fields.version === 'string' && /^\d+\.\d+\.\d+(?:[-+][\w.-]{1,40})?$/.test(fields.version)) row.version = fields.version;
       write(JSON.stringify(row));

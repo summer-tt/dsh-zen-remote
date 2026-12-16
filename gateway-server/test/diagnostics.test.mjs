@@ -61,6 +61,13 @@ test('diagnostics redact untrusted values and report suppression without seriali
   assert.equal(rows[11].errorCode, 'ECONNRESET');
 });
 
+test('admission diagnostics distinguish pending from identity mismatch and omit unknown statuses', () => {
+  const rows = [];
+  const log = createDiagnostics('info', line => rows.push(JSON.parse(line)));
+  for (const status of ['pending', 'mismatch', 'SENSITIVE']) log('info', 'peer.authenticated', { status });
+  assert.deepEqual(rows.map(row => row.status), ['pending', 'mismatch', undefined]);
+});
+
 test('socket lifecycle correlates close with authentication without recording credentials or arbitrary text', t => {
   const rows = [];
   t.mock.method(console, 'log', line => rows.push(JSON.parse(line)));

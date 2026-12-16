@@ -1,0 +1,26 @@
+declare const levels: {
+    debug: number;
+    info: number;
+    warn: number;
+    error: number;
+    off: number;
+};
+type Level = Exclude<keyof typeof levels, 'off'>;
+type Event = 'plugin.started' | 'plugin.stopped' | `${'gateway' | 'edge'}.${'handshake_timeout' | 'heartbeat_timeout'}` | `gateway.${'reconnect_requested' | 'opening' | 'error' | 'closed' | 'auth_timeout' | 'denied' | 'replaced' | 'retry' | 'recovered' | 'authorized' | 'pending' | 'paused' | 'mismatch'}` | `path.${'direct' | 'relay' | 'none'}` | `edge.${'send_ready' | 'receive_ready' | 'closed' | 'error' | 'timeout'}`;
+declare const numericFields: readonly ["code", "attempt", "attempts", "delayMs", "timeoutMs", "durationMs", "lastAliveAgoMs"];
+type Fields = Partial<Record<typeof numericFields[number], number>> & {
+    connectionId?: string;
+    previousConnectionId?: string;
+    operationId?: string;
+    peerId?: string;
+};
+export type ConnectionDiagnostic = (event: Event, level: Level, fields?: Fields) => void;
+export declare function diagnosticId(value: unknown): string | undefined;
+export declare const reconnectContext: {
+    readonly source: "dsh-zen-remote";
+    readonly reason: "interceptor-installed";
+};
+/** One instance per plugin activation. Never pass wire messages, close reasons or errors to a sink. */
+export declare function createConnectionDiagnostic(logger: Partial<Record<Level, (message: string) => void>> | undefined, runtime?: Pick<NodeJS.Process, 'env' | 'send' | 'stderr' | 'pid'>, liveLevel?: () => 'debug' | 'info' | 'warn'): ConnectionDiagnostic;
+export {};
+//# sourceMappingURL=connection-diagnostics.d.ts.map

@@ -722,7 +722,6 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   const pluginLog = createPluginLog(ring, ctx.logger as Parameters<typeof createPluginLog>[1], getLevel)
   const diagnostic = createConnectionDiagnostic(ctx.logger, process, getLevel)
   diagnostic('plugin.started', 'info')
-  ctx.effect(() => () => { diagnostic('plugin.stopped', 'info') }, 'dsh-zen-remote: connection diagnostics')
   const logWarn = pluginLog.warn
   const logInfo = pluginLog.info
   // T3 routes per-request noise through this channel.
@@ -3156,6 +3155,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       cliIpc.release()
       watcher.stop()
       for (const child of cliManagedChildren) child.stop()
+      diagnostic('plugin.stopped', 'info')
     }
   }, 'dsh-zen-remote: restart watcher')
   // The upload route carries the T17 admission wall too: webServer routes

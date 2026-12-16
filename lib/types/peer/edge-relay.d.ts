@@ -1,3 +1,4 @@
+import { type ConnectionDiagnostic } from '../connection-diagnostics.js';
 type EdgeObservation = {
     origin: string;
     generation: number;
@@ -19,6 +20,7 @@ export declare class PeerEdgeRelay {
     #private;
     private readonly opts;
     constructor(opts: {
+        diagnostic?: ConnectionDiagnostic;
         identity: {
             nodeId: string;
             publicKeyHex: string;

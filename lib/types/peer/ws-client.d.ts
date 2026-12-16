@@ -15,6 +15,12 @@
  */
 import { EventEmitter } from 'node:events';
 export type WsClientState = 'connecting' | 'open' | 'closed';
+export declare class WsTimeoutError extends Error {
+    readonly kind: 'handshake_timeout' | 'heartbeat_timeout';
+    readonly timeoutMs: number;
+    readonly lastAliveAgoMs?: number | undefined;
+    constructor(kind: 'handshake_timeout' | 'heartbeat_timeout', timeoutMs: number, lastAliveAgoMs?: number | undefined);
+}
 export interface WsClientEvents {
     open: [];
     message: [data: Buffer, isBinary: boolean];

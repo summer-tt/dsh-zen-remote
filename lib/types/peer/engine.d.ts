@@ -31,6 +31,7 @@ import type { PeerVersionSyncEvaluation } from './version-sync.js';
 import type { PeerRevokedNotice } from '../state-store.js';
 import type { RelayPool } from '../relay-pool.js';
 import type { AgentSessionPeer, AgentSessionPeerRequest } from '../agent-sessions-rpc.js';
+import { type ConnectionDiagnostic } from '../connection-diagnostics.js';
 import type { RelayEdgeProbe } from './edge-relay.js';
 import { type HostedPwaGuidance } from '../hosted-pwa/guidance.js';
 export type PeerGatewayState = 'unconfigured' | 'connecting' | 'pending-approval' | 'authorized' | 'mismatch' | 'paused' | 'revoked' | 'replaced' | 'incompatible' | 'offline';
@@ -82,6 +83,7 @@ export interface PeerEnginePunchTimings {
     enableIpv6?: boolean;
 }
 export interface PeerEngineOptions {
+    diagnostic?: ConnectionDiagnostic;
     stateFile: string;
     identity: Pick<PeerIdentityKeyPair, 'publicKeyHex' | 'privateKeyHex' | 'nodeId'>;
     relayPool: RelayPool;
