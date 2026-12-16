@@ -36,7 +36,7 @@ const wiring = wrapped.replace(entry, 'module.exports = { ...__localRequire("./c
 async function bench(t, {
   legacy = false, permissionOptions = [], defaultPreset, noWorkspace = false, oldHost = false, secondary = false,
   nativeDesktopUi = false, desktop = true, preference, legacyLastHost = HOST, hostsGate, skipOpen = false,
-  remoteWorkspaces = async () => [], localInput, remote, catalogRequests = [],
+  remoteWorkspaces = async () => [], localInput, remote, catalogRequests = [], locale,
 } = {}) {
   const posts = []
   const lookups = []
@@ -86,6 +86,7 @@ async function bench(t, {
     get: name => name === 'conversation' ? { input: { for: () => ({ state: localInput }) } } : undefined,
   }
   const ctx = {
+    locale,
     sessions: {
       list,
       scope: id => localInput && id === localScope.key ? localScope : undefined,
@@ -219,6 +220,57 @@ test('desktop draft can select a workspace when its merged inventory has no rows
   actions.onSelectWorkspace(view.getSnapshot().workspaces[0].workspaceId, target())
   assert.equal(target().workspaceId, WORKSPACE)
   assert.equal(target().hostId, OTHER)
+})
+
+test('local rows and remote catalog fallback use the same localized workspace label', async t => {
+  const locale = { bind: () => () => '默认工作区', subscribe: () => () => {} }
+  const remote = { workspaceId: WORKSPACE, label: 'default-workspace', path: '/remote/default-workspace' }
+  const b = await bench(t, { locale, nativeDesktopUi: true, remoteWorkspaces: async () => [remote] })
+  assert.equal(b.view.getSnapshot().workspaces[0].label, '默认工作区')
+  assert.equal(remote.label, 'default-workspace')
+  const web = await bench(t, { locale, desktop: false })
+  web.seed([{ workspaceId: 'mine', title: 'default-workspace', path: '/local/default-workspace' }])
+  web.actions.onSelectHost('local')
+  const [local] = web.view.getSnapshot().workspaces
+  assert.equal(local.label, '默认工作区')
+  assert.equal(local.path, '/local/default-workspace')
+  assert.equal(local.workspaceId, 'mine')
+})
+
+test('workspace labels follow the Core locale across host prefixes, renames and live language changes', async t => {
+  const name = observable('默认工作区')
+  const locale = {
+    bind: ns => key => {
+      assert.equal(ns, 'common')
+      assert.equal(key, 'workspace.defaultName')
+      return name.getSnapshot()
+    },
+    subscribe: name.subscribe,
+  }
+  const b = await bench(t, { locale, secondary: true })
+  const here = `zr~${HOST}~${WORKSPACE}`
+  const row = { workspaceId: here, title: `${HOST} · default-workspace`, originalTitle: 'default-workspace' }
+  b.seed([row, { workspaceId: `zr~${HOST}~other`, title: 'default-workspace-2' }])
+  b.cancel()
+  b.setMain(ID)
+  const check = expected => {
+    let menu
+    b.renderTarget(ID, options => { menu = options; return null }, () => assert.fail('expected remote workspace menu'))
+    const { target, workspaces } = b.view.getSnapshot()
+    const selected = workspaces.find(workspace => workspace.workspaceId === target.workspaceId)
+    assert.equal(selected.label, expected)
+    assert.equal(menu.workspaceTitle(here, row.title), selected.label)
+    assert.equal(selected.displayId, here)
+  }
+  check('默认工作区')
+  assert.equal(b.view.getSnapshot().workspaces[1].label, 'default-workspace-2')
+  name.set('Default workspace')
+  check('Default workspace')
+  b.seed([{ workspaceId: here, title: row.title }])
+  check('Default workspace')
+  b.seed([{ ...row, originalTitle: 'My project' }])
+  check('My project')
+  assert.equal(row.originalTitle, 'default-workspace')
 })
 
 test('second window remote hero scopes the native workspace menu without changing the original draft', async t => {

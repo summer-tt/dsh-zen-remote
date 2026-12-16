@@ -1,3 +1,4 @@
+import { workspaceDisplayTitle } from '@deepseek-ai/dsh-api-workspace-controller/default-workspace'
 import { updateDraftFileReferences } from './new-conversation/completion.ts'
 import { createElement, type ComponentType } from 'react'
 import { mainSessionIdOf, type ClientContext, type SessionId } from './compat/types.ts'
@@ -457,6 +458,11 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       if (workspaces.some(row => row.workspaceId === added.workspaceId)) addedWorkspace = undefined
       else workspaces.push({ workspaceId: added.workspaceId, label: added.label })
     }
+    // Translate after resolving all sources, including the temporary creation row.
+    // Keep raw titles in the catalogs so a locale change can re-render the draft.
+    const defaultName = ctx.locale?.bind('common')('workspace.defaultName')
+    const displayWorkspaces = !defaultName || defaultName === 'workspace.defaultName' ? workspaces
+      : workspaces.map(row => ({ ...row, label: workspaceDisplayTitle(row.label, defaultName) }))
     const pickerNode = picker === undefined ? createElement('select', {
       'aria-label': words.ariaOpenModelPicker,
       ref: (node: HTMLSelectElement | null) => { nativePicker = node },
@@ -512,7 +518,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       ...(row.description === undefined ? {} : { description: row.description }),
     }))
     return { target: state, directory: roster, directoryError: roster.phase === 'error' ? roster.message : undefined,
-      workspaces, canAddRemoteWorkspace: host?.state === 'online' && host.supportsWorkspaceAdd === true, presets, agentPreset: preset,
+      workspaces: displayWorkspaces, canAddRemoteWorkspace: host?.state === 'online' && host.supportsWorkspaceAdd === true, presets, agentPreset: preset,
       ...drafts.readRecord(state.hostId, state.workspaceId), selection: model(), modelPicker: pickerNode,
       copy: { ...words, hostOffline },
       mainSessionId: mainSession(), images, completionSessions: completionCache.rows,
@@ -1235,6 +1241,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     })
   })
   ctx.effect(() => {
+    const stopLocale = ctx.locale?.subscribe(publish)
     const stopTarget = target.state.subscribe(targetChanged)
     const catalogChanged = () => {
       observeLocalCreation()
@@ -1267,6 +1274,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       fileCandidatesScope.abort()
       window.clearInterval(interval)
       localInput?.stop()
+      stopLocale?.()
       stopTarget(); stopSessions(); stopWorkspaces(); stopMain?.(); stopPanel(); stopDirectory(); target.dispose(); draftImages.dispose()
     }
   })

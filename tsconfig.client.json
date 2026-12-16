@@ -39,6 +39,9 @@
       "@deepseek-ai/dsh-api-workspace-controller/client": [
         "./node_modules/@deepseek-ai/dsh-api-workspace-controller/lib/types/client/index.d.ts"
       ],
+      "@deepseek-ai/dsh-api-workspace-controller/default-workspace": [
+        "./node_modules/@deepseek-ai/dsh-api-workspace-controller/lib/types/default-workspace.d.ts"
+      ],
       "@deepseek-ai/dsh-client-connection/client": [
         "./node_modules/@deepseek-ai/dsh-client-connection/lib/types/client/index.d.ts"
       ],

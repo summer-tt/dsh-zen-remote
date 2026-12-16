@@ -42,9 +42,18 @@ async function collectSources(dir, { rel = '' } = {}) {
 }
 
 const sources = await collectSources(buildDir)
+// Core exports this pure helper for bundling, not as a browser loader module.
+const workspaceHelper = '@deepseek-ai/dsh-api-workspace-controller/default-workspace'
+const helperSource = await readFile(new URL(import.meta.resolve(workspaceHelper)), 'utf8')
+const helper = ts.transpileModule(helperSource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, removeComments: true },
+}).outputText
+if (/\brequire\(/u.test(helper)) throw new Error('Core workspace helper must remain self-contained')
+sources.set('core/default-workspace.js', helper)
 
-const REQUIRE_RE = /require\("(\.[^"]+\.js)"\)/g
+const REQUIRE_RE = new RegExp(`require\\("(\\.[^"]+\\.js|${workspaceHelper})"\\)`, 'g')
 const resolveChild = (parent, rel) => {
+  if (rel === workspaceHelper) return 'core/default-workspace.js'
   const joined = posix.join(posix.dirname(parent), rel)
   return joined === '.' ? '' : joined
 }
