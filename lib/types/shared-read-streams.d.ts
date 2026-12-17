@@ -14,6 +14,6 @@ export declare class SharedReadStreams {
     private readonly recordFailure;
     private readonly clients;
     constructor(clock: RelayClock, recordFailure: (endpoint: SharedReadEndpoint, code: string, info?: ReturnType<typeof streamFailureInfo>) => void);
-    open(client: RelayClient, endpoint: SharedReadEndpoint, signal: AbortSignal): AsyncGenerator<SharedReadFrame>;
+    open(client: RelayClient, endpoint: SharedReadEndpoint, signal: AbortSignal, onRetry?: () => void): AsyncGenerator<SharedReadFrame>;
 }
 //# sourceMappingURL=shared-read-streams.d.ts.map

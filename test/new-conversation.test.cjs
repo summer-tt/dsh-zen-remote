@@ -580,8 +580,11 @@ for (const mode of ['single relay', 'relay pool']) {
       admit: () => ({}), getPool: () => pool, getRecentHost: () => 'local', saveRecentHost: async () => {},
       onRemoteCreated: id => handle.nudgeSummarySync([id]),
     }))
-    localGate.push(READY)
-    assert.deepEqual(await readSome(iterator, 1), [READY])
+    // This case exercises the legacy per-row add path. Negotiated windows
+    // receive a whole snapshot and protect pending creates via changedSessionIds.
+    const ready = { type: 'ready', host: READY.host }
+    localGate.push(ready)
+    assert.deepEqual(await readSome(iterator, 1), [ready])
     relay.transition('online')
     assert.equal((await readSome(iterator, 1))[0].event, 'llm/adapters-updated')
     // The shared status/summary snapshot predates the new conversation.

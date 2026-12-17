@@ -336,6 +336,10 @@ A desktop client has no DSH login cookie, and the relay deliberately does not fo
 
 When Zen Remote reloads on the same gateway, connected windows continue to receive local updates during the gap. Once the new instance takes over, each old `workspace/follow` and `session/control` stream ends after delivering its opening snapshot. DSH then resubscribes automatically. Streams opened by older versions lack this recovery mechanism. If workspaces are still missing after the first upgrade, reopen the window.
 
+In a multi-Host pool, each window has up to three seconds after `$events` reports `ready` to confirm `relaySnapshotVersion: 1` with its own `clientId` through `session/list`. Confirmation enables one roster snapshot per Host. Windows without an ID use individual events immediately. Unconfirmed windows fall back to individual events after the deadline. A late confirmation still switches that window to snapshots and cancels queued roster additions. With `relaySyncVersion: 1`, a Host revocation removes the entire roster in Core. Draft cleanup and other observers still receive individual `api-session/removed` events with `relayRevision`.
+
+The first local `workspace/follow` baseline lists online Hosts still awaiting workspace data in `value.deferredRelayServers`. After sending the merged order and archive sets, Zen Remote updates `deferredRelayServers` on the `pinned` frame. An empty array ends the wait. Empty workspaces count as complete. A disconnection, revocation, removal or read failure releases that Host immediately, even if the transport retries later.
+
 DSH ignores removed workspace IDs for the lifetime of the window. When unmounting a remote Host emits `remove` frames, Zen Remote increments that Host’s workspace epoch. Its virtual workspace IDs change from `zr~<serverId>~<workspaceId>` to `zr~<serverId>~#<epoch>~<workspaceId>`. All windows on the same gateway share the epoch. Temporary disconnections preserve it. Session IDs and workspace membership on the remote Host stay unchanged.
 
 **Negotiated transport compression, in-memory history cache, and background prewarm**:

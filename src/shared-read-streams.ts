@@ -20,6 +20,7 @@ export interface SharedReadFrame {
 
 interface Subscriber {
   waitingForBaseline: boolean
+  onRetry?: () => void
   offer(frame: SharedReadFrame): void
   clear(): void
   close(error?: Error): void
@@ -52,7 +53,7 @@ export class SharedReadStreams {
     private readonly recordFailure: (endpoint: SharedReadEndpoint, code: string, info?: ReturnType<typeof streamFailureInfo>) => void,
   ) {}
 
-  async *open(client: RelayClient, endpoint: SharedReadEndpoint, signal: AbortSignal): AsyncGenerator<SharedReadFrame> {
+  async *open(client: RelayClient, endpoint: SharedReadEndpoint, signal: AbortSignal, onRetry?: () => void): AsyncGenerator<SharedReadFrame> {
     if (signal.aborted) return
     const [namespace, method] = endpoint.split('/') as [string, string]
     const identity = client.authenticatedCredentialsIdentity
@@ -158,6 +159,9 @@ export class SharedReadStreams {
           else if (!authorized()) retire()
           else if (attempt.rotating) start()
           else {
+            // The retry is internal. Let each waiting window finish its
+            // initial restore without waiting through transport backoff.
+            for (const member of owner.subscribers) member.onRetry?.()
             const delay = owner.retryDelay
             owner.retryDelay = Math.min(delay * 2, MAX_RETRY_MS)
             schedule('retry', retryDelayMs ?? delay, start)
@@ -171,6 +175,7 @@ export class SharedReadStreams {
     let failure: Error | undefined
     const subscriber: Subscriber = {
       waitingForBaseline: owner.attempt?.served === true,
+      ...(onRetry && { onRetry }),
       offer: frame => {
         if (queued.length >= MAX_QUEUED_FRAMES) {
           subscriber.clear()
@@ -204,6 +209,7 @@ export class SharedReadStreams {
       })
     }
     owner.subscribers.add(subscriber)
+    if (owner.timerKind === 'retry') onRetry?.()
     signal.addEventListener('abort', abort, { once: true })
     if (subscriber.waitingForBaseline) schedule('join', JOIN_DELAY_MS, () => {
       const prior = owner.attempt

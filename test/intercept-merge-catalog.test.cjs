@@ -1549,7 +1549,7 @@ test('reconnect refreshes the renamed session by ID without replaying the roster
   await iterator.return?.(undefined)
 })
 
-test('pooled reconnect refreshes a title only for the owning Host and session ID', async () => {
+test('legacy pooled reconnect refreshes a title only for the owning Host and session ID', async () => {
   const first = offlineRelayWithRows()
   const second = offlineRelayWithRows()
   const entries = [
@@ -1570,7 +1570,7 @@ test('pooled reconnect refreshes a title only for the owning Host and session ID
   const events = await gateway.wireTap('$events', { args: {} }, undefined, gateway.operatorPeer(), controller.signal, { signal: controller.signal })
   const iterator = events[Symbol.asyncIterator]()
   try {
-    localGate.push(READY)
+    localGate.push({ type: 'ready', host: READY.host })
     await readSome(iterator, 1)
     first.transition('online')
     await readSome(iterator, 2)

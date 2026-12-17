@@ -2835,13 +2835,26 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
   let localSeen = false
   let localBaselineFrame: unknown = undefined
   let localLists = { orderIds: [], archivedIds: [], pinnedIds: [] } as { orderIds: string[]; archivedIds: string[]; pinnedIds: string[] }
+  // Only the initial local cut can defer a Host. New arrivals and retries
+  // must not reopen a completed restore, even when a server ID is reused.
+  const awaitingWorkspace = new Set<PoolGlobalSlot>()
+  // A slow consumer may still be reading the preceding trio. Hold the
+  // authority check for each first baseline until its pin set is delivered.
+  const queuedWorkspaces = new Map<PoolGlobalSlot, () => boolean>()
+  let trackedWorkspaces = false
+  const deferredServers = () => [...awaitingWorkspace].map(slot => slot.serverId)
 
   const workspaceMergerOf = (slot: PoolGlobalSlot): WorkspaceMerger | undefined =>
     slot.kind === 'workspace' ? (slot.merger as WorkspaceMerger) : undefined
 
   const pushOut = (frames: readonly unknown[], current?: () => boolean): void => {
     if (frames.length === 0) return
-    for (const frame of frames) channel.push(frame, current)
+    const pending = [...queuedWorkspaces.values()]
+    const allowed = () => current?.() !== false && pending.every(authorized => authorized())
+    for (const frame of frames) {
+      const composed = pending.length && isPlainObject(frame) && (frame.type === 'order' || frame.type === 'archived' || frame.type === 'pinned')
+      channel.push(frame, composed ? allowed : current)
+    }
     if (isWorkspace) {
       const ids = virtualSessionIdsInWorkspaceFrames(frames)
       if (ids.length > 0) deps.summarySync.noteForwardedSessionIds(ids)
@@ -2868,14 +2881,15 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     }
     return out
   }
-  const composedFrames = (): { order: unknown; archived: unknown; pinned: unknown } | undefined => {
-    if (!localSeen || !isWorkspace) return undefined
-    const parts = orderedRemoteParts()
-    return composeMergedWorkspaceFrames(localLists, parts.map((part) => part.remote))
-  }
   const pushCanonicalTrio = (current?: () => boolean): void => {
-    const composed = composedFrames()
-    if (composed !== undefined) pushOut([composed.order, composed.archived, composed.pinned], current)
+    if (!localSeen || !isWorkspace) return
+    const { order, archived, pinned } = composeMergedWorkspaceFrames(localLists, orderedRemoteParts().map(part => part.remote))
+    // The pin set is last. Only this frame confirms the corresponding
+    // archive and pin sets have both been sent, including empty sets.
+    pushOut([order, archived, trackedWorkspaces ? { ...pinned, deferredRelayServers: deferredServers() } : pinned], current)
+  }
+  const releaseWorkspace = (slot: PoolGlobalSlot): void => {
+    if (awaitingWorkspace.delete(slot) && alive) pushCanonicalTrio()
   }
 
   let lastLang: InterceptLang = resolveInterceptLang(deps.lang)
@@ -2928,6 +2942,8 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
 
   const removeSlot = (serverId: string, slot: PoolGlobalSlot): void => {
     slots.delete(serverId)
+    awaitingWorkspace.delete(slot)
+    queuedWorkspaces.delete(slot)
     slot.removed = true
     slot.offState()
     slot.controller?.abort()
@@ -2946,14 +2962,15 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     pushOut(removes)
     pushCanonicalTrio()
   }
-  const applySlotAnnotation = (slot: PoolGlobalSlot, next: MergerAnnotation): void => {
-    if (next === slot.annotation) return
+  const applySlotAnnotation = (slot: PoolGlobalSlot, next: MergerAnnotation, republish = false): void => {
+    if (next === slot.annotation && !republish) return
     slot.annotation = next
     slot.merger.setStatus(next)
     if (!isWorkspace) return
     const merger = slot.merger as WorkspaceMerger
     const frames = merger.onStatusChanged()
-    if (frames.length > 0) {
+    const released = (next === 'offline' || next === 'unpaired' || next === 'revoked') && awaitingWorkspace.delete(slot)
+    if (frames.length > 0 || released || republish) {
       pushOut(frames.filter((frame) => isPlainObject(frame) && frame.type === 'upsert'))
       pushCanonicalTrio()
     }
@@ -2982,14 +2999,16 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     slot.offState()
     slot.offState = () => {}
     slot.controller?.abort()
-    applySlotAnnotation(slot, 'offline')
+    // The aborted transport's queued trio is fenced. Republish the last
+    // authorized workspace state with its original IDs while offline.
+    applySlotAnnotation(slot, 'offline', queuedWorkspaces.delete(slot))
     slot.merger.onRemoteDown()
   }
   const subscribeSlotState = (slot: PoolGlobalSlot): void => {
     slot.offState = slot.client.subscribe((state) => {
       try {
         scanSlots()
-        if (slot.pausedOffline) return
+        if (slot.removed || slot.pausedOffline) return
         if (state === 'unpaired' || state === 'revoked') {
           applySlotAnnotation(slot, workspaceAnnotation(slot.client))
           slot.merger.onRemoteDown()
@@ -3016,7 +3035,8 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
         const controller = new AbortController()
         slot.controller = controller
         try {
-          const stream = deps.sharedReads.open(slot.client, endpoint, controller.signal)
+          const stream = deps.sharedReads.open(slot.client, endpoint, controller.signal,
+            isWorkspace ? () => { releaseWorkspace(slot) } : undefined)
           let served = false
           for await (const delivery of stream) {
             if (!delivery.current()) continue
@@ -3032,9 +3052,11 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
             deps.onRemoteFrame?.(slot.serverId, endpoint, frame)
             const current = (): boolean => !slot.removed && !controller.signal.aborted && delivery.current()
             const out = slot.merger.onRemote(frame, current)
+            const initial = isWorkspace && isPlainObject(frame) && frame.type === 'baseline' && awaitingWorkspace.delete(slot)
             if (out.length > 0) {
               if (isWorkspace) {
-                const allowed = (): boolean => !controller.signal.aborted && delivery.authorized()
+                const allowed = (): boolean => !slot.removed && !controller.signal.aborted && delivery.authorized()
+                if (initial) queuedWorkspaces.set(slot, allowed)
                 pushOut(out.filter((outFrame) => isPlainObject(outFrame) && (outFrame.type === 'upsert' || outFrame.type === 'remove')), allowed)
                 pushCanonicalTrio(allowed)
               } else {
@@ -3049,7 +3071,10 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
             recordFailure(endpoint, error instanceof RelayError ? error.code : 'internal')
           }
         } finally {
-          if (slot.controller === controller) slot.controller = undefined
+          if (slot.controller === controller) {
+            slot.controller = undefined
+            releaseWorkspace(slot)
+          }
         }
         if (!alive || slot.removed) return
         slot.merger.onRemoteDown()
@@ -3072,9 +3097,21 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
       const serverId = entry.serverId
       if (serverId === undefined) continue
       seen.add(serverId)
-      const existing = slots.get(serverId)
+      let existing = slots.get(serverId)
+      if (isWorkspace && entry.historyPairingReplacing) {
+        if (existing) removeSlot(serverId, existing)
+        continue
+      }
+      if (existing && queuedWorkspaces.has(existing) && (existing.client !== entry.client ||
+        entry.client.state === 'revoked' || entry.client.state === 'unpaired' || !queuedWorkspaces.get(existing)?.())) {
+        // A revoked first baseline must not leak through a sibling's merged
+        // sets or strand an empty Host whose entire trio was discarded.
+        removeSlot(serverId, existing)
+        existing = undefined
+      }
       if (existing !== undefined) {
         if (existing.pausedOffline || existing.client !== entry.client) {
+          releaseWorkspace(existing)
           existing.offState()
           existing.controller?.abort()
           existing.client = entry.client
@@ -3124,6 +3161,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
       merger.setStatus(slot.annotation)
       subscribeSlotState(slot)
       slots.set(serverId, slot)
+      if (isWorkspace && !localSeen && /^[0-9a-f]{8}$/.test(serverId)) awaitingWorkspace.add(slot)
       if (localBaselineFrame !== undefined) {
         for (const out of slot.merger.onLocal(localBaselineFrame)) void out
       }
@@ -3131,7 +3169,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     }
     for (const [serverId, slot] of [...slots]) {
       if (!seen.has(serverId)) {
-        if (deps.isServerTransientOffline?.(serverId) === true) pauseSlotOffline(slot)
+        if (deps.isServerTransientOffline?.(serverId) === true && queuedWorkspaces.get(slot)?.() !== false) pauseSlotOffline(slot)
         else removeSlot(serverId, slot)
       }
     }
@@ -3150,11 +3188,17 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
       localSeen = true
       localBaselineFrame = frame
       const parts = orderedRemoteParts()
+      for (const slot of awaitingWorkspace) {
+        if (slot.pausedOffline || slot.client.state !== 'online' || !slot.client.authenticatedCredentialsIdentity) {
+          awaitingWorkspace.delete(slot)
+        }
+      }
+      trackedWorkspaces = awaitingWorkspace.size > 0
       const remotes = parts.map((part) => part.remote)
       const hasRemote = remotes.some(
         (remote) => remote.orderIds.length + remote.archivedIds.length + remote.pinnedIds.length + remote.workspaces.length > 0,
       )
-      if (!hasRemote) {
+      if (!hasRemote && !trackedWorkspaces) {
         pushOut([frame])
         return
       }
@@ -3169,6 +3213,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
             items: [...items, ...composed.workspaces],
             archivedSessionIds: composed.archived.archivedSessionIds,
             pinnedSessionIds: composed.pinned.pinnedSessionIds,
+            ...(trackedWorkspaces && { deferredRelayServers: deferredServers() }),
           },
         },
         ...composed.workspaces.map((workspace) => ({ type: 'upsert', workspace })),
@@ -3276,6 +3321,12 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
       const result = await channel.next()
       if (result.done === true) break
       if (result.current?.() === false) continue
+      const frame = result.value
+      if (queuedWorkspaces.size && isPlainObject(frame) && frame.type === 'pinned' && Array.isArray(frame.deferredRelayServers)) {
+        for (const slot of queuedWorkspaces.keys()) {
+          if (!frame.deferredRelayServers.includes(slot.serverId)) queuedWorkspaces.delete(slot)
+        }
+      }
       // Ending before the first baseline is terminal in Core. Arm the restart
       // only once that snapshot is available, including opens racing uninstall.
       if (isPlainObject(result.value) && result.value.type === 'baseline') {
@@ -3855,6 +3906,14 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   let eventClientId: string | undefined
   let snapshots = false
   let receipts = false
+  // A local list and the confirming round trip usually follow ready. Older
+  // clients can also have a clientId, so only wait for this window, once.
+  const SNAPSHOT_NEGOTIATION_MS = 3_000
+  let negotiationTimer: unknown
+  const stopWaiting = (): void => {
+    if (negotiationTimer !== undefined) clock.clearTimeout(negotiationTimer)
+    negotiationTimer = undefined
+  }
   const verifiedHosts = new Set<string>()
   const requiresRoute = (slot: PoolEventSlot) => slot.historyPairing !== undefined || verifiedHosts.has(slot.serverId)
   const authorizedRoute = (slot: PoolEventSlot) => {
@@ -3892,6 +3951,12 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   }
   const syncSlot = (slot: PoolEventSlot, ids: string[], reconcile: boolean, reason: SyncReason = 'summary'): void => {
     if (!alive || !localOpened || slot.removed || slot.client.state !== 'online') return
+    // Gate every entry point, including workspace hints, reconnects and
+    // untargeted list requests. Keep IDs only, never a pre-grant response.
+    if (negotiationTimer !== undefined) {
+      for (const id of ids) slot.retryIds.add(id)
+      return
+    }
     const { serverId, summaryServingPeriod: period } = slot
     // A legacy leg cannot announce a new verified route after revocation.
     // Renegotiate on a fresh Core generation before delivering its rows.
@@ -3999,7 +4064,8 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         deliveredRunning.set(id, running)
         const summary = { ...row, running, ...(updatedAt === undefined ? {} : { updatedAt }) }
         if (batch) snapshotItems.push(summary)
-        else publish({ type: 'emit', event: 'api-session/added', args: [summary] })
+        // A late confirmation supersedes any legacy replay still in the queue.
+        else channel.push({ type: 'emit', event: 'api-session/added', args: [summary] }, () => !snapshots && authorized())
       }
       if (batch && revision !== undefined) {
         // A create can be acknowledged before its row is visible in a list.
@@ -4529,7 +4595,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     for (const eventId of slot.shownEvents) channel.push({ type: 'cancel', eventId })
     slot.shownEvents.clear()
   }
-  const retireServerSessions = (serverId: string, extraVirtualIds: readonly string[]): void => {
+  const retireServerSessions = (serverId: string, extraVirtualIds: readonly string[], slot?: PoolEventSlot): void => {
     statusSnapshots.delete(serverId)
     const belongsHere = (id: string): boolean => fromVirtual(id)?.serverId === serverId
     const toRemove = new Set<string>()
@@ -4577,8 +4643,12 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       for (const id of toRemove) pendingRemovedIds.add(id)
       return
     }
+    // A sync-aware window already removes this Host atomically on revoked.
+    // Keep per-ID cleanup for draft/status observers. Other windows still
+    // need the original events to update their own roster.
+    const source = slot?.delivery?.snapshot().authorization === 'revoked' ? { relayRevision: deps.nextRevision() } : undefined
     for (const id of toRemove) {
-      channel.push({ type: 'emit', event: 'api-session/removed', args: [id] })
+      channel.push({ type: 'emit', event: 'api-session/removed', args: source ? [id, source] : [id] })
     }
   }
 
@@ -4650,7 +4720,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
             slot.controller?.abort()
             invalidateDelivery(slot, true)
             slot.retryIds.clear()
-            retireServerSessions(serverId, [...(deps.listedRows.get(serverId) ?? [])])
+            retireServerSessions(serverId, [...(deps.listedRows.get(serverId) ?? [])], slot)
             deps.listedRows.delete(serverId)
             noteSlotIdentity(slot)
             return
@@ -4699,7 +4769,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
             }
           }
         } else {
-          retireServerSessions(serverId, [])
+          retireServerSessions(serverId, [], slot)
         }
       }
     }
@@ -4716,7 +4786,10 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     if (receipts && !request) return false
     if (request?.serverId && (!receipts || slots.get(request.serverId)?.client.state !== 'online')) return false
     const negotiating = !snapshots && clientId !== undefined
-    if (negotiating) snapshots = true
+    if (negotiating) {
+      stopWaiting()
+      snapshots = true
+    }
     const activate = request !== undefined && !receipts
     if (activate) receipts = true
     for (const slot of slots.values()) {
@@ -4743,7 +4816,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   const offServerRemoved = deps.onServerSessionsRemoved?.((serverId, ids) => {
     const slot = slots.get(serverId)
     if (slot !== undefined) retireSlot(serverId, slot)
-    retireServerSessions(serverId, ids)
+    retireServerSessions(serverId, ids, slot)
     flushWaiters()
   }) ?? (() => {})
 
@@ -4755,6 +4828,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
    * suspend. The caller's abort and the plugin uninstall are terminal.
    */
   const onExternalAbort = (transient: boolean): void => {
+    stopWaiting()
     // The routes close while `alive` still reads true: closeHistoryRoute's
     // keep-guard checks it, and the transient entry IS a live-stream event.
     for (const slot of [...slots.values()]) {
@@ -4805,8 +4879,13 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
             deferredRefresh = false
             channel.push(catalogRefreshFrame())
           }
-          if (isPlainObject(result.value) && result.value.type === 'ready' && typeof result.value.clientId === 'string') {
+          if (isPlainObject(result.value) && result.value.type === 'ready' && typeof result.value.clientId === 'string' && result.value.clientId) {
             eventClientId = result.value.clientId
+            negotiationTimer = clock.setTimeout(() => {
+              negotiationTimer = undefined
+              if (!alive || snapshots || deps.history?.liveOwner() === false) return
+              for (const slot of slots.values()) syncSlot(slot, [], true, 'startup')
+            }, SNAPSHOT_NEGOTIATION_MS)
           }
           const pendingBatch = new Set([...pendingOfflineIds, ...deps.summarySync.consumePendingRequest()])
           for (const id of pendingBatch) {
@@ -4864,6 +4943,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     }
   } finally {
     alive = false
+    stopWaiting()
     if (retryTimer !== undefined) {
       clock.clearTimeout(retryTimer)
       retryTimer = undefined
