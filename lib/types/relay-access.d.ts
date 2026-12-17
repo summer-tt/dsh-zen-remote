@@ -13,6 +13,10 @@ export type StreamFilter = 'workspace' | 'control' | 'forge-states' | 'session-s
  * host's per-group error texts may carry endpoint or credential details, and
  * the client discards `failures` anyway). */
 export type InvokeFilter = 'session-list' | 'session-reference-candidates' | 'model-catalog' | 'workspace-value' | 'session-search';
+export declare function isRelayStreamEndpoint(endpoint: string): boolean;
+/** Shared wire limit. Validate every element before deduplicating. The client
+ * resolves virtual ids, while the relay accepts only local ids. */
+export declare function jobBatchIds(value: unknown): string[] | undefined;
 /** One invoke decision: allow (optionally through a standing result filter),
  * or the reason that goes into the 403 body. */
 export type InvokeDenyReason = 'no-session' | 'not-shared' | 'forbidden-method';

@@ -5,6 +5,12 @@ export interface SyncServer {
     serverId: string;
     displayName: string;
     state: typeof states[number];
+    transport?: 'online' | 'offline';
+    readState?: typeof states[number];
+    windows?: readonly {
+        authorization: string;
+        application: string;
+    }[];
     lastSuccessAt?: number;
     lastError?: string;
     failedSince?: number;

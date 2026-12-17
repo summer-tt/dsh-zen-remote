@@ -1,5 +1,6 @@
 import { RelayError } from './relay-client.js'
 import type { RelayClient, RelayClock } from './relay-client.js'
+import { streamFailureInfo, streamRetryDelay } from './stream-admission.js'
 
 export type SharedReadEndpoint = 'workspace/follow' | 'session/control'
 
@@ -48,7 +49,7 @@ export class SharedReadStreams {
 
   constructor(
     private readonly clock: RelayClock,
-    private readonly recordFailure: (endpoint: SharedReadEndpoint, code: string) => void,
+    private readonly recordFailure: (endpoint: SharedReadEndpoint, code: string, info?: ReturnType<typeof streamFailureInfo>) => void,
   ) {}
 
   async *open(client: RelayClient, endpoint: SharedReadEndpoint, signal: AbortSignal): AsyncGenerator<SharedReadFrame> {
@@ -79,7 +80,14 @@ export class SharedReadStreams {
       }
       groups.set(endpoint, group)
     }
-    if (group.subscribers.size >= MAX_SUBSCRIBERS) throw new RelayError('too-many-streams', 'local remote-read subscribers are full')
+    if (group.subscribers.size >= MAX_SUBSCRIBERS) {
+      const error = new RelayError('too-many-streams', 'local remote-read subscribers are full', undefined, 'local-subscriber-limit')
+      this.recordFailure(endpoint, error.code, {
+        ...streamFailureInfo(error, { serverId, endpoint, shared: true, subscriberCount: group.subscribers.size }),
+        limit: MAX_SUBSCRIBERS,
+      })
+      throw error
+    }
     const owner = group
     const registry = groups
     const authorized = (): boolean => client.handshakeInfo?.serverId === owner.serverId
@@ -122,6 +130,7 @@ export class SharedReadStreams {
       owner.attempt = attempt
       const current = (): boolean => !attempt.controller.signal.aborted && authorized()
       void (async () => {
+        let retryDelayMs: number | undefined
         try {
           for await (const frame of client.openStream(namespace, method, {}, attempt.controller.signal)) {
             if (!current()) break
@@ -135,7 +144,12 @@ export class SharedReadStreams {
             }
           }
         } catch (error) {
-          if (current()) this.recordFailure(endpoint, error instanceof RelayError ? error.code : 'internal')
+          if (current()) {
+            retryDelayMs = streamRetryDelay(error, endpoint, owner.retryDelay, () => this.clock.random())
+            this.recordFailure(endpoint, error instanceof RelayError ? error.code : 'internal', streamFailureInfo(error, {
+              serverId, endpoint, shared: true, subscriberCount: owner.subscribers.size, retryDelayMs,
+            }))
+          }
         } finally {
           for (const member of owner.subscribers) member.waitingForBaseline = false
           owner.attempt = undefined
@@ -146,7 +160,7 @@ export class SharedReadStreams {
           else {
             const delay = owner.retryDelay
             owner.retryDelay = Math.min(delay * 2, MAX_RETRY_MS)
-            schedule('retry', delay, start)
+            schedule('retry', retryDelayMs ?? delay, start)
           }
         }
       })()

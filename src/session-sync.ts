@@ -1,9 +1,119 @@
 import { type RelayClock, RelayError } from './relay-client.js'
 import { listFailureCode } from './session-list-requests.js'
+import { isPlainObject } from './plain-object.js'
+
+const results = ['applied', 'suspended', 'stale', 'invalid', 'incomplete', 'unauthorized'] as const
+type Outcome = typeof results[number]
+interface Receipt {
+  serverId: string
+  revision: number
+  routeEpoch?: string
+  result: Outcome
+}
+export interface SyncRequest {
+  clientId: string
+  serverId?: string
+  receipt?: Receipt
+}
+
+/** Accept only the negotiated local protocol. A receipt cannot also request a read. */
+export function syncRequest(input: unknown): SyncRequest | undefined {
+  if (!isPlainObject(input) || input.incrementalRelay !== true || input.relaySnapshotVersion !== 1 ||
+    input.relaySyncVersion !== 1 || typeof input.relayEventClientId !== 'string' || !input.relayEventClientId) return
+  const clientId = input.relayEventClientId
+  if (Object.keys(input).length === 4) return { clientId }
+  if (Object.keys(input).length !== 5) return
+  if (typeof input.relaySyncServerId === 'string' && input.relaySyncServerId) return { clientId, serverId: input.relaySyncServerId }
+  const ack = input.relaySyncAck
+  if (!isPlainObject(ack) || typeof ack.serverId !== 'string' || !Number.isSafeInteger(ack.revision) ||
+    (ack.routeEpoch !== undefined && typeof ack.routeEpoch !== 'string') || !results.includes(ack.result as Outcome)) return
+  return { clientId, serverId: ack.serverId, receipt: {
+    serverId: ack.serverId, revision: ack.revision as number, result: ack.result as Outcome,
+    ...(typeof ack.routeEpoch === 'string' && { routeEpoch: ack.routeEpoch }),
+  } }
+}
+
+export interface WindowStatus {
+  windowId: string
+  authorization: 'waiting' | 'ready' | 'legacy' | 'revoked'
+  application: 'pending' | 'delivered' | 'applied' | 'failed'
+  revision?: number
+  reason?: Outcome | 'timeout' | 'read-failed' | 'events-unavailable'
+}
+
+/** A delivery is tied to one event leg, even when several windows share a physical RPC. */
+export class WindowSessionSync {
+  private timer?: unknown
+  private retries = 0
+  private delivery?: { revision: number; routeEpoch?: string; current: () => boolean; complete: boolean }
+  private state: WindowStatus
+
+  constructor(
+    windowId: string,
+    private readonly clock: RelayClock,
+    private readonly retry: () => void,
+    private readonly failure: () => void,
+    private readonly record: (status: WindowStatus) => void,
+  ) {
+    this.state = { windowId, authorization: 'waiting', application: 'pending' }
+  }
+
+  snapshot(): WindowStatus { return { ...this.state } }
+
+  cancel(): void {
+    if (this.timer !== undefined) this.clock.clearTimeout(this.timer)
+    this.timer = undefined
+    this.delivery = undefined
+  }
+
+  pending(authorization: WindowStatus['authorization'], reset = false): void {
+    this.cancel()
+    if (reset) this.retries = 0
+    this.state = { windowId: this.state.windowId, authorization, application: 'pending' }
+  }
+
+  delivered(revision: number, routeEpoch: string | undefined, current: () => boolean, complete: boolean): void {
+    this.cancel()
+    this.delivery = { revision, routeEpoch, current, complete }
+    this.state = { ...this.state, revision, application: 'delivered' }
+    this.record(this.snapshot())
+    this.timer = this.clock.setTimeout(() => this.fail('timeout', true), 15_000)
+  }
+
+  receive(receipt: Receipt): void {
+    const sent = this.delivery
+    if (!sent || sent.revision !== receipt.revision || sent.routeEpoch !== receipt.routeEpoch || !sent.current()) return
+    this.cancel()
+    if (receipt.result !== 'applied' || !sent.complete) {
+      this.fail(receipt.result === 'applied' ? 'incomplete' : receipt.result, receipt.result !== 'unauthorized')
+      return
+    }
+    this.retries = 0
+    this.state = { ...this.state, application: 'applied' }
+    this.record(this.snapshot())
+  }
+
+  fail(reason: WindowStatus['reason'], retry = false): void {
+    this.cancel()
+    this.state = { ...this.state, application: 'failed', reason }
+    this.record(this.snapshot())
+    this.failure()
+    // A damaged list or lost receipt should not cause an unbounded RPC loop.
+    if (!retry || this.retries >= 3) return
+    const delay = Math.round(RETRY_MS[this.retries++] * (0.8 + 0.4 * this.clock.random()))
+    this.timer = this.clock.setTimeout(() => {
+      this.timer = undefined
+      this.retry()
+    }, delay)
+  }
+}
 
 export type SyncTrigger = 'manual' | 'periodic' | 'visible' | 'online'
 export type SyncReason = SyncTrigger | 'retry' | 'startup' | 'refresh' | 'summary' | 'reconnect' | 'negotiate'
 export interface SessionSyncStatus {
+  transport?: 'online' | 'offline'
+  readState?: SessionSyncStatus['state']
+  windows?: WindowStatus[]
   state: 'pending' | 'syncing' | 'ready' | 'stale' | 'retrying' | 'failed'
   reason?: SyncReason
   lastSuccessAt?: number
@@ -20,6 +130,7 @@ const retryable = new Set(['request-timeout', 'server-restart', 'offline', 'gate
 /** One retry timer per authorized Host, even with several open windows. */
 export class HostSessionSync {
   private readonly readers = new Map<object, (reason: SyncReason) => void>()
+  private readonly windows = new Map<object, WindowSessionSync>()
   private readonly participants = new Set<object>()
   private timer?: unknown
   private generation = 0
@@ -31,13 +142,25 @@ export class HostSessionSync {
     this.readers.set(reader, refresh)
     return () => {
       if (!this.readers.delete(reader)) return
+      this.windows.get(reader)?.cancel()
+      this.windows.delete(reader)
       // A targeted refresh may belong to just one of several open windows.
       const participated = this.participants.delete(reader)
       if (!this.readers.size || (participated && !this.participants.size)) this.pause()
     }
   }
 
-  snapshot(): SessionSyncStatus { return { ...this.status } }
+  track(reader: object, window: WindowSessionSync): void {
+    if (this.readers.has(reader)) this.windows.set(reader, window)
+  }
+
+  snapshot(): SessionSyncStatus {
+    const windows = [...this.windows.values()].map(window => window.snapshot())
+    const snapshot = { ...this.status, readState: this.status.state, windows }
+    if (windows.some(window => window.application === 'failed')) snapshot.state = 'failed'
+    else if (snapshot.state === 'ready' && windows.some(window => window.application !== 'applied')) snapshot.state = 'pending'
+    return snapshot
+  }
 
   request(reason: SyncTrigger | 'retry'): boolean {
     if (!this.readers.size || this.status.state === 'syncing') return false

@@ -719,6 +719,7 @@ test('CLIENT_METHOD_FIELDS and OPTIONAL_CLIENT_METHOD_FIELDS match RELAY_METHODS
   // Every field either table names is one of the known field types — a typo
   // on either side fails here instead of silently matching itself.
   const KNOWN = new Set([
+    'request.sessionIds',
     'request.sessionId', 'request.address', 'request.parentSessionId', 'request.childSessionId', 'request.beforeSessionId', 'request.workspaceId',
     'parentSessionId', 'childSessionId', 'sessionId', 'workspaceFileScopeId', 'agentId',
   ])

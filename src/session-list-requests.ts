@@ -13,6 +13,7 @@ export interface SessionListDiagnostic {
 }
 
 interface Flight {
+  sequence: number
   client: RelayClient
   serverId: string
   key: string
@@ -53,6 +54,9 @@ function validSessionList(value: unknown): boolean {
 /** One install owns the pending reads. A serving-period change cancels all readers of that client. */
 export class SessionListRequests {
   private readonly pending = new Set<Flight>()
+  private sequence = 0
+  /** A new route may share reads begun after authorization, never a pre-authorization read. */
+  get lastStarted(): number { return this.sequence }
   readonly recent: SessionListDiagnostic[] = []
 
   constructor(
@@ -62,12 +66,13 @@ export class SessionListRequests {
     private readonly failure: (endpoint: string, code: string) => void,
   ) {}
 
-  read(client: RelayClient, serverId: string, args: object, sources: Source[], signal?: AbortSignal): Promise<unknown> {
+  read(client: RelayClient, serverId: string, args: object, sources: Source[], signal?: AbortSignal, after = 0): Promise<unknown> {
     const pairing = this.pairingOf(client, serverId)
     if (signal?.aborted || !pairing) return Promise.reject(new RelayError('aborted'))
     const key = JSON.stringify(args)
-    const existing = [...this.pending].find(f => f.client === client && f.serverId === serverId && f.pairing === pairing && f.key === key)
+    const existing = [...this.pending].find(f => f.sequence > after && f.client === client && f.serverId === serverId && f.pairing === pairing && f.key === key)
     const flight: Flight = existing ?? {
+      sequence: ++this.sequence,
       client, serverId, key, pairing, unshared: new Set(), started: this.clock.now(), controller: new AbortController(),
       sources: new Set(), consumers: new Set(), off: () => {},
     }

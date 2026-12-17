@@ -79,7 +79,8 @@
  *   generation (client face: pumpEvents aborts on answer failures).
  */
 import { type SessionListDiagnostic } from './session-list-requests.js';
-import { type SyncTrigger, type SessionSyncStatus } from './session-sync.js';
+import { type SyncTrigger, type SessionSyncStatus, type WindowStatus } from './session-sync.js';
+import { streamFailureInfo } from './stream-admission.js';
 import type { RelayClient, RelayClock } from './relay-client.js';
 import type { RelayPool } from './relay-pool.js';
 import type { GatewayShapeCheck } from './intercept-shape.js';
@@ -96,7 +97,7 @@ import type { MergerLang } from './merge-streams.js';
  * probes the workspace and auto-shares the result); top-level
  * `sessionId` / `workspaceFileScopeId` ARE session ids (terminal's retain/list
  * half and the workspace-files group). */
-export type SessionField = 'request.sessionId' | 'request.address' | 'request.parentSessionId' | 'request.childSessionId' | 'request.beforeSessionId' | 'request.workspaceId' | 'parentSessionId' | 'childSessionId' | 'sessionId' | 'workspaceFileScopeId' | 'agentId';
+export type SessionField = 'request.sessionId' | 'request.sessionIds' | 'request.address' | 'request.parentSessionId' | 'request.childSessionId' | 'request.beforeSessionId' | 'request.workspaceId' | 'parentSessionId' | 'childSessionId' | 'sessionId' | 'workspaceFileScopeId' | 'agentId';
 /**
  * The client-side half of the server's `RELAY_METHODS` registry: which
  * argument field locates the session for each method. METHODS AND FIELDS
@@ -250,7 +251,12 @@ export type CurrentSessionRead = {
     kind: 'open';
     sessionId: string;
 };
-export interface InterceptFailureRecord {
+type StreamInfo = ReturnType<typeof streamFailureInfo>;
+type SnapshotDiagnostic = WindowStatus & {
+    time: string;
+    serverId: string;
+};
+export interface InterceptFailureRecord extends StreamInfo {
     time: string;
     endpoint: string;
     code: string;
@@ -314,6 +320,7 @@ export interface InterceptDiagnostics {
     selfCheck?: SelfCheckResult;
     recentFailures: InterceptFailureRecord[];
     recentSessionLists?: SessionListDiagnostic[];
+    recentSnapshots?: SnapshotDiagnostic[];
     sessionSync?: Array<SessionSyncStatus & {
         serverId: string;
     }>;

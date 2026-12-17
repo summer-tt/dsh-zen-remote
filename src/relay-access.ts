@@ -10,9 +10,11 @@
  * route's workspace probe, not this table).
  */
 import { isPlainObject } from './plain-object.js'
+import { VIRTUAL_ID_PREFIX } from './virtual-id.js'
 
 type SessionField =
   | 'request.sessionId'
+  | 'request.sessionIds'
   | 'request.address'
   | 'request.parentSessionId'
   | 'request.childSessionId'
@@ -227,6 +229,7 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'session/modelCatalogForSession': { fields: ['request.sessionId'], resultFilter: 'model-catalog' },
   // job/*
   'job/list': { fields: ['request.sessionId'], stream: true },
+  'job/listMany': { fields: ['request.sessionIds'], stream: true },
   'job/follow': { fields: ['request.sessionId'], stream: true },
   'job/kill': { fields: ['request.sessionId'] },
   'skills/list': { fields: ['request.sessionId'] },
@@ -315,6 +318,23 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   '$zr/events': { fields: [], stream: true, events: true },
 }
 
+export function isRelayStreamEndpoint(endpoint: string): boolean {
+  return Object.hasOwn(RELAY_METHODS, endpoint) && RELAY_METHODS[endpoint].stream === true
+}
+
+/** Shared wire limit. Validate every element before deduplicating. The client
+ * resolves virtual ids, while the relay accepts only local ids. */
+export function jobBatchIds(value: unknown): string[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined
+  const ids = new Set<string>()
+  for (const id of value) {
+    if (typeof id !== 'string' || id.trim() === '') return undefined
+    ids.add(id)
+    if (ids.size > 4096) return undefined
+  }
+  return [...ids]
+}
+
 /** One invoke decision: allow (optionally through a standing result filter),
  * or the reason that goes into the 403 body. */
 export type InvokeDenyReason = 'no-session' | 'not-shared' | 'forbidden-method'
@@ -392,6 +412,12 @@ function collectFieldIds(
   const request = args.request
   if (request === undefined && !required) return undefined
   if (!isPlainObject(request)) return 'no-session'
+  if (field === 'request.sessionIds') {
+    const batch = jobBatchIds(request.sessionIds)
+    if (batch === undefined || batch.some(id => id.startsWith(VIRTUAL_ID_PREFIX))) return 'no-session'
+    ids.push(...batch)
+    return undefined
+  }
   if (field === 'request.workspaceId') {
     if (!required && request.workspaceId === undefined) return undefined
     return ownedId(request.workspaceId) === undefined ? 'no-session' : undefined

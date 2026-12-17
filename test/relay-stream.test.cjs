@@ -166,7 +166,7 @@ function makeFakeGateway(overrides = {}) {
   return { gateway, invokeCalls, streams, wireOpens, eventResults, eventsGate: () => eventsGate, eventsGates }
 }
 
-function makeParts(name, { shared = [], overrides = {}, heartbeatMs, endDrainTimeoutMs, parentOf, serverName, serverIcon, getPeer, maxStreamsPerDevice } = {}) {
+function makeParts(name, { shared = [], overrides = {}, heartbeatMs, endDrainTimeoutMs, parentOf, serverName, serverIcon, getPeer, maxStreamsPerDevice, onStreamRefused } = {}) {
   const home = path.join(ROOT, name)
   fs.mkdirSync(home, { recursive: true })
   const fake = makeFakeGateway(overrides)
@@ -187,6 +187,7 @@ function makeParts(name, { shared = [], overrides = {}, heartbeatMs, endDrainTim
     },
     ...(heartbeatMs !== undefined ? { heartbeatMs } : {}),
     ...(maxStreamsPerDevice !== undefined ? { maxStreamsPerDevice } : {}),
+    ...(onStreamRefused !== undefined ? { onStreamRefused } : {}),
     ...(endDrainTimeoutMs !== undefined ? { endDrainTimeoutMs } : {}),
     ...(parentOf !== undefined ? { parentOf } : {}),
     ...(getPeer !== undefined ? { getPeer } : {}),
@@ -597,29 +598,61 @@ test('invoke: session/list results keep only shared sessions, other fields ride 
   } finally { await server.stop() }
 })
 
-test('stream: more than 32 concurrent streams for one device get 429 too-many-streams', async () => {
-  const parts = makeParts('stream-budget', { shared: ['session-a'], heartbeatMs: 60_000 })
+test('stream: 32 total, 19 ordinary streams and 13 guaranteed openings per device by default', async () => {
+  const refusals = []
+  const parts = makeParts('stream-budget', { shared: ['session-a'], heartbeatMs: 60_000, onStreamRefused: report => refusals.push(report) })
   const server = await startServer(parts.handler)
   const opens = []
+  const job = { namespace: 'job', method: 'list', args: { request: { sessionId: 'session-a' } } }
+  const events = { namespace: '$zr', method: 'events', args: {} }
   try {
-    for (let i = 0; i < 32; i += 1) {
-      opens.push(await openStream(server, { namespace: 'session', method: 'follow', args: { request: { address: { kind: 'session', sessionId: 'session-a' } } } }))
+    // Keep the three streams used for deterministic teardown in order, then race for the last 16 shared slots.
+    for (let i = 0; i < 3; i++) opens.push(await openStream(server, job))
+    const attempts = await Promise.all(Array.from({ length: 22 }, () => openStream(server, job)))
+    opens.push(...attempts.filter(open => open.status === 200))
+    assert.equal(opens.length, 19)
+    for (const rejected of attempts.filter(open => open.status !== 200)) {
+      assert.equal(rejected.status, 429)
+      const { error } = JSON.parse(await rejected.body)
+      assert.equal(error.code, 'too-many-streams')
+      assert.equal(error.details.reason, 'reserved-capacity')
+      assert.equal(error.details.reserved, 13)
+      assert.equal(error.details.limit, 32)
+      assert.equal(error.details.activeStreams, 19)
+      assert.deepEqual(error.details.streamsByEndpoint, { 'job/list': 19 })
     }
-    await waitFor(() => opens.every((open) => open.status === 200))
-    assert.equal(parts.streams.length, 32)
-
-    const thirtyThird = await openStream(server, { namespace: 'session', method: 'follow', args: { request: { address: { kind: 'session', sessionId: 'session-a' } } } })
-    assert.equal(thirtyThird.status, 429)
-    assert.deepEqual(JSON.parse(await thirtyThird.body), { ok: false, error: { code: 'too-many-streams' } })
-    assert.equal(parts.streams.length, 32, 'no 33rd gateway stream was opened')
+    for (const [request, n] of [[events, 6], [{ namespace: 'session', method: 'control', args: {} }, 2],
+      [{ namespace: 'workspace', method: 'follow', args: {} }, 2],
+      [{ namespace: 'session', method: 'follow', args: { request: { address: { kind: 'session', sessionId: 'session-a' } } } }, 3]]) {
+      for (let i = 0; i < n; i++) opens.push(await openStream(server, request))
+    }
+    assert.ok(opens.every(open => open.status === 200))
+    assert.equal(parts.streams.length + parts.wireOpens.length, 32)
+    assert.equal((await openStream(server, { ...job, args: { request: { sessionId: 'unshared' } } })).status, 403)
+    const rejected = await openStream(server, events)
+    assert.equal(rejected.status, 429)
+    const { error } = JSON.parse(await rejected.body)
+    assert.equal(error.code, 'too-many-streams')
+    assert.equal(error.details.reason, 'device-limit')
+    assert.equal(error.details.reserved, 0)
+    assert.equal(refusals.length, 7, 'unauthorized attempts do not participate in admission')
+    assert.deepEqual(refusals.at(-1), error.details)
+    assert.equal(parts.streams.length + parts.wireOpens.length, 32)
 
     // Another device has its own budget.
-    const other = await openStream(server, { namespace: 'session', method: 'follow', args: { request: { address: { kind: 'session', sessionId: 'session-a' } } } }, { ...AUTH, 'x-zen-remote-device': 'device-2' })
+    const other = await openStream(server, job, { ...AUTH, 'x-zen-remote-device': 'device-2' })
     assert.equal(other.status, 200)
     opens.push(other)
+    // Normal end, failure and hang-up each release the exact ticket once.
+    parts.streams[0].finish()
+    parts.streams[1].throwNow(new Error('test failure'))
+    opens[2].req.destroy()
+    await waitFor(() => parts.handler.viewerCount('session-a') === 20)
+    for (let i = 0; i < 3; i++) opens.push(await openStream(server, job))
+    assert.ok(opens.every(open => open.status === 200))
+    assert.equal((await openStream(server, job)).status, 429)
   } finally {
     for (const open of opens) open.req.destroy()
-    await new Promise((resolve) => setTimeout(resolve, 50))
     await server.stop()
   }
 })

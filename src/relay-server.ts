@@ -56,6 +56,8 @@ import type { ShareStore } from './share-store.js'
 import { createDeferredRewindTracker, withDeferredFork, type DeferredRewindTracker } from './share-ops.js'
 import { ensureServerIdMigrated, readStateFile, STATE_FILE_NAME, writeStateFile } from './state-store.js'
 import { decideHttpRoute, decideInvoke, decideStream, decideUploadQuery, parseEventResultBody } from './relay-access.js'
+import { filterJobBatchFrame } from './job-batch.js'
+import { StreamAdmission, type StreamRefusal } from './stream-admission.js'
 import { isEndpointMissingError } from './catalog-compat.js'
 import {
   createForgeStatesState,
@@ -135,15 +137,6 @@ export interface RelayUplinkWindow {
 const MAX_MESSAGE_CHARS = 500
 
 const DSH_ERROR_CODE = /^[a-z][a-zA-Z-]*\/[a-zA-Z-]+$/
-
-/** Concurrent streams one device may hold open (per `x-zen-remote-device`). */
-const DEFAULT_STREAMS_PER_DEVICE = 32
-const MAX_STREAMS_PER_DEVICE = 128
-
-function streamLimit(value: unknown): number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= MAX_STREAMS_PER_DEVICE
-    ? value : DEFAULT_STREAMS_PER_DEVICE
-}
 
 const MAX_INVOKES_PER_DEVICE = 32
 
@@ -263,6 +256,8 @@ export interface RelayHandlerOptions {
   supportsExpectedPromptTurn?: () => boolean
   /** Whether the current SessionController implements the advanced queue RPC. */
   supportsQueueActions?: () => boolean
+  /** Advertise only when the current JobController provides the batch stream. */
+  supportsJobListMany?: () => boolean
   /** Whether the Host has the native command runtime needed by detached compact.
    *  Authenticated callers are peers (`peer:<nodeId>`) and paired desktop
    *  devices alike: the admission below only requires a device id plus this
@@ -310,6 +305,7 @@ export interface RelayHandlerOptions {
   heartbeatMs?: number
   /** Live per-device stream limit, accepted from 1 to 128 and defaulting to 32. */
   maxStreamsPerDevice?: () => unknown
+  onStreamRefused?: (report: StreamRefusal) => void
   /** How long a stream's finish may wait for a backed-up write buffer to
    * drain before the response is destroyed (T43-A: a client that stopped
    * reading must not pin the viewer count and the device budget forever);
@@ -452,6 +448,21 @@ function responseJsonBytes(res: ServerResponse, status: number, bytes: Buffer): 
 
 function responseJson(res: ServerResponse, status: number, body: unknown): void {
   responseJsonBytes(res, status, Buffer.from(JSON.stringify(body)))
+}
+
+function startStreamResponse(res: ServerResponse): void {
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8')
+  res.setHeader('Cache-Control', 'no-store, no-transform')
+  res.setHeader('X-Accel-Buffering', 'no')
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.flushHeaders()
+}
+
+function unsharedBeforeOpen(sessionId: string) {
+  return {
+    type: 'error',
+    error: { code: 'unshared', reason: 'manual', message: `shared session ${sessionId} is no longer shared` },
+  }
 }
 
 async function readMagpieControlsResponse(response: Response, signal: AbortSignal): Promise<string> {
@@ -1279,7 +1290,8 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
 
   const viewers = new Map<string, number>()
 
-  const streamsByDevice = new Map<string, number>()
+  // Plugin-only bridges may serve requests without a relay handshake identity.
+  const admission = new StreamAdmission(serverInfo?.serverId ?? '', options.maxStreamsPerDevice, options.onStreamRefused)
 
   const invokesByDevice = new Map<string, number>()
 
@@ -1330,7 +1342,8 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
   tableUnsubscribers.add(
     store.subscribe((event) => {
       if (event.type === 'unshared') {
-        recentJobs.delete(event.sessionId)
+        // The revoked session may be the ancestor authorizing a child's jobs.
+        for (const id of recentJobs.keys()) if (!isAccessible(id)) recentJobs.delete(id)
         shareEpoch = randomBytes(16).toString('hex')
         asyncCompact.cancelUnshared(isAccessible)
       }
@@ -1355,6 +1368,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
   const ownsJob = async (sessionId: string, jobId: string, signal: AbortSignal): Promise<boolean> => {
     const cached = recentJobs.get(sessionId)
     if (cached !== undefined && cached.has(jobId)) return cached.get(jobId) === sessionId
+    const epoch = shareEpoch
     try {
       const iterable = await gateway.stream(withPeer({
         namespace: 'job',
@@ -1363,6 +1377,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         signal,
       }, options.getPeer))
       for await (const frame of iterable) {
+        if (signal.aborted || epoch !== shareEpoch || !isAccessible(sessionId)) return false
         rememberJobs(sessionId, frame)
         const jobs = recentJobs.get(sessionId)
         return jobs !== undefined && jobs.has(jobId) && jobs.get(jobId) === sessionId
@@ -1586,6 +1601,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         ...(options.describeDraftPermissions === undefined ? {} : { supportsDraftPermissions: true }),
         ...(options.describeDraftModelControls === undefined ? {} : { supportsDraftModelControls: true }),
         ...(options.supportsWorkspaceAdd?.() === true ? { supportsWorkspaceAdd: true } : {}),
+        ...(options.supportsJobListMany?.() === true ? { supportsJobListMany: true } : {}),
         ...(verifiedHistory ? { supportsVerifiedHistoryWindow: true } : {}),
         ...(ordinaryDevice && options.supportsExpectedPromptTurn?.() === true ? { supportsExpectedPromptTurn: true } : {}),
         ...(ordinaryDevice && verifiedHistory && options.supportsQueueActions?.() === true ? { queueActionsVersion: 2 } : {}),
@@ -2065,12 +2081,13 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
               ? request.jobId
               : undefined
           const sessionId = isPlainObject(request) && typeof request.sessionId === 'string' ? request.sessionId : ''
-          if (jobId === undefined || sessionId === '' || !(await ownsJob(sessionId, jobId, hangUp.signal))) {
-            responseJson(res, 403, { ok: false, error: { code: 'forbidden' } })
-            return
-          }
+          const owned = jobId !== undefined && sessionId !== '' && await ownsJob(sessionId, jobId, hangUp.signal)
           if (!isAccessible(sessionId)) {
             responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+            return
+          }
+          if (!owned) {
+            responseJson(res, 403, { ok: false, error: { code: 'forbidden' } })
             return
           }
         }
@@ -3167,30 +3184,37 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         responseJson(res, 403, { ok: false, error: { code: 'history-route-changed' } })
         return
       }
-      if ((streamsByDevice.get(device) ?? 0) >= streamLimit(options.maxStreamsPerDevice?.())) {
-        responseJson(res, 429, { ok: false, error: { code: 'too-many-streams' } })
+      const batchOwners = namespace === 'job' && method === 'listMany' ? new Set(decision.sessionIds) : undefined
+      if (batchOwners && options.supportsJobListMany?.() !== true) {
+        responseJson(res, 404, { ok: false, error: { code: 'gateway/method-not-found' } })
         return
       }
-      streamsByDevice.set(device, (streamsByDevice.get(device) ?? 0) + 1)
-      try {
-        if (namespace === 'job' && method === 'follow') {
-          const request = isPlainObject(args) ? args.request : undefined
-          const jobId =
-            isPlainObject(request) && typeof request.jobId === 'string' && request.jobId !== ''
-              ? request.jobId
-              : undefined
-          const sessionId = decision.sessionIds[0] ?? ''
-          if (jobId === undefined || sessionId === '' || !(await ownsJob(sessionId, jobId, hangUpOf(res)))) {
-            responseJson(res, 403, { ok: false, error: { code: 'forbidden' } })
-            return
-          }
+      if (namespace === 'job' && method === 'follow') {
+        const request = isPlainObject(args) ? args.request : undefined
+        const jobId = isPlainObject(request) ? request.jobId : undefined
+        const sessionId = decision.sessionIds[0]
+        const owned = typeof jobId === 'string' && jobId !== '' && await ownsJob(sessionId, jobId, hangUpOf(res))
+        if (res.destroyed || res.writableEnded) return
+        if (!isAccessible(sessionId)) {
+          // Keep the existing NDJSON revocation signal even when the share
+          // changed during the ownership probe, before acquiring a ticket.
+          startStreamResponse(res)
+          res.end(`${JSON.stringify(unsharedBeforeOpen(sessionId))}\n`)
+          return
         }
-
-        res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8')
-        res.setHeader('Cache-Control', 'no-store, no-transform')
-        res.setHeader('X-Accel-Buffering', 'no')
-        res.setHeader('X-Content-Type-Options', 'nosniff')
-        res.flushHeaders()
+        if (!owned) {
+          responseJson(res, 403, { ok: false, error: { code: 'forbidden' } })
+          return
+        }
+      }
+      if (res.destroyed || res.writableEnded) return
+      const ticket = admission.acquire(device, `${namespace}/${method}`)
+      if (!ticket.ok) {
+        responseJson(res, 429, { ok: false, error: { code: 'too-many-streams', details: ticket.details } })
+        return
+      }
+      try {
+        startStreamResponse(res)
 
         let clientGone = false
         let finished = false
@@ -3614,9 +3638,20 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
                   ? (frame) => forgeState!.filterUpstreamFrame(frame, isAccessible)
                   : decision.filter === 'session-status'
                     ? (frame) => sessionStatusFilter!(frame)
-                    : namespace === 'job' && method === 'list'
-                    ? (frame) => filterJobListFrame(frame, ownerSessionIdOf(args))
-                    : (frame) => frame
+                    : batchOwners !== undefined
+                      ? (frame) => filterJobBatchFrame(frame, batchOwners)
+                      : namespace === 'job' && method === 'list'
+                        ? (frame) => filterJobListFrame(frame, ownerSessionIdOf(args))
+                        : (frame) => frame
+
+        // Recheck inherited access at publication, including after async gzip.
+        // An unshare event also terminates the stream immediately while idle.
+        const prepareBatch = !batchOwners ? undefined : (current: unknown): unknown | null => {
+          if (decision.sessionIds.every(isAccessible)) return current
+          closeWith({ type: 'error', error: { code: 'unshared' } })
+          hangUp.abort()
+          return null
+        }
 
         const killThisStream = (): void => {
           hangUp.abort()
@@ -3638,10 +3673,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             killThisStream()
           } else if (firstInaccessible !== undefined) {
             hangUp.abort()
-            closeWith({
-              type: 'error',
-              error: { code: 'unshared', reason: 'manual', message: `shared session ${firstInaccessible} is no longer shared` },
-            })
+            closeWith(unsharedBeforeOpen(firstInaccessible))
           } else {
             if (forgeState !== undefined) {
               companionAbort = new AbortController()
@@ -3685,7 +3717,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
                       {
                         namespace,
                         method,
-                        args,
+                        args: batchOwners ? { request: { sessionIds: decision.sessionIds } } : args,
                         signal: hangUp.signal,
                         ...(uplinkQueue !== undefined ? { uplink: uplinkQueue } : {}),
                         ...(uplinkWindow !== undefined ? { uplinkWindow } : {}),
@@ -3717,7 +3749,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
                   }
                 }
               }
-              await writeLine({ type: 'frame', frame: outFrame }, false, prepareVerifiedFrame ?? sessionStatusPrepare)
+              await writeLine({ type: 'frame', frame: outFrame }, false, prepareVerifiedFrame ?? sessionStatusPrepare ?? prepareBatch)
             }
             if (historyLeg !== undefined && currentHistoryLeg(req, device, body.historyEventLeg) !== historyLeg) historyRouteChanged()
             else closeWith({ type: 'end' })
@@ -3758,9 +3790,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           }
         }
       } finally {
-        const remaining = (streamsByDevice.get(device) ?? 1) - 1
-        if (remaining <= 0) streamsByDevice.delete(device)
-        else streamsByDevice.set(device, remaining)
+        ticket.release()
       }
       return
     }

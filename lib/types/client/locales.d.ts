@@ -362,8 +362,13 @@ export declare const zh: {
     readonly 'sync.state.stale': "待更新";
     readonly 'sync.state.retrying': "重试中";
     readonly 'sync.state.failed': "同步失败";
-    readonly 'sync.last': "上次同步成功于 {time}";
-    readonly 'sync.never': "尚未成功同步";
+    readonly 'sync.connected': "已连接";
+    readonly 'sync.disconnected': "离线";
+    readonly 'sync.listRead': "已读取列表";
+    readonly 'sync.authorized': "已授权 {count}/{total} 个窗口";
+    readonly 'sync.applied': "已应用快照 {count}/{total} 个窗口";
+    readonly 'sync.last': "上次成功读取列表的时间为 {time}";
+    readonly 'sync.never': "尚未成功读取列表";
     readonly 'sync.count': "{count} 个会话";
     readonly 'sync.since': "从 {time} 起同步失败";
     readonly 'sync.reason': "错误码为 {code}";

@@ -1905,6 +1905,12 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           store,
           gateway: createLocalOnlyGateway(gatewayService),
           maxStreamsPerDevice: () => unwrapVolatile(config.maxStreamsPerDevice),
+          onStreamRefused: report => ring.push('warn', 'stream.refused %s', JSON.stringify(report)),
+          supportsJobListMany() {
+            const proxy = relayCtx.reflect.get('jobController') as Record<PropertyKey, unknown> | undefined
+            const controller = proxy?.[symbols.original] as { supportsJobListMany?: unknown } | undefined
+            return controller?.supportsJobListMany === true
+          },
           getHistoryWindowService() {
             const proxy = relayCtx.reflect.get('sessionController') as Record<PropertyKey, unknown> | undefined
             const controller = proxy?.[symbols.original] as { supportsHistoryWindowStart?: unknown } | undefined

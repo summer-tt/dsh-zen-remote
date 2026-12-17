@@ -12,7 +12,7 @@ function fixture() {
   const relay = {
     state: 'online',
     authenticatedCredentialsIdentity: {},
-    handshakeInfo: { serverId: 'host' },
+    handshakeInfo: { serverId: '11223344' },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
     notify() { for (const listener of [...listeners]) listener() },
     openStream(namespace, method, args, signal) {
@@ -25,6 +25,7 @@ function fixture() {
     },
   }
   const clock = {
+    random: () => 0.5,
     setTimeout(fn, delay) { const handle = {}; timers.set(handle, { fn, delay }); return handle },
     clearTimeout(handle) { timers.delete(handle) },
   }
@@ -35,7 +36,7 @@ function fixture() {
     pending[1].fn()
     await flushAsync()
   }
-  const streams = new SharedReadStreams(clock, (endpoint, code) => failures.push({ endpoint, code }))
+  const streams = new SharedReadStreams(clock, (endpoint, code, info) => failures.push({ endpoint, code, ...info }))
   const open = (endpoint = 'workspace/follow', client = relay) => {
     const control = new AbortController()
     const iterator = streams.open(client, endpoint, control.signal)
@@ -103,8 +104,9 @@ test('refused and disconnected attempts retain one retry and all waiting members
   const reads = [a.value(), b.value()]
   f.requests[0].gate.throwNow(new RelayError('too-many-streams', 'busy', 429))
   await flushAsync()
-  assert.deepEqual(f.failures, [{ endpoint: 'workspace/follow', code: 'too-many-streams' }])
-  await f.runTimer(1000)
+  assert.deepEqual(f.failures, [{ endpoint: 'workspace/follow', code: 'too-many-streams', reason: 'unknown-limit',
+    serverId: '11223344', shared: true, subscriberCount: 2, retryDelayMs: 700 }])
+  await f.runTimer(700)
   assert.equal(f.requests.length, 2)
   f.relay.state = 'offline'
   f.relay.notify()
@@ -148,6 +150,8 @@ test('endpoint, target and subscriber capacity are independent and bounded', asy
   const first = Array.from({ length: 16 }, () => f.open())
   const reads = first.map(reader => reader.read())
   await assert.rejects(f.open().read(), { code: 'too-many-streams' })
+  assert.deepEqual(f.failures, [{ endpoint: 'workspace/follow', code: 'too-many-streams', reason: 'local-subscriber-limit',
+    serverId: '11223344', shared: true, subscriberCount: 16, limit: 16 }])
   assert.equal(f.requests.length, 1)
   const control = f.open('session/control')
   const other = f.open('workspace/follow', { ...f.relay, handshakeInfo: { serverId: 'other' } })

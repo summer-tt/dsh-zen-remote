@@ -10,6 +10,9 @@ export interface SyncServer {
   serverId: string
   displayName: string
   state: typeof states[number]
+  transport?: 'online' | 'offline'
+  readState?: typeof states[number]
+  windows?: readonly { authorization: string, application: string }[]
   lastSuccessAt?: number
   lastError?: string
   failedSince?: number
@@ -46,7 +49,9 @@ export async function readSessionSync(signal: AbortSignal): Promise<SyncServer[]
   return data.servers.filter(row => row && typeof row.serverId === 'string' && row.serverId !== '' &&
     typeof row.displayName === 'string' && states.includes(row.state) &&
     [row.lastSuccessAt, row.failedSince, row.nextRetryAt, row.count].every(n => n === undefined || Number.isSafeInteger(n)) &&
-    (row.lastError === undefined || typeof row.lastError === 'string'))
+    (row.lastError === undefined || typeof row.lastError === 'string') &&
+    (row.readState === undefined || states.includes(row.readState)) &&
+    (row.windows === undefined || (Array.isArray(row.windows) && row.windows.every((item: unknown) => item && typeof item === 'object'))))
 }
 
 export async function requestSessionSync(signal: AbortSignal, reason: Reason, serverId?: string): Promise<number | null | typeof forbidden> {

@@ -62,6 +62,7 @@ import {
 import type { ServerPluginEntry } from './plugin-bridge.js'
 import { IF_VERSION_HEADER, PreviewCache, canonicalJson } from './preview-cache.js'
 import { isPlainObject as isRecord } from './plain-object.js'
+import { readStreamRefusal } from './stream-admission.js'
 
 const RELAY_PROTOCOL = 1
 
@@ -227,6 +228,7 @@ export interface RelayHandshake {
   supportsDraftModelControls?: true
   supportsDraftPermissions?: true
   supportsWorkspaceAdd?: true
+  supportsJobListMany?: boolean
   supportsVerifiedHistoryWindow?: true
   supportsExpectedPromptTurn?: true
   queueActionsVersion?: 2
@@ -1247,6 +1249,8 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     let changed = previous.serverName !== serverName || previous.serverIcon !== serverIcon
     if (deviceName !== undefined && deviceName !== previous.deviceName) changed = true
     if (plugins !== previous.plugins) changed = true
+    const supportsJobListMany = payload.supportsJobListMany === true ? true : undefined
+    if (supportsJobListMany !== previous.supportsJobListMany) changed = true
     const supportsVerifiedHistoryWindow = payload.supportsVerifiedHistoryWindow === true ? true : undefined
     if (supportsVerifiedHistoryWindow !== previous.supportsVerifiedHistoryWindow) changed = true
     const supportsExpectedPromptTurn = payload.supportsExpectedPromptTurn === true ? true : undefined
@@ -1258,6 +1262,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     if (!changed) return
     const {
       serverIcon: _previousServerIcon,
+      supportsJobListMany: _previousJobListMany,
       supportsExpectedPromptTurn: _previousPromptSupport,
       queueActionsVersion: _previousQueueVersion,
       supportsAsyncCompact: _previousCompactSupport,
@@ -1266,6 +1271,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     handshakeInfo = {
       ...previousInfo,
       supportsVerifiedHistoryWindow,
+      ...(supportsJobListMany && { supportsJobListMany }),
       ...(supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
       ...(queueActionsVersion === 2 ? { queueActionsVersion } : {}),
       ...(supportsAsyncCompact === true ? { supportsAsyncCompact: true } : {}),
@@ -1386,6 +1392,9 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       if (code === 'not-shared' || code === 'no-session' || code === 'forbidden-method') {
         return new RelayError(code, message, 403)
       }
+    }
+    if (status === 429 && code === 'too-many-streams') {
+      return new RelayError(code, undefined, status, undefined, readStreamRefusal(error.details))
     }
     if (code !== undefined) return new RelayError(code, message, status, undefined, detailsOf(error))
     // The bad-gateway band carries no relay body of its own — it is what a
@@ -1626,6 +1635,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         ...(payload.supportsDraftPermissions === true ? { supportsDraftPermissions: true } : {}),
         ...(payload.supportsDraftModelControls === true ? { supportsDraftModelControls: true } : {}),
         ...(payload.supportsWorkspaceAdd === true ? { supportsWorkspaceAdd: true } : {}),
+        ...(payload.supportsJobListMany === true ? { supportsJobListMany: true } : {}),
         ...(payload.supportsVerifiedHistoryWindow === true ? { supportsVerifiedHistoryWindow: true } : {}),
         ...(payload.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
         ...(payload.queueActionsVersion === 2 ? { queueActionsVersion: 2 } : {}),
@@ -2579,19 +2589,27 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         // refusal is the same JSON the invoke route answers, mapped the
         // same way. The header clock keeps guarding this leg: a server that
         // answers 4xx headers but never sends the body must not hang the
-        // stream forever (T23a-fix2) — the abort lands here as offline.
+        // stream forever (T23a-fix2). A 429 already answers admission: a
+        // truncated diagnostic payload must not disconnect every other stream.
         let payload: unknown
         try {
           payload = await readPayload(response)
         } catch (error) {
           if (signal?.aborted) return
           checkPath(streamPath)
+          if (response.status === 429) throw new RelayError('too-many-streams', undefined, 429)
           if (error instanceof RelayError) throw error
           noteFailure('offline')
           setState('offline')
           throw new RelayError('offline', messageOf(error))
         }
         checkPath(streamPath)
+        // A proxy or an old Host may return plain text or an unrelated code.
+        // Keep the refusal scoped to this stream and drop arbitrary body text.
+        if (response.status === 429) {
+          const details = isRecord(payload) && isRecord(payload.error) ? readStreamRefusal(payload.error.details) : undefined
+          throw new RelayError('too-many-streams', undefined, 429, undefined, details)
+        }
         throw failureOf(response.status, payload)
       }
       // The 200 itself is a successful response: the link works. Only NOW

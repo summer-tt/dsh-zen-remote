@@ -83,7 +83,10 @@ import { isPlainObject } from './plain-object.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { SessionListRequests, type SessionListDiagnostic } from './session-list-requests.js'
-import { HostSessionSync, type SyncTrigger, type SyncReason, type SessionSyncStatus } from './session-sync.js'
+import { HostSessionSync, WindowSessionSync, syncRequest, type SyncRequest, type SyncTrigger, type SyncReason, type SessionSyncStatus, type WindowStatus } from './session-sync.js'
+import { diagnosticId } from './connection-diagnostics.js'
+import { streamFailureInfo, streamRetryDelay } from './stream-admission.js'
+import { interceptJobBatch } from './job-batch.js'
 import { RelayError, defaultClock } from './relay-client.js'
 import { SharedReadStreams } from './shared-read-streams.js'
 import { CONVERSATION_SEARCH_NAMESPACE } from './conversation-search.js'
@@ -145,6 +148,7 @@ function workspaceAnnotation(client: RelayClient, state = client.state): MergerA
  * half and the workspace-files group). */
 export type SessionField =
   | 'request.sessionId'
+  | 'request.sessionIds'
   | 'request.address'
   | 'request.parentSessionId'
   | 'request.childSessionId'
@@ -264,6 +268,7 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'session/modelCatalogForSession': ['request.sessionId'],
   // job/*
   'job/list': ['request.sessionId'],
+  'job/listMany': ['request.sessionIds'],
   'job/follow': ['request.sessionId'],
   'job/kill': ['request.sessionId'],
   'skills/list': ['request.sessionId'],
@@ -409,6 +414,7 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   'session/follow',
   'session/control',
   'job/list',
+  'job/listMany',
   'job/follow',
   'workspace/follow',
   '$zr/events',
@@ -700,7 +706,11 @@ function normalizeUplinkWindow(raw: unknown): { maxBytes: number; frameOverheadB
   return { maxBytes, frameOverheadBytes }
 }
 
-export interface InterceptFailureRecord {
+type StreamInfo = ReturnType<typeof streamFailureInfo>
+type RecordFailure = (endpoint: string, code: string, info?: StreamInfo) => void
+type SnapshotDiagnostic = WindowStatus & { time: string; serverId: string }
+
+export interface InterceptFailureRecord extends StreamInfo {
   time: string
   endpoint: string
   code: string
@@ -742,6 +752,16 @@ export const INCOMPATIBLE_CALL_CODES: ReadonlySet<string> = new Set([
   'gateway/invocation-unavailable',
 ])
 
+// Stream errors can come from another Host. Never persist arbitrary peer text
+// as an error code alongside a window or device identifier.
+const STREAM_DIAGNOSTIC_CODES = new Set([
+  ...INCOMPATIBLE_CALL_CODES, 'gateway/method-not-found', 'gateway/service-unavailable', 'gateway/internal',
+  'too-many-streams', 'remote-access/denied', 'remote-unsupported', 'remote-mismatch', 'remote-offline',
+  'internal', 'offline', 'server-restart', 'timeout', 'request-timeout', 'bad-response', 'aborted',
+  'unshared', 'not-shared', 'forbidden', 'forbidden-method', 'no-session', 'revoked', 'unpaired',
+  'incompatible', 'relay-unauthorized', 'unauthorized', 'history-route-changed', 'session/not-found',
+])
+
 const MAX_INCOMPATIBLE_CALLS = 50
 
 export type SelfCheckResult = { ok: true } | { ok: false; reason: string }
@@ -770,6 +790,7 @@ export interface InterceptDiagnostics {
   selfCheck?: SelfCheckResult
   recentFailures: InterceptFailureRecord[]
   recentSessionLists?: SessionListDiagnostic[]
+  recentSnapshots?: SnapshotDiagnostic[]
   sessionSync?: Array<SessionSyncStatus & { serverId: string }>
   incompatibleCalls: IncompatibleCallRecord[]
   closedSessions: ClosedSessionRecord[]
@@ -1921,7 +1942,8 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
             ensureSessionPoll()
           }
         } catch (error) {
-          if (alive && !controller.signal.aborted && signal?.aborted !== true) {
+          if (alive && !controller.signal.aborted && signal?.aborted !== true &&
+            !(error instanceof RelayError && error.reason === 'local-subscriber-limit')) {
             recordFailure(endpoint, error instanceof RelayError ? error.code : 'internal')
           }
         } finally {
@@ -2031,7 +2053,8 @@ interface MergedEventsStreamDeps {
   local: AsyncIterable<unknown>
   relay: RelayClient
   signal: AbortSignal | undefined
-  recordFailure: (endpoint: string, code: string) => void
+  recordFailure: RecordFailure
+  windowId?: string
   log: ((format: string, ...args: unknown[]) => void) | undefined
   clock: RelayClock
   summarySync: SessionSummarySync
@@ -2616,6 +2639,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         legServerId = identity.serverId
         const controller = new AbortController()
         currentController = controller
+        let delay: number | undefined
         try {
           const stream = relay.openStream('$zr', 'events', {}, controller.signal)
           let served = false
@@ -2667,7 +2691,10 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
           }
         } catch (error) {
           if (alive && !controller.signal.aborted && signal?.aborted !== true) {
-            recordFailure('$zr/events', error instanceof RelayError ? error.code : 'internal')
+            delay = streamRetryDelay(error, '$zr/events', reopenDelayMs, () => clock.random())
+            recordFailure('$zr/events', error instanceof RelayError ? error.code : 'internal', streamFailureInfo(error, {
+              endpoint: '$zr/events', serverId: legServerId, windowId: deps.windowId, retryDelayMs: delay,
+            }))
           }
         } finally {
           if (currentController === controller) currentController = undefined
@@ -2678,7 +2705,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         const next = relayIdentityOf(relay)
         if (next !== undefined && next.serverId !== legServerId) continue
         if (relay.state === 'online') {
-          await waitReopen(clock, waitOnline, reopenDelayMs)
+          await waitReopen(clock, waitOnline, delay ?? reopenDelayMs)
           reopenDelayMs = Math.min(reopenDelayMs * 2, REMOTE_REOPEN_MAX_MS)
           continue
         }
@@ -3017,7 +3044,8 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
             ensureSessionPoll()
           }
         } catch (error) {
-          if (alive && !slot.removed && !slot.pausedOffline && !controller.signal.aborted && signal?.aborted !== true) {
+          if (alive && !slot.removed && !slot.pausedOffline && !controller.signal.aborted && signal?.aborted !== true &&
+            !(error instanceof RelayError && error.reason === 'local-subscriber-limit')) {
             recordFailure(endpoint, error instanceof RelayError ? error.code : 'internal')
           }
         } finally {
@@ -3287,12 +3315,13 @@ interface MultiSnapshotStreamDeps {
   namespace: string
   method: string
   endpoint: string
+  windowId?: string
   createMerger: () => MultiSnapshotMerger
   local: AsyncIterable<unknown>
   singleRelay?: RelayClient
   pool?: RelayPool
   signal: AbortSignal | undefined
-  recordFailure: (endpoint: string, code: string) => void
+  recordFailure: RecordFailure
   log?: (format: string, ...args: unknown[]) => void
   clock: RelayClock
   watchUninstall: (fn: () => void) => () => void
@@ -3367,6 +3396,7 @@ async function* mergedMultiSnapshotStream(deps: MultiSnapshotStreamDeps): AsyncG
         const controller = new AbortController()
         slot.controller = controller
         let unsupported = false
+        let delay: number | undefined
         try {
           const stream = slot.client.openStream(namespace, method, {}, controller.signal)
           let served = false
@@ -3383,7 +3413,10 @@ async function* mergedMultiSnapshotStream(deps: MultiSnapshotStreamDeps): AsyncG
             markEndpointUnsupported?.(slot.client, endpoint)
             unsupported = true
           } else if (alive && !slot.removed && !controller.signal.aborted && signal?.aborted !== true) {
-            recordFailure(endpoint, error instanceof RelayError ? error.code : 'internal')
+            delay = streamRetryDelay(error, endpoint, slot.reopenDelayMs, () => clock.random())
+            recordFailure(endpoint, error instanceof RelayError ? error.code : 'internal', streamFailureInfo(error, {
+              endpoint, serverId: slot.serverId, windowId: deps.windowId, retryDelayMs: delay,
+            }))
           }
         } finally {
           if (slot.controller === controller) slot.controller = undefined
@@ -3394,7 +3427,7 @@ async function* mergedMultiSnapshotStream(deps: MultiSnapshotStreamDeps): AsyncG
           continue
         }
         if (slot.client.state === 'online') {
-          await waitReopen(clock, waitAny, slot.reopenDelayMs)
+          await waitReopen(clock, waitAny, delay ?? slot.reopenDelayMs)
           slot.reopenDelayMs = Math.min(slot.reopenDelayMs * 2, REMOTE_REOPEN_MAX_MS)
           continue
         }
@@ -3624,6 +3657,8 @@ const HISTORY_ROUTE_CHANGED_MESSAGE = 'The authorized session history route chan
 
 interface PoolEventSlot {
   serverId: string
+  delivery?: WindowSessionSync
+  readAfter?: number
   client: RelayClient
   historyPairing?: object
   historyEvents?: boolean
@@ -3657,7 +3692,9 @@ interface MergedEventsStreamMultiDeps {
   local: AsyncIterable<unknown>
   pool: RelayPool
   signal: AbortSignal | undefined
-  recordFailure: (endpoint: string, code: string) => void
+  recordFailure: RecordFailure
+  windowId: string
+  recordSnapshot(serverId: string, status: WindowStatus): void
   log: ((format: string, ...args: unknown[]) => void) | undefined
   clock: RelayClock
   summarySync: SessionSummarySync
@@ -3666,7 +3703,7 @@ interface MergedEventsStreamMultiDeps {
   incremental: boolean
   hostSync(serverId: string, client: RelayClient, pairing?: object): HostSessionSync
   nextRevision(): number
-  watchListRefresh(refresh: (clientId?: string) => void): () => void
+  watchListRefresh(refresh: (clientId?: string, sync?: SyncRequest) => boolean): () => void
   getRemoteDefault: (serverId: string) => unknown
   watchPool(fn: () => void): () => void
   isServerTransientOffline?: (serverId: string) => boolean
@@ -3817,7 +3854,42 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   // A browser peer may serve several windows running different Core versions.
   let eventClientId: string | undefined
   let snapshots = false
+  let receipts = false
   const verifiedHosts = new Set<string>()
+  const requiresRoute = (slot: PoolEventSlot) => slot.historyPairing !== undefined || verifiedHosts.has(slot.serverId)
+  const authorizedRoute = (slot: PoolEventSlot) => {
+    const route = slot.historyRoute
+    return !requiresRoute(slot) || (historyRoutesReplayed && route !== undefined && !route.controller.signal.aborted &&
+      deps.history?.liveOwner() === true && (!route.cacheAuthorization ||
+        route.cacheAuthorization === deps.history.cacheAuthorizations.get(slot.serverId)))
+  }
+  const notifySync = (slot: PoolEventSlot, state: 'pending' | 'failed' | 'revoked') => {
+    if (!receipts || !alive || !eventClientId) return
+    channel.push({ type: 'emit', event: 'api-session/relay-sync-state', args: [{
+      serverId: slot.serverId, relayEventClientId: eventClientId, requiresRoute: requiresRoute(slot), state,
+    }] })
+  }
+  const trackWindow = (slot: PoolEventSlot): void => {
+    if (!receipts || slot.delivery) return
+    slot.delivery = new WindowSessionSync(deps.windowId, clock,
+      () => syncSlot(slot, [], true, 'retry'), () => notifySync(slot, 'failed'),
+      status => deps.recordSnapshot(slot.serverId, status))
+    slot.sync.track(slot, slot.delivery)
+  }
+  // Break only this reader's association with the previous read. Other windows
+  // may still be entitled to finish it. A later authorization starts a fresh read.
+  const invalidateDelivery = (slot: PoolEventSlot, revoked = false): void => {
+    if (!slot.delivery) return
+    slot.delivery.pending(revoked ? 'revoked' : 'waiting', true)
+    // The active route sets the lower bound when it opens. Negotiating the
+    // receipt protocol alone does not change an existing authorization.
+    if (revoked || !authorizedRoute(slot)) slot.readAfter = deps.sessionLists.lastStarted
+    if (slot.pendingList) {
+      retainPendingIds(slot)
+      delete slot.pendingList
+    }
+    notifySync(slot, revoked ? 'revoked' : 'pending')
+  }
   const syncSlot = (slot: PoolEventSlot, ids: string[], reconcile: boolean, reason: SyncReason = 'summary'): void => {
     if (!alive || !localOpened || slot.removed || slot.client.state !== 'online') return
     const { serverId, summaryServingPeriod: period } = slot
@@ -3825,6 +3897,10 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     // Renegotiate on a fresh Core generation before delivering its rows.
     if (snapshots && verifiedHosts.has(serverId) && slot.historyPairing === undefined) {
       onLocalLegEnded()
+      return
+    }
+    if (slot.delivery && !authorizedRoute(slot)) {
+      for (const id of ids) slot.retryIds.add(id)
       return
     }
     if (slot.pendingList?.period === period) {
@@ -3838,6 +3914,9 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     }
     const round = { period, requested: ids, queued: new Set<string>(), changed: new Set<string>(), active: new Set<string>(), reconcile }
     slot.pendingList = round
+    const delivery = slot.delivery
+    const routeEpoch = slot.historyRoute?.epoch
+    delivery?.pending(routeEpoch ? 'ready' : 'legacy', reason === 'manual' || reason === 'refresh')
     const seq = ++statusSeq
     const pairing = deps.sessionLists.pairingOf(slot.client, serverId)
     const settled = slot.sync.start(reason, slot)
@@ -3845,11 +3924,11 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     const current = () => alive && !slot.removed && slots.get(serverId) === slot && slot.summaryServingPeriod === period &&
       deps.history?.liveOwner() !== false && pairing !== undefined && deps.sessionLists.pairingOf(slot.client, serverId) === pairing
     void deps.sessionLists.read(slot.client, serverId, { _request: {} },
-      reconcile ? ['summary', 'status'] : ['summary'], listLifetime.signal).then(value => {
+      reconcile ? ['summary', 'status'] : ['summary'], listLifetime.signal, slot.readAfter).then(value => {
       if (slot.pendingList !== round) return
       delete slot.pendingList
       if (!current() || !isPlainObject(value) || !Array.isArray(value.items)) return
-      if (snapshots && authorization !== slot.authorizationRevision) {
+      if (snapshots && (authorization !== slot.authorizationRevision || (delivery && !authorizedRoute(slot)))) {
         // A share change can invalidate several rows. Read under the new
         // authorization rather than treating omissions in the old read as final.
         settled(undefined, undefined, false)
@@ -3861,7 +3940,8 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       const batch = snapshots && round.reconcile
       const snapshotItems: Record<string, unknown>[] = []
       const authRevision = slot.authorizationRevision
-      const authorized = () => current() && authRevision === slot.authorizationRevision
+      const authorized = () => current() && authRevision === slot.authorizationRevision && delivery === slot.delivery &&
+        (!delivery || (slot.historyRoute?.epoch === routeEpoch && authorizedRoute(slot)))
       // Core applies a batch once. Draft cleanup and completion notifications
       // also listen to these two events, independently of the session list.
       const revision = batch ? deps.nextRevision() : undefined
@@ -3921,15 +4001,18 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         if (batch) snapshotItems.push(summary)
         else publish({ type: 'emit', event: 'api-session/added', args: [summary] })
       }
-      if (batch) {
+      if (batch && revision !== undefined) {
         // A create can be acknowledged before its row is visible in a list.
         const protectedIds = new Set(round.changed)
         for (const id of active) if (!returned.has(id)) protectedIds.add(id)
         for (const [id, live] of liveStatusSeq) {
           if (live > seq && !returned.has(id) && fromVirtual(id)?.serverId === serverId) protectedIds.add(id)
         }
+        delivery?.delivered(revision, routeEpoch, authorized, complete)
         channel.push({ type: 'emit', event: 'api-session/relay-snapshot', args: [{
           serverId, revision, complete, items: snapshotItems, changedSessionIds: [...protectedIds],
+          ...(delivery && { relaySyncVersion: 1, relayEventClientId: eventClientId }),
+          ...(delivery && routeEpoch && { routeEpoch }),
         }] }, authorized)
         for (const notification of notifications) channel.push(notification, authorized)
       }
@@ -3949,6 +4032,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       delete slot.pendingList
       if (!current()) return
       settled(error)
+      delivery?.fail('read-failed', slot.sync.snapshot().readState !== 'retrying')
       // Legacy relays return a bare timeout. Keep their bounded ID retries,
       // while HostSessionSync owns the shared backoff for request-timeout.
       for (const id of new Set([...ids, ...round.queued])) {
@@ -3976,6 +4060,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     for (const [slot, requested] of byHost) syncSlot(slot, requested, snapshots)
   }
   const noteFirstOnline = (slot: PoolEventSlot): void => {
+    if (slot.delivery && !requiresRoute(slot)) notifySync(slot, 'pending')
     const carryIds = new Set([...pendingOfflineIds, ...askAttempts.keys()])
     for (const id of carryIds) {
       if (fromVirtual(id)?.serverId !== slot.serverId) continue
@@ -4094,7 +4179,10 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     for (const frame of pendingCacheRevocations.splice(0)) channel.push(frame)
     announceSuspended()
     for (const slot of [...slots.values()]) {
-      if (slot.historyRoute !== undefined) historyRouteFrame(slot.historyRoute, true)
+      if (slot.historyRoute !== undefined) {
+        historyRouteFrame(slot.historyRoute, true)
+        if (slot.delivery) syncSlot(slot, [], true, 'reconnect')
+      }
     }
   }
   const HISTORY_OWNER_FALLBACK_MS = 250
@@ -4110,7 +4198,10 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   const offCacheRevocation = deps.history?.watchCacheRevocation((serverId, authorization) => {
     if (authorization.peer !== deps.history?.peer) return
     const slot = slots.get(serverId)
-    if (slot) slot.authorizationRevision++
+    if (slot) {
+      slot.authorizationRevision++
+      invalidateDelivery(slot)
+    }
     const frame = { type: 'emit', event: 'api-session/history-route', args: [{
       serverId, routeEpoch: randomUUID(), available: false,
       revokedCacheEpoch: authorization.cacheEpoch, cacheRevision: authorization.cacheRevision,
@@ -4182,6 +4273,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     deps.history?.change(route, false, keep)
     route.controller.abort()
     if (localOpened) historyRouteFrame(route, false, keep)
+    if (!slot.removed) invalidateDelivery(slot)
   }
   /**
    * The continuityEpoch for a NEW leg on `slot` authorized under `shareEpoch`:
@@ -4267,11 +4359,12 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       ...(shareEpoch !== undefined && slot.client.handshakeInfo?.queueActionsVersion === 2 ? { queueActionsVersion: 2 as const } : {}),
     }
     slot.historyRoute = route
+    slot.readAfter = deps.sessionLists.lastStarted
     deps.history.change(route, true)
     if (localOpened) historyRouteFrame(route, true)
     // A fast reconnect read can arrive while Core still has a suspended
     // history route. Publish again after the route becomes usable.
-    if (snapshots && slot.authorizationRevision > 0) syncSlot(slot, [], true, 'reconnect')
+    if (snapshots && (slot.delivery || slot.authorizationRevision > 0)) syncSlot(slot, [], true, 'reconnect')
     return true
   }
 
@@ -4287,6 +4380,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         // Cleared per leg: only a LINK-fact death of THIS leg (the catch
         // below) may turn the route close into a suspend.
         slot.linkDownAtEnd = false
+        let delay: number | undefined
         try {
           slot.historyEvents = deps.history !== undefined && slot.historyPairing !== undefined &&
             slot.client.handshakeInfo?.supportsVerifiedHistoryWindow === true
@@ -4381,7 +4475,11 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
           slot.linkDownAtEnd = error instanceof RelayError && LINK_DOWN_CODES.has(error.code) &&
             alive && !slot.removed
           if (alive && !slot.removed && !controller.signal.aborted && signal?.aborted !== true) {
-            recordFailure('$zr/events', error instanceof RelayError ? error.code : 'internal')
+            delay = streamRetryDelay(error, '$zr/events', slot.reopenDelayMs, () => clock.random())
+            recordFailure('$zr/events', error instanceof RelayError ? error.code : 'internal', streamFailureInfo(error, {
+              serverId: slot.serverId, endpoint: '$zr/events', windowId: deps.windowId, retryDelayMs: delay,
+            }))
+            if (!slot.historyRoute && requiresRoute(slot)) slot.delivery?.fail('events-unavailable')
           }
         } finally {
           // `linkDownAtEnd` classifies a death THIS catch saw as a link
@@ -4401,7 +4499,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         slot.shownEvents = new Set()
         if (!alive || slot.removed) return
         if (slot.client.state === 'online') {
-          await waitReopen(clock, waitAny, slot.reopenDelayMs)
+          await waitReopen(clock, waitAny, delay ?? slot.reopenDelayMs)
           slot.reopenDelayMs = Math.min(slot.reopenDelayMs * 2, REMOTE_REOPEN_MAX_MS)
           continue
         }
@@ -4421,6 +4519,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     }
   }
   const retireSlot = (serverId: string, slot: PoolEventSlot): void => {
+    invalidateDelivery(slot, deps.isServerTransientOffline?.(serverId) !== true)
     slots.delete(serverId)
     slot.removed = true
     slot.offSync()
@@ -4526,10 +4625,13 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         offSync: () => {},
       }
       slot.offSync = slot.sync.subscribe(slot, reason => syncSlot(slot, [], true, reason))
+      trackWindow(slot)
+      if (slot.delivery) invalidateDelivery(slot)
       slot.offState = slot.client.subscribe((state) => {
         if (state !== 'online') {
           retainPendingIds(slot)
           slot.sync.pause()
+          if (!slot.historyRoute) invalidateDelivery(slot)
         }
         try {
           const firstOnline = state === 'online' && slot.stateSeen !== 'online'
@@ -4546,6 +4648,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
             }
             dropSuspendedContinuity(serverId)
             slot.controller?.abort()
+            invalidateDelivery(slot, true)
             slot.retryIds.clear()
             retireServerSessions(serverId, [...(deps.listedRows.get(serverId) ?? [])])
             deps.listedRows.delete(serverId)
@@ -4603,11 +4706,30 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   }
 
   const offSyncRequest = deps.summarySync.onForwardedSessionIds(runSummarySync)
-  const offList = deps.watchListRefresh(clientId => {
-    if (clientId !== undefined && eventClientId !== clientId) return
+  const offList = deps.watchListRefresh((clientId, request) => {
+    if (clientId !== undefined && eventClientId !== clientId) return false
+    if (!alive || deps.history?.liveOwner() === false) return false
+    if (request?.receipt) {
+      slots.get(request.receipt.serverId)?.delivery?.receive(request.receipt)
+      return true
+    }
+    if (receipts && !request) return false
+    if (request?.serverId && (!receipts || slots.get(request.serverId)?.client.state !== 'online')) return false
     const negotiating = !snapshots && clientId !== undefined
     if (negotiating) snapshots = true
-    for (const slot of slots.values()) syncSlot(slot, [], true, negotiating ? 'negotiate' : 'refresh')
+    const activate = request !== undefined && !receipts
+    if (activate) receipts = true
+    for (const slot of slots.values()) {
+      if (activate) {
+        trackWindow(slot)
+        invalidateDelivery(slot, slot.client.state === 'revoked' || slot.client.state === 'unpaired')
+      } else if (request?.serverId && request.serverId !== slot.serverId) continue
+      // The route notification itself can prompt Core to request a fresh read.
+      // A read under that same route is already on its way to this window.
+      if (request?.serverId && slot.delivery?.snapshot().application === 'delivered') continue
+      syncSlot(slot, [], true, negotiating ? 'negotiate' : 'refresh')
+    }
+    return true
   })
   const offPool = deps.watchPool(() => {
     try {
@@ -5384,9 +5506,14 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   }
   const wrappers: Record<string, unknown> = {}
 
-  const recordFailure = (endpoint: string, code: string): void => {
+  const recentSnapshots: SnapshotDiagnostic[] = []
+  const streamWindows = new WeakMap<AbortSignal, string>()
+  const windowOf = (signal?: AbortSignal) => signal && streamWindows.get(signal)
+  const recordFailure: RecordFailure = (endpoint, code, info) => {
     if (failures.length >= MAX_FAILURES) failures.shift()
-    failures.push({ time: new Date().toISOString(), endpoint, code })
+    const stream = info !== undefined || endpoint === 'job/listMany'
+    const recorded = stream && !STREAM_DIAGNOSTIC_CODES.has(code) ? 'relay-error' : code
+    failures.push({ time: new Date().toISOString(), endpoint, code: recorded, ...info })
     // T42: validation-shaped refusals additionally land in the incompatible
     // ring — every remote failure funnels through this one function, so the
     // classification cannot drift between the invoke and stream routes.
@@ -5421,11 +5548,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     const { serverId, client, displayName, historyPairing } = entry
     if (!serverId || entry.historyPairingReplacing || client.state === 'revoked' || client.state === 'unpaired') return []
     const status = hostSync(serverId, client, historyPairing).snapshot()
+    status.transport = client.state === 'online' ? 'online' : 'offline'
     if (client.state !== 'online') status.state = 'stale'
     return [{ ...status, serverId, displayName }]
   })
   let revision = 0
-  type ListRefresh = (clientId?: string, requester?: unknown) => void
+  type ListRefresh = (clientId?: string, requester?: unknown, sync?: SyncRequest) => boolean | void
   const listRefresh = new Set<ListRefresh>()
   const watchListRefresh = (refresh: ListRefresh): (() => void) => {
     listRefresh.add(refresh)
@@ -5992,7 +6120,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
       throw new CodedStreamError(code, copy().closed)
     }
-    recordFailure(endpoint, code)
+    recordFailure(endpoint, code, streamFailureInfo(error, { serverId, endpoint, windowId: windowOf(signal) }))
     if (!(error instanceof RelayError) || !LINK_DOWN_CODES.has(code)) {
       throw new CodedStreamError(code, messageOf(error))
     }
@@ -6026,6 +6154,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     signal: AbortSignal | undefined,
     open: () => AsyncIterable<unknown>,
     checkRoute?: () => void,
+    windowId?: string,
   ): AsyncGenerator<unknown> {
     const identity = client.historyAdmissionIdentity
     let emitted = false
@@ -6050,8 +6179,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         const unsubscribe = client.subscribe(() => { if (!stillAdmitted()) changed.abort() })
         const waitSignal = signal === undefined ? changed.signal : AbortSignal.any([signal, changed.signal])
         const base = 250 * 2 ** attempt
+        const retryDelayMs = base + Math.floor(clock.random() * base)
+        recordFailure('session/follow', error.code, streamFailureInfo(error, { endpoint: 'session/follow', serverId, windowId, retryDelayMs }))
         try {
-          await delayWait(waitSignal, base + Math.floor(clock.random() * base))
+          await delayWait(waitSignal, retryDelayMs)
         } finally {
           unsubscribe()
         }
@@ -6084,7 +6215,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       leaveForeground = enterForeground(route.serverId)
       const routeSignal = historyRouteSignal(route, signal)
       const stream = openHistoryWithAdmissionRetry(route.serverId, route.client, routeSignal,
-        () => route.client.openStream('session', 'follow', args, routeSignal, { historyEventLeg: route.leg }), checkRoute)
+        () => route.client.openStream('session', 'follow', args, routeSignal, { historyEventLeg: route.leg }), checkRoute, windowOf(signal))
       for await (const frame of stream) {
         if (callerAborted()) return
         checkRoute()
@@ -6103,6 +6234,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (callerAborted()) return
       if (!isCurrentHistoryRoute(route)) throwRecorded(endpoint, HISTORY_ROUTE_CHANGED, HISTORY_ROUTE_CHANGED_MESSAGE)
       const code = error instanceof RelayError ? error.code : 'internal'
+      if (code === 'too-many-streams') {
+        recordFailure(endpoint, code, streamFailureInfo(error, { endpoint, serverId: route.serverId, windowId: windowOf(signal) }))
+        throw new CodedStreamError(code, code)
+      }
       if (error instanceof RelayError && (code === 'unshared' || code === 'not-shared')) {
         for (const parts of claimed) {
           registerClosed(toVirtual(parts.serverId, parts.id), closedReasonOf(error))
@@ -6293,7 +6428,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         const openingSignal = upstreamAbort.signal
         const upstream = openHistoryWithAdmissionRetry(serverId, openingClient, openingSignal,
           () => openingClient.openStream('session', 'follow', clone, openingSignal,
-            cachedInitial.stale ? undefined : { knownCursor: cachedInitial.cursor }))
+            cachedInitial.stale ? undefined : { knownCursor: cachedInitial.cursor }), undefined, windowOf(signal))
         iter = upstream[Symbol.asyncIterator]()
         return iter.next()
       } catch (err) {
@@ -6472,6 +6607,22 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     signal: AbortSignal | undefined,
     peer: unknown,
   ): Promise<unknown> {
+    const request = isPlainObject(args) ? args._request : undefined
+    const sync = pool && syncRequest(request)
+    if (isPlainObject(request) && request.relaySyncVersion !== undefined && !sync) {
+      return failEnvelope(endpoint, 'gateway/arguments-invalid', 'Invalid relay sync request')
+    }
+    if (isPlainObject(request) && (request.relaySyncAck !== undefined || request.relaySyncServerId !== undefined)) {
+      if (!sync?.serverId) return failEnvelope(endpoint, 'gateway/arguments-invalid', 'Invalid relay sync request')
+      // Targeted refreshes and receipts belong to this gateway generation.
+      // Neither needs a new local list or any other Host's data.
+      let bound = false
+      if (installed && !signal?.aborted) {
+        for (const refresh of listRefresh) if (refresh(sync.clientId, peer, sync)) bound = true
+      }
+      if (!bound && !sync.receipt) return failEnvelope(endpoint, 'gateway/service-unavailable', 'Relay window is not bound')
+      return { ok: true, value: { items: [], relaySnapshotVersion: 1, relaySyncVersion: 1 } }
+    }
     const localEnvelope = (await (chainTarget.dispatchRpc as (this: unknown, ...callArgs: unknown[]) => unknown).call(
       raw,
       endpoint,
@@ -6480,29 +6631,34 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       peer,
     )) as unknown
     if (!isPlainObject(localEnvelope) || localEnvelope.ok !== true) return localEnvelope
-    const request = isPlainObject(args) ? args._request : undefined
     if (isPlainObject(request) && request.cursor !== undefined) return localEnvelope
     // The caller explicitly consumes $events. Its stream can open AFTER the
     // speculative PWA fetch, in which case ready initiates the first sync.
     const confirmed = isPlainObject(request) && request.relaySnapshotVersion === 1 &&
       typeof request.relayEventClientId === 'string' && request.relayEventClientId.length > 0 && Object.keys(request).length === 3
-    if (installed && isPlainObject(request) && request.incrementalRelay === true && (Object.keys(request).length === 1 || confirmed) &&
+    if (installed && isPlainObject(request) && request.incrementalRelay === true && (Object.keys(request).length === 1 || confirmed || sync) &&
       isPlainObject(localEnvelope.value) && Array.isArray(localEnvelope.value.items)) {
       incrementalRequested = true
       const servers = new Set(transientOfflineServers)
+      const relaySyncServers: string[] = []
       if (pool) {
-        for (const { serverId, client, historyPairingReplacing } of pool.entries()) {
-          if (serverId && !historyPairingReplacing && client.state !== 'unpaired' && client.state !== 'revoked') servers.add(serverId)
+        for (const { serverId, client, historyPairing, historyPairingReplacing } of pool.entries()) {
+          if (!serverId || historyPairingReplacing || client.state === 'unpaired' || client.state === 'revoked') continue
+          servers.add(serverId)
+          if (isHistoryBrowser(peer) && historyPairing && client.handshakeInfo?.supportsVerifiedHistoryWindow === true) {
+            relaySyncServers.push(serverId)
+          }
         }
       } else {
         const id = singleGetServerId()
         if (id && singleRelay.state !== 'unpaired' && singleRelay.state !== 'revoked') servers.add(id)
       }
       if (installed && !signal?.aborted) {
-        for (const refresh of listRefresh) refresh(confirmed ? request.relayEventClientId as string : undefined, peer)
+        const clientId = sync?.clientId ?? (confirmed ? request.relayEventClientId as string : undefined)
+        for (const refresh of listRefresh) refresh(clientId, peer, sync)
       }
       return { ...localEnvelope, value: { ...localEnvelope.value, deferredRelayServers: [...servers],
-        ...(pool ? { relaySnapshotVersion: 1 } : {}),
+        ...(pool ? { relaySnapshotVersion: 1, relaySyncVersion: 1, relaySyncServers } : {}),
       } }
     }
     if (pool !== undefined) {
@@ -7093,6 +7249,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       )
     }
     counters.openWireStream += 1
+    const windowId = isPlainObject(control) ? diagnosticId(control.diagnosticConnectionId) : undefined
+    if (windowId && signal) streamWindows.set(signal, windowId)
     const probe = isPlainObject(payload) ? probePayloads.get(payload) : undefined
     if (probe !== undefined) probe.entered = true
     if (endpoint === '$events') {
@@ -7106,14 +7264,20 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           return mergedEventsStreamMulti({
             local,
             pool,
+            windowId: windowId ?? randomUUID(),
+            recordSnapshot(serverId, status) {
+              if (recentSnapshots.length >= 128) recentSnapshots.shift()
+              recentSnapshots.push({ time: new Date().toISOString(), serverId, ...status })
+            },
             signal,
             recordFailure,
             log,
             clock,
             summarySync,
             sessionLists,
-            watchListRefresh: refresh => watchListRefresh((id, requester) => {
-              if (id === undefined || requester === peer) refresh(id)
+            watchListRefresh: refresh => watchListRefresh((id, requester, sync) => {
+              if (id === undefined || requester === peer) return refresh(id, sync)
+              return false
             }),
             listedRows, incremental: incrementalRequested,
             hostSync, nextRevision: () => ++revision,
@@ -7198,6 +7362,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         return mergedEventsStream({
           local,
           relay: singleRelay,
+          windowId,
           incremental: incrementalRequested,
           signal,
           recordFailure,
@@ -7211,6 +7376,30 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       })()
     }
     const args = argsOf(payload)
+    if (endpoint === 'job/listMany') {
+      let batch: AsyncIterable<unknown> | undefined
+      try {
+        batch = interceptJobBatch(args, {
+          signal, validate, throwRecorded, watchPool, watchUninstall,
+          current(serverId, client) {
+            if (!pool) return installed && singleGetServerId() === serverId && singleRelay === client
+            const entry = pool.getByServerId(serverId)
+            return installed && entry?.client === client && !entry.historyPairingReplacing
+          },
+          onFailure(serverId, error) {
+            recordFailure(endpoint, 'too-many-streams', streamFailureInfo(error, { serverId, endpoint, windowId }))
+            throw new CodedStreamError('too-many-streams', 'too-many-streams')
+          },
+        })
+      } catch (error) {
+        releaseUplink(uplink)
+        throw error
+      }
+      if (batch !== undefined) {
+        releaseUplink(uplink)
+        return batch
+      }
+    }
     const fields = allClientFields(endpoint)
     const virtuals = collectVirtuals(fields, args)
     if (virtuals.length === 0) {
@@ -7245,6 +7434,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           const local = await open.call(raw, endpoint, payload, uplink, peer, signal, control, uplinkWindow)
           if (!isAsyncIterable(local)) return local
           return mergedMultiSnapshotStream({
+            windowId,
             namespace: isSessionStatus ? 'sessionStatus' : 'forgePanel',
             method: isSessionStatus ? 'follow' : 'changeRequestStates',
             endpoint,
@@ -7607,6 +7797,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         ...(selfCheck !== undefined ? { selfCheck } : {}),
         recentFailures: [...failures],
         recentSessionLists: [...sessionLists.recent],
+        recentSnapshots: [...recentSnapshots],
         ...(pool && installed && { sessionSync: sessionSyncStatus().map(({ displayName, ...row }) => row) }),
         incompatibleCalls: [...incompatible],
         closedSessions: [...closedSessions].map(([sessionId, reason]) => ({ sessionId, reason })),

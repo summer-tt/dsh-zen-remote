@@ -17,9 +17,12 @@ export declare class SessionListRequests {
     private readonly received;
     private readonly failure;
     private readonly pending;
+    private sequence;
+    /** A new route may share reads begun after authorization, never a pre-authorization read. */
+    get lastStarted(): number;
     readonly recent: SessionListDiagnostic[];
     constructor(clock: RelayClock, pairingOf: (client: RelayClient, serverId: string) => object | undefined, received: (serverId: string, value: unknown, fromList: boolean) => void, failure: (endpoint: string, code: string) => void);
-    read(client: RelayClient, serverId: string, args: object, sources: Source[], signal?: AbortSignal): Promise<unknown>;
+    read(client: RelayClient, serverId: string, args: object, sources: Source[], signal?: AbortSignal, after?: number): Promise<unknown>;
     checkPairings(): void;
     unshare(serverId: string, sessionId: string): void;
     invalidate(serverId?: string): void;

@@ -6,6 +6,7 @@ import { type ListDraftFileCandidates } from './new-conversation/draft-file-cand
 import { type DraftControlsAddress, type DraftModelControls } from './new-conversation/model-controls.js';
 import type { ShareStore } from './share-store.js';
 import { type DeferredRewindTracker } from './share-ops.js';
+import { type StreamRefusal } from './stream-admission.js';
 import type { ServerPluginEntry, BridgeRegistry } from './plugin-bridge.js';
 import { type PluginTunnelRoutes } from './plugin-tunnel.js';
 import type { PluginLoopback } from './plugin-loopback.js';
@@ -128,6 +129,8 @@ export interface RelayHandlerOptions {
     supportsExpectedPromptTurn?: () => boolean;
     /** Whether the current SessionController implements the advanced queue RPC. */
     supportsQueueActions?: () => boolean;
+    /** Advertise only when the current JobController provides the batch stream. */
+    supportsJobListMany?: () => boolean;
     /** Whether the Host has the native command runtime needed by detached compact.
      *  Authenticated callers are peers (`peer:<nodeId>`) and paired desktop
      *  devices alike: the admission below only requires a device id plus this
@@ -177,6 +180,7 @@ export interface RelayHandlerOptions {
     heartbeatMs?: number;
     /** Live per-device stream limit, accepted from 1 to 128 and defaulting to 32. */
     maxStreamsPerDevice?: () => unknown;
+    onStreamRefused?: (report: StreamRefusal) => void;
     /** How long a stream's finish may wait for a backed-up write buffer to
      * drain before the response is destroyed (T43-A: a client that stopped
      * reading must not pin the viewer count and the device budget forever);

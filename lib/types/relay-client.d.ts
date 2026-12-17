@@ -103,6 +103,7 @@ export interface RelayHandshake {
     supportsDraftModelControls?: true;
     supportsDraftPermissions?: true;
     supportsWorkspaceAdd?: true;
+    supportsJobListMany?: boolean;
     supportsVerifiedHistoryWindow?: true;
     supportsExpectedPromptTurn?: true;
     queueActionsVersion?: 2;

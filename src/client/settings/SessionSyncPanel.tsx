@@ -100,17 +100,28 @@ export function SessionSyncPanel({ t }: PropsLocale<typeof NS>) {
           </div>
           {servers.map(row => {
             const name = row.displayName || row.serverId
+            const windows = row.windows ?? []
+            const applied = windows.filter(window => window.application === 'applied').length
+            const authorized = windows.filter(window => window.authorization === 'ready').length
+            const verified = windows.filter(window => window.authorization !== 'legacy').length
+            const readOnly = row.state === 'ready' && !windows.length
             return (
               <div className="zr-settings-field" key={row.serverId}>
                 <div className="zr-settings-head">
                   <strong className="zr-settings-head-title">{name}</strong>
-                  <span className="zr-settings-badge" data-warn={isStale(row, now) || undefined}>{t(`sync.state.${row.state}`)}</span>
+                  <span className="zr-settings-badge" data-warn={isStale(row, now) || undefined}>{readOnly ? t('sync.listRead') : t(`sync.state.${row.state}`)}</span>
                   <button type="button" disabled={busy !== undefined} aria-label={t('sync.host', { name })} onClick={() => submit.current(row.serverId)}>
                     {busy === row.serverId ? t('sync.sending')
                       : row.failedSince !== undefined && now - row.failedSince >= 120_000 ? t('sync.retryNow') : t('sync.one')}
                   </button>
                 </div>
                 {feedback(row.serverId)}
+                {row.transport && <p className="zr-settings-hint">
+                  {row.transport === 'online' ? t('sync.connected') : t('sync.disconnected')}
+                  {row.readState === 'ready' && <> · {t('sync.listRead')}</>}
+                  {verified > 0 && <> · {t('sync.authorized', { count: authorized, total: verified })}</>}
+                  {windows.length > 0 && <> · {t('sync.applied', { count: applied, total: windows.length })}</>}
+                </p>}
                 <p className="zr-settings-hint">
                   {row.lastSuccessAt === undefined ? t('sync.never') : t('sync.last', { time: time(row.lastSuccessAt) })}
                   {row.count !== undefined && <> · {t('sync.count', { count: row.count })}</>}
