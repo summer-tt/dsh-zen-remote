@@ -1903,6 +1903,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         const handler = createRelayHandler({
           secret: relaySecret,
           store,
+          diagnostic,
+          isSessionControllerMissing: () => relayCtx.reflect.get('sessionController') === undefined,
           gateway: createLocalOnlyGateway(gatewayService),
           maxStreamsPerDevice: () => unwrapVolatile(config.maxStreamsPerDevice),
           onStreamRefused: report => ring.push('warn', 'stream.refused %s', JSON.stringify(report)),
@@ -2607,6 +2609,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       }
       const handle = installIntercept({
         raw,
+        diagnostic,
         localDshVersion: resolveDshVersion(),
         // MS-5 POOL mode: routing and merging read the relay pool — every
         // call/stream/event rides the virtual id's serverId half to ITS

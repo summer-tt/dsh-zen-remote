@@ -43,6 +43,7 @@ import { gzip } from 'node:zlib'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { NewConversationError, isManagedConversation } from './new-conversation/index.js'
 import { authenticatedRelaySession } from './peer/mux.js'
+import type { ConnectionDiagnostic, RelayReason } from './connection-diagnostics.js'
 import { DRAFT_SKILL_CANDIDATES_METHOD, draftSkillRows, draftSkillsUnsupported, parseDraftSkillRequest, type ListDraftSkillCandidates } from './new-conversation/draft-skill-candidates.js'
 import {
   DRAFT_FILE_CANDIDATES_METHOD, draftFileCandidateRows, draftFileCandidatesUnsupported, parseDraftFileCandidatesRequest,
@@ -152,6 +153,8 @@ const MAX_SNAPSHOTS_GLOBAL = 3
 const EVENT_REGISTRY_LIMIT = 500
 
 const DEFAULT_HEARTBEAT_MS = 15_000
+// The relay's first three retries start after 1, 2 and 5 seconds plus jitter.
+const PEER_CONTROLLER_GRACE_MS = 8_000
 
 const DEFAULT_END_DRAIN_TIMEOUT_MS = 5_000
 
@@ -253,6 +256,10 @@ export interface RelayHandlerOptions {
   supportsWorkspaceAdd?: () => boolean
   /** Current SessionController instance, when it supports the authoritative window. */
   getHistoryWindowService?: () => object | undefined
+  /** Only an absent controller can still be starting. A registered legacy one is definitive. */
+  isSessionControllerMissing?: () => boolean
+  diagnostic?: ConnectionDiagnostic
+  clock?: { now(): number }
   /** Whether the current SessionController enforces an exact turn on prompt admission. */
   supportsExpectedPromptTurn?: () => boolean
   /** Whether the current SessionController implements the advanced queue RPC. */
@@ -1260,6 +1267,26 @@ interface EventsSubscription {
  */
 export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
   const { secret, store, gateway, serverInfo } = options
+  let controllerMissingSince: number | undefined
+  let lastHandshakeReason: RelayReason<'relay.history_handshake'> | undefined
+  // PeerMux can authenticate before Cordis registers sessionController. A successful
+  // handshake without the flag would revoke every verified route on the next scan.
+  // Keep one deadline per Host, so new requests never extend it for other peers.
+  const canCompletePeerHandshake = (verified: boolean): boolean => {
+    let reason: RelayReason<'relay.history_handshake'> = verified ? 'history-service-ready' : 'history-unsupported'
+    if (!verified && options.isSessionControllerMissing?.() === true) {
+      const now = options.clock?.now() ?? performance.now()
+      controllerMissingSince ??= now
+      if (now - controllerMissingSince < PEER_CONTROLLER_GRACE_MS) reason = 'history-service-pending'
+    } else {
+      controllerMissingSince = undefined
+    }
+    if (reason !== lastHandshakeReason) {
+      lastHandshakeReason = reason
+      try { options.diagnostic?.('relay.history_handshake', 'info', { reason }) } catch {}
+    }
+    return reason !== 'history-service-pending'
+  }
   const heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS
   const endDrainTimeoutMs = options.endDrainTimeoutMs ?? DEFAULT_END_DRAIN_TIMEOUT_MS
   const uploadCapBytes = options.uploadCapBytes ?? DEFAULT_UPLOAD_CAP_BYTES
@@ -1588,8 +1615,14 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       }
       const deviceHeader = headerValue(req, 'x-zen-remote-device') ?? ''
       const ordinaryDevice = deviceHeader !== '' && !deviceHeader.startsWith('peer:')
-      const verifiedHistory = (ordinaryDevice || authenticatedRelaySession(req) !== undefined)
+      const authenticatedPeer = authenticatedRelaySession(req) !== undefined
+      const verifiedHistory = (ordinaryDevice || authenticatedPeer)
         && options.getHistoryWindowService?.() !== undefined
+      if (authenticatedPeer && !canCompletePeerHandshake(verifiedHistory)) {
+        // Older clients already map a 503 without an RPC error code to retryable offline.
+        responseJson(res, 503, { ok: false, reason: 'history-service-pending' })
+        return
+      }
       let plugins: Record<string, ServerPluginEntry> = {}
       try {
         plugins = serverInfo.plugins?.(deviceHeader) ?? {}

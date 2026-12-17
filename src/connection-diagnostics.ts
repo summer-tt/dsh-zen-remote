@@ -8,9 +8,17 @@ type Event = 'plugin.started' | 'plugin.stopped'
   | `gateway.${'reconnect_requested' | 'opening' | 'error' | 'closed' | 'auth_timeout' | 'denied' | 'replaced' | 'retry' | 'recovered' | 'authorized' | 'pending' | 'paused' | 'mismatch'}`
   | `path.${'direct' | 'relay' | 'none'}`
   | `edge.${'send_ready' | 'receive_ready' | 'closed' | 'error' | 'timeout'}`
+  | 'relay.history_handshake' | 'relay.events_ended'
+
+const relayReasons = {
+  'relay.history_handshake': ['history-service-pending', 'history-service-ready', 'history-unsupported'],
+  'relay.events_ended': ['history-downgrade', 'local-events-ended', 'local-events-error'],
+} as const
+export type RelayReason<T extends keyof typeof relayReasons> = (typeof relayReasons)[T][number]
 
 const numericFields = ['code', 'attempt', 'attempts', 'delayMs', 'timeoutMs', 'durationMs', 'lastAliveAgoMs'] as const
 type Fields = Partial<Record<typeof numericFields[number], number>> & {
+  reason?: RelayReason<keyof typeof relayReasons>
   connectionId?: string
   previousConnectionId?: string
   operationId?: string
@@ -41,13 +49,21 @@ export function createConnectionDiagnostic(
       component: 'zen-remote', instanceId, event, level, ts: Date.now(), pid: runtime.pid,
       ...(event === 'gateway.reconnect_requested' ? reconnectContext : {}),
     }
-    for (const key of ['connectionId', 'previousConnectionId', 'peerId', 'operationId'] as const) {
-      const id = diagnosticId(fields[key])
-      if (id !== undefined) Object.assign(record, { [key]: id })
-    }
-    for (const key of numericFields) {
-      const value = fields[key]
-      if (value !== undefined && Number.isSafeInteger(value) && value >= 0) Object.assign(record, { [key]: value })
+    if (event === 'relay.history_handshake' || event === 'relay.events_ended') {
+      const reasons: readonly string[] = relayReasons[event]
+      if (fields.reason === undefined || !reasons.includes(fields.reason)) return
+      Object.assign(record, { reason: fields.reason })
+      const connectionId = event === 'relay.events_ended' && diagnosticId(fields.connectionId)
+      if (connectionId) Object.assign(record, { connectionId })
+    } else {
+      for (const key of ['connectionId', 'previousConnectionId', 'peerId', 'operationId'] as const) {
+        const id = diagnosticId(fields[key])
+        if (id !== undefined) Object.assign(record, { [key]: id })
+      }
+      for (const key of numericFields) {
+        const value = fields[key]
+        if (value !== undefined && Number.isSafeInteger(value) && value >= 0) Object.assign(record, { [key]: value })
+      }
     }
     const line = JSON.stringify({ ...record, ts: new Date(record.ts).toISOString() })
     try { logger?.[level]?.(line) } catch {}

@@ -886,6 +886,8 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   }
 
   function setState(next: RelayState): void {
+    // A late RPC or stream response cannot confirm the pending history capability.
+    if (next === 'online' && needsHandshake) return
     if (state === next) return
     state = next
     // The reconnect hooks ride the transitions (T43): landing offline arms
@@ -1181,10 +1183,22 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     return JSON.stringify(value)
   }
 
+  // A peer that is still starting must complete a new handshake even when
+  // its transport stayed up. This uses the same admission gate as resume().
+  function requireHistoryHandshake(payload: unknown): boolean {
+    if (!isRecord(payload) || payload.ok !== false || payload.reason !== 'history-service-pending') return false
+    if (stopped || state === 'unpaired' || state === 'revoked' || state === 'incompatible') return true
+    needsHandshake = true
+    noteFailure('offline')
+    setState('offline')
+    return true
+  }
+
   /**
    * One QUIET handshake re-run (T59): refreshes the two names while online —
    * no state announcement, no ladder movement, failures silent (the next
    * tick retries; the idle and heartbeat clocks own the link's verdict).
+   * An explicit pending capability requires a fresh handshake instead.
    * The reply carries the gateway's freshest record of BOTH names (its
    * marking headers are written per forward), so this is also how a rename
    * an admin made on the server reaches an otherwise-idle client.
@@ -1199,6 +1213,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     // round-trip makes the answer's deviceName a PRE-push record.
     const digestAtStart = credentialsDigest
     const pushSeqAtStart = deviceNamePushSeq
+    const infoAtStart = handshakeInfo
     let payload: unknown
     try {
       const controller = new AbortController()
@@ -1209,7 +1224,15 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
           ...requestInit(creds.token, '{}'),
           signal: controller.signal,
         })
-        if (!response.ok) return
+        if (!response.ok) {
+          if (response.status === 503) {
+            const failure = await readPayload(response)
+            if (!stopped && state === 'online' && credentialsDigest === digestAtStart && handshakeInfo === infoAtStart) {
+              requireHistoryHandshake(failure)
+            }
+          }
+          return
+        }
         payload = await readPayload(response)
       } finally {
         clearTimeout(timer)
@@ -1542,6 +1565,9 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         lastError = undefined
         if (applySuccessState) setState('online')
         return payload
+      }
+      if (response.status === 503 && url.endsWith(HANDSHAKE_PATH) && requireHistoryHandshake(payload)) {
+        throw new RelayError('offline', 'waiting for the peer session controller', 503)
       }
       throw failureOf(response.status, payload)
     } finally {

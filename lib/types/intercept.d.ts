@@ -80,6 +80,7 @@
  */
 import { type SessionListDiagnostic } from './session-list-requests.js';
 import { type SyncTrigger, type SessionSyncStatus, type WindowStatus } from './session-sync.js';
+import { type ConnectionDiagnostic } from './connection-diagnostics.js';
 import { streamFailureInfo } from './stream-admission.js';
 import type { RelayClient, RelayClock } from './relay-client.js';
 import type { RelayPool } from './relay-pool.js';
@@ -341,6 +342,7 @@ export interface SessionInventorySlot {
 }
 export interface InstallInterceptOptions {
     raw: object;
+    diagnostic?: ConnectionDiagnostic;
     /** The local Core supplies the client that consumes the merged control stream. */
     localDshVersion?: string;
     relay?: RelayClient;

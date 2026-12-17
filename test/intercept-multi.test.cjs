@@ -870,7 +870,7 @@ test('MS-3 control merge: local baseline before peer joins pool still forwards l
   handle.uninstall()
 })
 
-function listFixture(t, clock = undefined) {
+function listFixture(t, clock = undefined, diagnostic) {
   const { relayA, relayB } = bothRelays()
   const pool = bothPool(relayA, relayB)
   const { gateway, localGate } = createMergeGateway()
@@ -880,7 +880,7 @@ function listFixture(t, clock = undefined) {
   pool.views[0].historyPairing = {}
   let eventsGate = localGate
   gateway.openWireStream = async () => eventsGate.iterable
-  const handle = installIntercept({ raw: gateway, pool, clock, getHistoryBrowserPeer: () => peer })
+  const handle = installIntercept({ raw: gateway, pool, clock, diagnostic, getHistoryBrowserPeer: () => peer })
   const signal = new AbortController()
   t.after(() => { signal.abort(); handle.uninstall() })
   const list = (_request = { incrementalRelay: true }, controller) =>
@@ -1212,6 +1212,21 @@ test('closing the only window refreshing a Host leaves the other window able to 
   assert.deepEqual(restored.args[0].items.map(row => row.sessionId), [VA('restored')])
   await second.return()
 })
+
+for (const reason of ['local-events-ended', 'local-events-error', 'abort']) {
+  test(`merged events report only unexpected local exits (${reason})`, { timeout: 3000 }, async t => {
+    const records = []
+    const { start, signal, localGate } = listFixture(t, undefined, (...args) => records.push(args))
+    const connectionId = '00000000-0000-4000-8000-000000000001'
+    const reader = await start(localGate, 'window-1', connectionId)
+    if (reason === 'abort') signal.abort()
+    else if (reason === 'local-events-error') localGate.throwNow(new Error('private message'))
+    else localGate.finish()
+    if (reason === 'local-events-error') await assert.rejects(reader.next(), /private message/)
+    else assert.equal((await reader.next()).done, true)
+    assert.deepEqual(records, reason === 'abort' ? [] : [['relay.events_ended', 'warn', { connectionId, reason }]])
+  })
+}
 
 test('an online Host downgrade ends the snapshot stream after revoking the verified route', { timeout: 3000 }, async t => {
   const { relayA, relayB, list, start, localGate, handle } = listFixture(t)

@@ -6,9 +6,15 @@ declare const levels: {
     off: number;
 };
 type Level = Exclude<keyof typeof levels, 'off'>;
-type Event = 'plugin.started' | 'plugin.stopped' | `${'gateway' | 'edge'}.${'handshake_timeout' | 'heartbeat_timeout'}` | `gateway.${'reconnect_requested' | 'opening' | 'error' | 'closed' | 'auth_timeout' | 'denied' | 'replaced' | 'retry' | 'recovered' | 'authorized' | 'pending' | 'paused' | 'mismatch'}` | `path.${'direct' | 'relay' | 'none'}` | `edge.${'send_ready' | 'receive_ready' | 'closed' | 'error' | 'timeout'}`;
+type Event = 'plugin.started' | 'plugin.stopped' | `${'gateway' | 'edge'}.${'handshake_timeout' | 'heartbeat_timeout'}` | `gateway.${'reconnect_requested' | 'opening' | 'error' | 'closed' | 'auth_timeout' | 'denied' | 'replaced' | 'retry' | 'recovered' | 'authorized' | 'pending' | 'paused' | 'mismatch'}` | `path.${'direct' | 'relay' | 'none'}` | `edge.${'send_ready' | 'receive_ready' | 'closed' | 'error' | 'timeout'}` | 'relay.history_handshake' | 'relay.events_ended';
+declare const relayReasons: {
+    readonly 'relay.history_handshake': readonly ["history-service-pending", "history-service-ready", "history-unsupported"];
+    readonly 'relay.events_ended': readonly ["history-downgrade", "local-events-ended", "local-events-error"];
+};
+export type RelayReason<T extends keyof typeof relayReasons> = (typeof relayReasons)[T][number];
 declare const numericFields: readonly ["code", "attempt", "attempts", "delayMs", "timeoutMs", "durationMs", "lastAliveAgoMs"];
 type Fields = Partial<Record<typeof numericFields[number], number>> & {
+    reason?: RelayReason<keyof typeof relayReasons>;
     connectionId?: string;
     previousConnectionId?: string;
     operationId?: string;

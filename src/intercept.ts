@@ -84,7 +84,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { SessionListRequests, type SessionListDiagnostic } from './session-list-requests.js'
 import { HostSessionSync, WindowSessionSync, syncRequest, type SyncRequest, type SyncTrigger, type SyncReason, type SessionSyncStatus, type WindowStatus } from './session-sync.js'
-import { diagnosticId } from './connection-diagnostics.js'
+import { diagnosticId, type ConnectionDiagnostic, type RelayReason } from './connection-diagnostics.js'
 import { streamFailureInfo, streamRetryDelay } from './stream-admission.js'
 import { interceptJobBatch } from './job-batch.js'
 import { RelayError, defaultClock } from './relay-client.js'
@@ -811,6 +811,7 @@ export interface SessionInventorySlot {
 
 export interface InstallInterceptOptions {
   raw: object
+  diagnostic?: ConnectionDiagnostic
   /** The local Core supplies the client that consumes the merged control stream. */
   localDshVersion?: string
   relay?: RelayClient
@@ -3744,6 +3745,7 @@ interface PoolEventSlot {
 
 interface MergedEventsStreamMultiDeps {
   local: AsyncIterable<unknown>
+  reportEnd(reason: RelayReason<'relay.events_ended'>): void
   pool: RelayPool
   signal: AbortSignal | undefined
   recordFailure: RecordFailure
@@ -3964,7 +3966,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     // A legacy leg cannot announce a new verified route after revocation.
     // Renegotiate on a fresh Core generation before delivering its rows.
     if (snapshots && verifiedHosts.has(serverId) && slot.historyPairing === undefined) {
-      onLocalLegEnded()
+      onLocalLegEnded('history-downgrade')
       return
     }
     if (slot.delivery && !authorizedRoute(slot)) {
@@ -4454,7 +4456,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
           slot.historyEvents = deps.history !== undefined && slot.historyPairing !== undefined &&
             slot.client.handshakeInfo?.supportsVerifiedHistoryWindow === true
           if (!slot.historyEvents && snapshots && verifiedHosts.has(slot.serverId)) {
-            onLocalLegEnded()
+            onLocalLegEnded('history-downgrade')
             return
           }
           const openingRevision = slot.historyPairing === undefined ? 0 : deps.history?.cacheObservationRevision(slot.historyPairing) ?? 0
@@ -4857,7 +4859,11 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   const onCallerAbort = (): void => {
     onExternalAbort(deps.history?.liveOwner() === true)
   }
-  const onLocalLegEnded = (): void => onExternalAbort(true)
+  const onLocalLegEnded = (reason: RelayReason<'relay.events_ended'>): void => {
+    if (!alive) return
+    try { deps.reportEnd(reason) } catch {}
+    onExternalAbort(true)
+  }
   if (signal !== undefined) signal.addEventListener('abort', onCallerAbort)
   const offUninstall = deps.watchUninstall(onCallerAbort)
 
@@ -4923,11 +4929,13 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       }
     } catch (error) {
       if (alive) channel.fail(error)
+      onLocalLegEnded('local-events-error')
+      return
     }
     // The local `$events` leg ended: the ONE transient teardown. Core's
     // RemoteStream reopens `$events` on a new generation under the SAME
     // browserPeer, and the new merged stream resumes the routes.
-    if (alive) onLocalLegEnded()
+    onLocalLegEnded('local-events-ended')
   }
 
   void pumpLocal()
@@ -7348,6 +7356,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             local,
             pool,
             windowId: windowId ?? randomUUID(),
+            reportEnd: reason => options.diagnostic?.('relay.events_ended', 'warn', { connectionId: windowId, reason }),
             recordSnapshot(serverId, status) {
               if (recentSnapshots.length >= 128) recentSnapshots.shift()
               recentSnapshots.push({ time: new Date().toISOString(), serverId, ...status })

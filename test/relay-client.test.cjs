@@ -1099,6 +1099,32 @@ function fakeClock() {
 const OFFLINE_502 = () => [502, { ok: false }]
 const handshakeHits = (relay) => relay.seen.filter((r) => r.url === HANDSHAKE).length
 
+for (const [status, reason, terminal] of [[401, 'unpaired', 'revoked'], [403, 'relay-only', 'incompatible']]) {
+  test(`pending peer handshake ignores late RPC success and stops on ${status}`, async t => {
+    const clock = fakeClock()
+    const delayed = Promise.withResolvers()
+    let response = HANDSHAKE_OK()
+    const client = createRelayClient({
+      getServerUrl: () => 'https://peer.invalid', getToken: () => 'test', clock, infoRefreshMs: 0,
+      fetchImpl: async url => url.endsWith(HANDSHAKE) ? Response.json(response[1], { status: response[0] }) : delayed.promise,
+    })
+    t.after(() => client.stop())
+    await client.connect()
+    const read = client.invoke('session', 'list', {})
+    response = [503, { ok: false, reason: 'history-service-pending' }]
+    await assert.rejects(client.connect(), { code: 'offline' })
+    delayed.resolve(Response.json({ ok: true, value: { items: [] } }))
+    await read
+    assert.equal(client.state, 'offline')
+    assert.equal(client.historyAdmissionIdentity, undefined)
+    assert.notEqual(client.nextRetryAt, null)
+    response = [status, { ok: false, reason }]
+    await assert.rejects(client.connect(), { code: terminal })
+    assert.equal(client.state, terminal)
+    assert.equal(client.nextRetryAt, null)
+  })
+}
+
 test('T43: the ladder walks 1/2/5/10/30/30s and resets to 1s after a success', async () => {
   const relay = await startFakeRelay()
   const clock = fakeClock()

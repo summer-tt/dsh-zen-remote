@@ -381,6 +381,14 @@ sudo cloudflared service install      # 通了再装成常驻服务
 
 每台 Host 从本机 `serverIcon` 配置读取图标，缺省时使用 `server`。已配对客户端和 virtual peer 都通过认证后的 `/v1/handshake` 读取 `serverIcon`，在线连接通过 `/v1/stream` 心跳和定期握手刷新图标。客户端从 `/_dsh/zen-remote/client/remote-status` 获得本机的 `localServerIcon` 和各远端的 `servers[hostId].serverIcon`。对于旧版 Host，远端状态可以省略 `serverIcon`。
 
+**虚拟节点重连时的历史访问授权**
+
+当 PeerMux 已认证虚拟节点，而 Host 尚未注册 `sessionController` 时，`/v1/handshake` 返回 HTTP 503，响应体为 `{"ok":false,"reason":"history-service-pending"}`。客户端只重试该 Host 的握手，期间暂停新的业务请求。握手成功后，窗口仍需获取新的历史授权才能读取已验证的历史。普通配对设备的握手不受影响。
+
+同一 Host 从首次发现服务缺失起最多保留 8 秒的重试期。客户端依次在 1、2、5 秒后重试，每次最多增加 20% 随机延迟。重试期结束后服务仍然缺失，或已注册的控制器不支持历史验证时，Host 按旧协议应答。已确认的能力降级仍会撤销旧授权，使用已验证快照的窗口会重新建立 `$events` 连接。解除配对立即生效。
+
+服务端的连接日志用 `relay.history_handshake` 记录能力状态变化，原因码为 `history-service-pending`、`history-service-ready` 或 `history-unsupported`。窗口所在 Host 用 `relay.events_ended` 区分已确认的降级（`history-downgrade`）、本机事件流结束（`local-events-ended`）和本机事件流异常（`local-events-error`）。
+
 **热重载时恢复远程工作区**
 
 同一网关上的 Zen Remote 热重载时，已连接的窗口在插件卸载期间继续接收本机更新。新实例接管后，旧的 `workspace/follow` 和 `session/control` 订阅在发出首个快照后结束，DSH 自动重新订阅。旧版本创建的订阅缺少这套恢复机制，首次升级后若工作区仍然缺失，请重新打开窗口。

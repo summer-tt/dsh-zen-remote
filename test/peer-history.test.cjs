@@ -14,14 +14,14 @@ const { createRelayPool } = require('../lib/relay-pool.js')
 const { createShareStore } = require('../lib/share-store.js')
 const { installIntercept } = require('../lib/intercept.js')
 const { toVirtual } = require('../lib/virtual-id.js')
-const { SECRET, FOLLOW_ARGS, makeEventsGate, makeLocalGate, LocalEventsGateway, collectFrames, waitFor } = require('./helpers/relay-e2e-harness.cjs')
+const { SECRET, FOLLOW_ARGS, makeEventsGate, makeLocalGate, LocalEventsGateway, collectFrames, waitFor, fakeClock } = require('./helpers/relay-e2e-harness.cjs')
 
 const id = FOLLOW_ARGS.request.address.sessionId
 const relayId = '0123abcd'
 const version = 'host-version'
 
 // Exchange real encrypted gateway frames. Only the gateway transport and the Core service are test doubles.
-async function peerHistory(t, { legacy = false, browserVersion = false, v4 = true, cold = false, gatewayPage, attestedPage, listing } = {}) {
+async function peerHistory(t, { legacy = false, browserVersion = false, v4 = true, cold = false, gatewayPage, attestedPage, listing, clock, diagnostic, controller } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'zr-peer-history-'))
   const store = createShareStore({ file: join(root, 'shares.json'), idleHours: 48 })
   store.share(id)
@@ -44,7 +44,9 @@ async function peerHistory(t, { legacy = false, browserVersion = false, v4 = tru
   const handler = createRelayHandler({
     secret: SECRET, store,
     serverInfo: { serverId: relayId, serverName: () => 'Host', dshVersion: 'test' },
-    getHistoryWindowService: () => legacy ? undefined : service,
+    getHistoryWindowService: () => legacy || (controller && controller.state !== 'ready') ? undefined : service,
+    isSessionControllerMissing: () => controller?.state === 'missing',
+    clock, diagnostic,
     supportsQueueActions: () => true, supportsExpectedPromptTurn: () => true,
     gateway: {
       wireStream: { open: async (_endpoint, _payload, _uplink, _peer, signal) => makeEventsGate(signal).iterable },
@@ -64,13 +66,13 @@ async function peerHistory(t, { legacy = false, browserVersion = false, v4 = tru
     sendGatewayBinary: bytes => setImmediate(() => B.handleGatewayFrame(bytes)) })
   const B = new PeerMux({ ...common, identity: b, relayHandler: () => handler,
     sendGatewayBinary: bytes => setImmediate(() => A.handleGatewayFrame(bytes)) })
-  const controller = new AbortController()
-  const { signal } = controller
+  const lifetime = new AbortController()
+  const { signal } = lifetime
   let handle
-  const pool = createRelayPool({ stateFile: join(root, 'state.json'), computeOwnFingerprints: () => ({}),
+  const pool = createRelayPool({ stateFile: join(root, 'state.json'), computeOwnFingerprints: () => ({}), clock,
     onStateChange: () => handle?.notePoolEvent(), onServerRemoved: () => handle?.notePoolEvent() })
   t.after(() => {
-    controller.abort()
+    lifetime.abort()
     handle?.uninstall()
     pool.stop()
     handler.closeAll()
@@ -89,7 +91,7 @@ async function peerHistory(t, { legacy = false, browserVersion = false, v4 = tru
     connectMux()
   }
   connectMux()
-  const mount = () => pool.mountVirtual({ entryId: b.nodeId, serverId: b.nodeId, serverName: 'B',
+  const mount = (target = pool) => target.mountVirtual({ entryId: b.nodeId, serverId: b.nodeId, serverName: 'B',
     fetchImpl: A.createFetchForPeer(b.nodeId) }).client
   const client = mount()
   const info = await client.connect()
@@ -101,25 +103,27 @@ async function peerHistory(t, { legacy = false, browserVersion = false, v4 = tru
     const gate = makeLocalGate(signal)
     const gateway = new LocalEventsGateway(gate)
     if (listing) gateway.dispatchRpc = async () => ({ ok: true, value: { items: [] } })
-    handle = installIntercept({ raw: gateway, pool, getHistoryBrowserPeer: () => peer, prewarm: false })
+    handle = installIntercept({ raw: gateway, pool, getHistoryBrowserPeer: () => peer, prewarm: false, diagnostic })
     gate.push({ type: 'ready', clientId: 'browser' })
     gate.push({ type: 'emit', event: 'api-session/history-owner', args: [{ ownerEpoch: 'owner', supportsHistoryWindowStart: true }] })
     const frames = []
     const events = await gateway.wireStream.open('$events', { args: {} }, undefined, peer, signal)
-    const reading = (async () => { for await (const frame of events) frames.push(frame) })()
+    let ended = false
+    const reading = (async () => { for await (const frame of events) frames.push(frame) })().finally(() => { ended = true })
     t.after(() => reading)
     const address = { kind: 'session', sessionId: toVirtual(b.nodeId, id) }
     const page = fields => gateway.rpcBridge('session/page', { args: { request: {
       address, beforeSeq: 3, throughSeq: 8, ...fields,
     } } }, signal, peer)
     const follow = fields => gateway.wireStream.open('session/follow', { args: { request: { address, ...fields } } }, undefined, peer, signal)
-    const next = async old => {
-      const find = () => frames.find(f => f.event === 'api-session/history-route' && f.args[0].available && f.args[0].routeEpoch !== old)?.args[0]
+    const next = async (old, serverId = b.nodeId) => {
+      const find = () => frames.find(f => f.event === 'api-session/history-route' && f.args[0].serverId === serverId &&
+        f.args[0].available && f.args[0].routeEpoch !== old)?.args[0]
       await waitFor(() => find() !== undefined)
       return find()
     }
     const list = _request => gateway.rpcBridge('session/list', { args: { _request } }, signal, peer)
-    return { frames, address, page, follow, handle, next, list }
+    return { frames, address, page, follow, handle, next, list, gate, ended: () => ended }
   }
   return { handler, device: `peer:${a.nodeId}`, nodeId: b.nodeId, store, client, pool, info, signal, reads, mount, openBrowser, replaceMuxSession }
 }
@@ -439,6 +443,126 @@ for (const change of ['none', 'rewind', 'unshare']) {
     assert.equal(env.reads[0].request.browserHistoryVersion, true)
   })
 }
+
+async function negotiatedBrowser(env) {
+  const browser = await env.openBrowser()
+  const route = await browser.next()
+  await browser.list({ incrementalRelay: true, relayEventClientId: 'browser', relaySnapshotVersion: 1, relaySyncVersion: 1 })
+  const received = epoch => browser.frames.some(f => f.event === 'api-session/relay-snapshot' && f.args[0].routeEpoch === epoch)
+  await waitFor(() => received(route.routeEpoch))
+  return { ...browser, route, received }
+}
+
+test('parked virtual peer retries a missing controller without ending the negotiated window or reusing a grant', { timeout: 5000 }, async t => {
+  const clock = fakeClock()
+  const controller = { state: 'ready' }
+  const records = []
+  const diagnostic = (event, _level, fields) => records.push([event, fields.reason])
+  const env = await peerHistory(t, { clock, controller, diagnostic, listing: () => ({ items: [] }) })
+  const other = await peerHistory(t, { clock, listing: () => ({ items: [] }) })
+  await other.mount(env.pool).connect()
+  const browser = await negotiatedBrowser(env)
+  const healthy = await browser.next(undefined, other.nodeId)
+  await waitFor(() => browser.received(healthy.routeEpoch))
+  const old = browser.route.routeEpoch
+  const pairing = env.pool.getByServerId(env.nodeId).historyPairing
+  const read = historyRouteEpoch => browser.page({ verifiedHistoryWindow: true, remoteHistoryPageVersion: 4, historyRouteEpoch })
+  // PeerEngine parks the authenticated mount across peer-left(offline), then resumes on a fresh mux path.
+  env.client.disconnect()
+  env.replaceMuxSession()
+  controller.state = 'missing'
+  env.client.resume()
+  const first = await env.client.connect().catch(error => error)
+  browser.gate.push({ type: 'marker' })
+  await waitFor(() => browser.ended() || browser.frames.some(f => f.type === 'marker'))
+  assert.equal(browser.ended(), false, 'temporarily missing controller must not close the entire $events stream')
+  assert.equal(first.status, 503)
+  assert.equal(first.code, 'offline')
+  assert.equal(env.client.state, 'offline')
+  assert.equal(env.client.historyAdmissionIdentity, undefined)
+  assert.equal(env.pool.getByServerId(env.nodeId).historyPairing, pairing)
+  assert.equal((await read(old)).ok, false)
+  assert.equal(env.reads.length, 0)
+  const otherPage = await browser.page({ address: { kind: 'session', sessionId: toVirtual(other.nodeId, id) },
+    verifiedHistoryWindow: true, remoteHistoryPageVersion: 4, historyRouteEpoch: healthy.routeEpoch })
+  assert.equal(otherPage.value.historyVersion, version, 'the other Host keeps its original verified route')
+  clock.advance(1000)
+  await assert.rejects(env.client.connect(), { status: 503, code: 'offline' })
+  controller.state = 'ready'
+  clock.advance(2000)
+  const fresh = await browser.next(old)
+  await waitFor(() => browser.received(fresh.routeEpoch))
+  assert.equal((await read(old)).error.code, 'history-route-changed')
+  assert.equal((await read(fresh.routeEpoch)).value.historyVersion, version)
+  assert.deepEqual(records.map(([, reason]) => reason), ['history-service-ready', 'history-service-pending', 'history-service-ready'])
+})
+
+test('only authenticated mux handshakes wait, bounded per controller outage, and legacy controllers answer immediately', async t => {
+  const clock = fakeClock()
+  const controller = { state: 'ready' }
+  const env = await peerHistory(t, { clock, controller })
+  const post = await httpRelay(t, env.handler)
+  controller.state = 'missing'
+  for (const device of ['desktop-1', env.device]) {
+    const response = await post(device, 'handshake', {})
+    assert.equal(response.status, 200)
+    assert.equal((await response.json()).supportsVerifiedHistoryWindow, undefined)
+  }
+  const pending = () => assert.rejects(env.client.connect(), { code: 'offline', status: 503 })
+  await pending()
+  await assert.rejects(env.client.invoke('session', 'list', { _request: {} }), { code: 'offline' })
+  assert.equal(env.client.state, 'offline')
+  for (const delay of [1000, 2000]) {
+    clock.advance(delay)
+    await pending()
+  }
+  clock.advance(5000)
+  await waitFor(() => env.client.state === 'online')
+  assert.equal(env.client.handshakeInfo.supportsVerifiedHistoryWindow, undefined)
+  controller.state = 'ready'
+  assert.equal((await env.client.connect()).supportsVerifiedHistoryWindow, true)
+  controller.state = 'missing'
+  await pending()
+  controller.state = 'legacy'
+  assert.equal((await env.client.connect()).supportsVerifiedHistoryWindow, undefined)
+})
+
+test('a confirmed downgrade after a peer restart revokes the cache and ends the verified generation', async t => {
+  const controller = { state: 'ready' }
+  const reasons = []
+  const env = await peerHistory(t, { controller, listing: () => ({ items: [] }),
+    diagnostic(event, _level, fields) {
+      reasons.push([event, fields.reason])
+      throw new Error('diagnostic sink unavailable')
+    } })
+  const browser = await negotiatedBrowser(env)
+  env.client.disconnect()
+  env.replaceMuxSession()
+  controller.state = 'legacy'
+  env.client.resume()
+  assert.equal((await env.client.connect()).supportsVerifiedHistoryWindow, undefined)
+  await waitFor(browser.ended)
+  assert.equal(env.pool.getByServerId(env.nodeId).historyPairing, undefined)
+  assert.ok(browser.frames.some(f => f.event === 'api-session/history-route' && f.args[0].revokedCacheEpoch === browser.route.cacheEpoch))
+  assert.deepEqual(reasons.slice(-2), [['relay.history_handshake', 'history-unsupported'], ['relay.events_ended', 'history-downgrade']])
+})
+
+test('removing a pending peer immediately revokes cached history and cancels retries', async t => {
+  const clock = fakeClock()
+  const controller = { state: 'ready' }
+  const env = await peerHistory(t, { clock, controller, listing: () => ({ items: [] }) })
+  const browser = await negotiatedBrowser(env)
+  controller.state = 'missing'
+  clock.advance(30_000)
+  await waitFor(() => env.client.state === 'offline')
+  assert.notEqual(env.client.nextRetryAt, null)
+  assert.equal(env.pool.unmountVirtual(env.nodeId), true)
+  assert.equal(env.client.nextRetryAt, null)
+  await waitFor(() => browser.frames.some(f => f.event === 'api-session/history-route' && f.args[0].revokedCacheEpoch === browser.route.cacheEpoch))
+  assert.equal(browser.ended(), false)
+  assert.equal((await browser.page({ verifiedHistoryWindow: true, historyRouteEpoch: browser.route.routeEpoch })).ok, false)
+  assert.equal(env.reads.length, 0)
+})
 
 test('a new authenticated mux session with the same node id cannot reuse the previous history leg', async t => {
   const env = await peerHistory(t)

@@ -54,6 +54,23 @@ test('Desktop uses opt-in IPC, handles logger failure and respects per-process t
   assert.doesNotThrow(() => diagnostic('plugin.stopped', 'info'))
 })
 
+test('relay diagnostics accept only event-specific reasons and the browser connection id', () => {
+  const messages = []
+  const diagnostic = createConnectionDiagnostic(undefined, {
+    env: { DSH_DESKTOP_DIAGNOSTICS: '1' }, pid: 7, send: msg => messages.push(msg.record),
+  })
+  const connectionId = randomUUID()
+  const noise = { connectionId, peerId: randomUUID(), deviceId: randomUUID(), sessionId: randomUUID(), token: 'private' }
+  diagnostic('relay.history_handshake', 'info', { ...noise, reason: 'history-service-pending' })
+  diagnostic('relay.events_ended', 'warn', { ...noise, reason: 'history-downgrade' })
+  diagnostic('relay.history_handshake', 'info', { reason: 'history-downgrade' })
+  diagnostic('relay.events_ended', 'warn', { reason: 'private' })
+  assert.deepEqual(messages.map(({ component, pid, ts, level, instanceId, ...fields }) => fields), [
+    { event: 'relay.history_handshake', reason: 'history-service-pending' },
+    { event: 'relay.events_ended', reason: 'history-downgrade', connectionId },
+  ])
+})
+
 test('Desktop drops excess IPC records while the channel is blocked and resumes after completion', () => {
   const callbacks = []
   const diagnostic = createConnectionDiagnostic(undefined, {

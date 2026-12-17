@@ -1,6 +1,7 @@
 import { type DraftPermissionPolicy } from './new-conversation/draft-permissions.js';
 import { type SelectableHostIcon } from './host-icons.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { ConnectionDiagnostic } from './connection-diagnostics.js';
 import { type ListDraftSkillCandidates } from './new-conversation/draft-skill-candidates.js';
 import { type ListDraftFileCandidates } from './new-conversation/draft-file-candidates.js';
 import { type DraftControlsAddress, type DraftModelControls } from './new-conversation/model-controls.js';
@@ -125,6 +126,12 @@ export interface RelayHandlerOptions {
     supportsWorkspaceAdd?: () => boolean;
     /** Current SessionController instance, when it supports the authoritative window. */
     getHistoryWindowService?: () => object | undefined;
+    /** Only an absent controller can still be starting. A registered legacy one is definitive. */
+    isSessionControllerMissing?: () => boolean;
+    diagnostic?: ConnectionDiagnostic;
+    clock?: {
+        now(): number;
+    };
     /** Whether the current SessionController enforces an exact turn on prompt admission. */
     supportsExpectedPromptTurn?: () => boolean;
     /** Whether the current SessionController implements the advanced queue RPC. */
