@@ -45,6 +45,10 @@ v1.0.0（fork 自 [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-
 
 DSH 原生侧边栏在会话时间之后和置顶标记之前显示 14 px 图标，保留左侧的会话状态点。空白会话省略图标。悬停时，侧边栏沿用原生行为切换右侧内容，悬浮卡会显示主机名。会话顶栏只在远程会话显示 16 px 图标，位于标题或 Better Session Topbar 的面包屑之后，与地球连接状态图标独立。Zen Remote 的手机顶栏将主机图标放在返回按钮旁。
 
+客户端插件可以按需使用只读服务 `zenHostAppearance`。`getSnapshot(hostId)` 接受本机标识 `local` 或八位小写十六进制的远程主机 ID。返回的只读快照包含显示名称 `label`、适用于 `0 0 16 16` 视框的 SVG 路径 `path`，以及浅色和深色主题的颜色 `light`、`dark`。已有外观设置的主机离线时仍可读取。关闭主机图标总开关或传入未知主机 ID 时，方法返回 `undefined`。
+
+`subscribe(listener)` 返回取消订阅的函数。收到通知时重新读取快照，外观未变时可复用原对象。插件卸载时取消订阅。旧版 Zen Remote 或未安装 Zen Remote 的客户端可能没有此服务，调用方应在服务或快照不可用时保留原有显示方式。
+
 ### 主服务端：共享部件
 
 - **标题行远程图标**（`conversation.session.header.actions`，order 25，排在官方任务入口之后）：灰色为未开启，亮色为已开启，亮色带小圆点表示此刻有桌面应用端正在查看；悬停显示剩余闲置时间；点击开关当前会话的远程，带二次确认。
