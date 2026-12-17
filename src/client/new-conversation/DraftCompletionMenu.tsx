@@ -5,12 +5,12 @@ import {
   relativeTime, useAnchoredMaxHeight,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import {
-  detectDraftCompletion, draftFileReference, replaceDraftFileReferences, formatDraftFileMention, formatDraftSessionMention, matchDraftCompletionSessions,
+  detectDraftCompletion, draftFileReference, replaceDraftFileReferences, formatDraftFileMention,
   replaceDraftCompletion, replaceDraftSkill, SESSION_ONLY_COMMANDS, type DraftCompletionToken, type DraftFileCandidate,
 } from './completion.ts'
 import type { NewConversationPanelActions, NewConversationView } from './NewConversationPanel.tsx'
 import type { DraftSkillCandidate } from '../../client-data/draft-skills.ts'
-import { draftSessionReferenceAvailability } from './completion-sessions.ts'
+import { draftSessionMenu } from './completion-sessions.ts'
 import { formatSessionTarget } from './session-target.ts'
 import type { DraftEditorHandle } from './register.ts'
 import { LOCAL_HOST } from './target.ts'
@@ -203,7 +203,10 @@ export function useDraftCompletion(
       if (rows.length === 0 && sessionCommands.length === 0) statuses.push(words.noCommands)
     }
   } else if (token?.trigger === '@') {
-    const availability = sessionActive ? draftSessionReferenceAvailability(view.directory, target.hostId) : undefined
+    const sessionMenu = sessionActive ? draftSessionMenu(view.completionSessions, query, {
+      hostId: target.hostId, directory: view.directory, localHost: view.copy.localHost, formatAge: at => sessionAge(at, zh),
+    }) : undefined
+    const availability = sessionMenu?.availability
     if (target.workspaceId === undefined) statuses.push(words.chooseWorkspace)
     else if (!online) statuses.push(availability === 'offline' ? words.remoteReferencesOffline : words.offline)
     else if (currentFiles === null) statuses.push(words.fileError)
@@ -212,28 +215,11 @@ export function useDraftCompletion(
 
     if (availability === 'unsupported') statuses.push(words.remoteSessions)
     if (availability === 'offline' && target.workspaceId === undefined) statuses.push(words.remoteSessionsOffline)
-    if (availability !== undefined) {
-      const hosts = view.directory.phase === 'ready' ? view.directory.hosts : undefined
-      const matchingSessions = matchDraftCompletionSessions(view.completionSessions.filter(session => {
-        const hostId = session.hostId ?? LOCAL_HOST
-        if (hostId === target.hostId) return availability === 'available'
-        return hostId === LOCAL_HOST || hosts === undefined || hosts.some(host => host.hostId === hostId && host.status !== 'unpaired')
-      }), query)
-      if (availability === 'available' && target.workspaceId === undefined && matchingSessions.length === 0) {
+    if (sessionMenu !== undefined) {
+      if (availability === 'available' && target.workspaceId === undefined && sessionMenu.rows.length === 0) {
         statuses.push(target.hostId === LOCAL_HOST ? words.noSessions : words.noSharedSessions)
       }
-      for (const session of matchingSessions) {
-        const hostId = session.hostId ?? LOCAL_HOST
-        const foreign = hostId !== target.hostId
-        const host = foreign ? hostId === LOCAL_HOST ? view.copy.localHost : hosts?.find(row => row.hostId === hostId)?.label ?? hostId : undefined
-        const age = sessionAge(session.updatedAt, zh)
-        const cwd = foreign || target.workspaceId === undefined ? session.cwd : undefined
-        const description = [host, cwd, age].filter(Boolean).join(' · ')
-        const row = { id: `session:${session.id}`, section: 'sessions' as const, label: session.label,
-          ...(description === '' ? {} : { description }) }
-        rows.push(foreign ? { ...row, kind: 'session-target', sessionId: session.id }
-          : { ...row, kind: 'session', mention: formatDraftSessionMention(session) })
-      }
+      rows.push(...sessionMenu.rows)
     }
     if (rows.length === 0 && statuses.length === 0) {
       const remotePath = target.hostId !== LOCAL_HOST && (query.startsWith('/') || query === '~' || query.startsWith('~/'))

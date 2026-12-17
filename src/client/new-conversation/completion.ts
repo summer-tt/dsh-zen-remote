@@ -1,6 +1,7 @@
 export interface DraftCompletionSession {
   readonly id: string
   readonly hostId?: string
+  readonly sameWorkspace: boolean
   readonly label: string
   readonly cwd?: string
   readonly updatedAt?: number
@@ -106,7 +107,7 @@ export function formatDraftFileMention(candidate: DraftFileCandidate, quoted: bo
 }
 
 /** Encode the same JSON string and base64url payload as DSH's session URI. */
-export function formatDraftSessionMention({ id, label }: DraftCompletionSession): string {
+export function formatDraftSessionMention({ id, label }: Pick<DraftCompletionSession, 'id' | 'label'>): string {
   const bytes = new TextEncoder().encode(JSON.stringify(id))
   const payload = btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''))
     .replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '')
@@ -153,7 +154,7 @@ export function replaceDraftCompletion(text: string, token: DraftCompletionToken
   return { text: text.slice(0, start) + insertion + tail, caret: start + insertion.length }
 }
 
-/** Keep the eligible Session rows in the store's recency order. */
+/** Keep workspace and Host priority when limiting the matching rows. */
 export function matchDraftCompletionSessions(sessions: readonly DraftCompletionSession[], query: string): readonly DraftCompletionSession[] {
   const needle = query.toLocaleLowerCase()
   return sessions.filter(({ id, label, cwd }) => id.toLocaleLowerCase().includes(needle)

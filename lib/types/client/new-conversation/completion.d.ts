@@ -1,6 +1,7 @@
 export interface DraftCompletionSession {
     readonly id: string;
     readonly hostId?: string;
+    readonly sameWorkspace: boolean;
     readonly label: string;
     readonly cwd?: string;
     readonly updatedAt?: number;
@@ -49,7 +50,7 @@ export declare function detectDraftCompletion(text: string, caret: number, files
 /** Quote paths with spaces. A directory drill leaves any opening quote live. */
 export declare function formatDraftFileMention(candidate: DraftFileCandidate, quoted: boolean, drill?: boolean): string | undefined;
 /** Encode the same JSON string and base64url payload as DSH's session URI. */
-export declare function formatDraftSessionMention({ id, label }: DraftCompletionSession): string;
+export declare function formatDraftSessionMention({ id, label }: Pick<DraftCompletionSession, 'id' | 'label'>): string;
 /** Recover editable chips from stored draft text without changing its wire representation. */
 export declare function draftSessionReferenceSpans(text: string): {
     offset: number;
@@ -68,6 +69,6 @@ export declare function replaceDraftCompletion(text: string, token: DraftComplet
     text: string;
     caret: number;
 };
-/** Keep the eligible Session rows in the store's recency order. */
+/** Keep workspace and Host priority when limiting the matching rows. */
 export declare function matchDraftCompletionSessions(sessions: readonly DraftCompletionSession[], query: string): readonly DraftCompletionSession[];
 //# sourceMappingURL=completion.d.ts.map
