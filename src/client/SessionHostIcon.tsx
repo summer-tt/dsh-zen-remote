@@ -1,23 +1,12 @@
 import { useEffect, useMemo, useRef, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { getRemoteStatusStore } from '../client-data/remote-status.ts'
-import { HOST_GLYPHS } from '../client-data/host-glyphs.ts'
+import { hostGlyph } from '../client-data/host-glyphs.ts'
 import {
-  hostColorHex, hostDisplayName, isHostPresetColor, visibleSessionHostId, resolveHostStyle, workspaceBadgeHost,
-  type HostAppearance, type HostAppearanceStore, type HostColor, type HostIcon, type HostPresetColor,
+  hostDisplayName, visibleSessionHostId, resolveHostStyle, workspaceBadgeHost,
+  type HostAppearance, type HostAppearanceStore, type HostColor, type HostIcon,
 } from '../client-data/session-host-appearance.ts'
 import { NS } from './locales.ts'
-
-const DARK_COLORS: Record<HostPresetColor, string> = {
-  gray: '#a9b0bc',
-  blue: '#83baff',
-  teal: '#66d5c4',
-  violet: '#c7a5ff',
-  amber: '#f8c277',
-  rose: '#ffa0c7',
-  indigo: '#a9afff',
-  green: '#a7d983',
-}
 
 export function HostGlyph({ icon, color, size, label, surface }: {
   icon: HostIcon
@@ -26,8 +15,7 @@ export function HostGlyph({ icon, color, size, label, surface }: {
   label?: string
   surface?: 'sidebar' | 'header'
 }) {
-  const light = hostColorHex(color)
-  const dark = isHostPresetColor(color) ? DARK_COLORS[color] : light
+  const { path, light, dark } = hostGlyph(icon, color)
   return (
     <span
       data-zr-session-host={surface}
@@ -39,7 +27,7 @@ export function HostGlyph({ icon, color, size, label, surface }: {
       style={{ '--zr-host-light': light, '--zr-host-dark': dark } as CSSProperties}
     >
       <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true">
-        <path d={HOST_GLYPHS[icon]} fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+        <path d={path} fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
       </svg>
     </span>
   )

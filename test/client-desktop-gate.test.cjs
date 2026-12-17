@@ -184,6 +184,7 @@ test('apply order guard: registerSettingsPage, registerRemoteShareUi, registerRe
   assert.ok(gateAt !== -1)
   for (const call of [
     'registerSettingsPage(ctx, SettingsSection, hostAppearance)',
+    'registerHostAppearanceService(ctx, hostAppearance)',
     'registerSessionHostIcons(ctx, hostAppearance, SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover, WorkspaceHostIdentity)',
     'registerRemoteShareUi(ctx, RemoteHeaderIcon, RemoteShareMenuItem)',
     'registerRemoteStatusUi(ctx, RemoteStatusIcon, RemoteComposerBanner)',

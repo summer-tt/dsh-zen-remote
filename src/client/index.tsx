@@ -41,6 +41,7 @@ import { getSharesStore } from '../client-data/shares.ts'
 import { probeClientConfigRole, registerRemoteShareUi } from './remote-share-register.ts'
 import { RemoteStatusIcon } from './RemoteStatusIcon.tsx'
 import { SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover, WorkspaceHostIdentity } from './SessionHostIcon.tsx'
+import { registerHostAppearanceService } from './host-appearance-service.ts'
 import { RemoteComposerBanner } from './RemoteComposerBanner.tsx'
 import { registerRemoteStatusUi } from './remote-status-register.ts'
 import { mountCurrentSessionReporter } from './current-session-report.ts'
@@ -59,6 +60,8 @@ import { createSaveRemoteFile } from './remote-file-save.ts'
 import { registerAsyncCompact } from './async-compact.ts'
 import { DESKTOP_ONBOARDING_CSS, DesktopOnboardingPill } from './DesktopOnboardingPill.tsx'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
+
+export type { ZenHostAppearanceService } from './host-appearance-service.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -152,6 +155,7 @@ export function apply(ctx: ClientContext): void {
   // 数组，否则没有该服务的环境整个界面半边都加载不了）。
   const hostAppearance = createHostAppearanceStore()
   registerSettingsPage(ctx, SettingsSection, hostAppearance)
+  registerHostAppearanceService(ctx, hostAppearance)
   registerAsyncCompact(ctx)
   registerSessionHostIcons(ctx, hostAppearance, SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover, WorkspaceHostIdentity)
 

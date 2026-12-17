@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { Context } from '@deepseek-ai/cordis'
+import { registerHostAppearanceService } from '../src/client/host-appearance-service.ts'
+import { en, zh } from '../src/client/locales.ts'
 import { HOST_GLYPHS } from '../src/client-data/host-glyphs.ts'
 import { parseRemoteStatusBody } from '../src/client-data/remote-status.ts'
 import {
-  allocateHostColor, COMMON_HOST_ICONS, HOST_COLORS, HOST_ICONS, hostColorHex,
+  allocateHostColor, COMMON_HOST_ICONS, createHostAppearanceStore, HOST_COLORS, HOST_ICONS, hostColorHex,
   hostDisplayName, normalizeHostHexColor, parseHostAppearance, resolveHostStyle, workspaceBadgeHost,
 } from '../src/client-data/session-host-appearance.ts'
 
@@ -128,4 +131,117 @@ test('workspace badges respect sidebar settings and decode the actual owning hos
   assert.equal(workspaceBadgeHost(defaults, 'zr~invalid~work'), undefined)
   assert.equal(workspaceBadgeHost(parseHostAppearance({ sidebar: false }), 'local-workspace'), undefined)
   assert.equal(workspaceBadgeHost(parseHostAppearance({ enabled: false }), 'zr~aaaa1111~work'), undefined)
+})
+
+function source(snapshot) {
+  const listeners = new Set()
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+    publish(next) {
+      snapshot = next
+      for (const listener of listeners) listener()
+    },
+    listeners,
+  }
+}
+
+async function hostService(t) {
+  const root = new Context()
+  t.after(() => root.fiber.dispose())
+  const locale = source(en)
+  root.provide('locale', { bind: () => key => locale.getSnapshot()[key], subscribe: locale.subscribe })
+  const appearance = createHostAppearanceStore()
+  const form = source({ status: 'ready' })
+  t.after(appearance.attach(form))
+  const status = source({ ready: false })
+  const plugin = root.plugin({
+    inject: ['locale'],
+    apply(ctx) { registerHostAppearanceService(ctx, appearance, status) },
+  })
+  await plugin.await()
+  return {
+    root, plugin, locale, status, service: root.get('zenHostAppearance'),
+    configure: sessionHostAppearance => form.publish({ status: 'ready', value: { sessionHostAppearance } }),
+    update: body => status.publish({ ready: true, view: parseRemoteStatusBody(body, 0) }),
+  }
+}
+
+test('zenHostAppearance exposes only frozen visual data for known hosts, including offline peers', async t => {
+  const { service, configure, update } = await hostService(t)
+  const { getSnapshot } = service
+  assert.deepEqual(Object.keys(service).sort(), ['getSnapshot', 'subscribe'])
+  const local = getSnapshot('local')
+  assert.deepEqual(local, { label: 'Local', path: HOST_GLYPHS.monitor, light: '#606875', dark: '#a9b0bc' })
+  assert.ok(Object.isFrozen(local))
+  for (const id of [null, 12345678, 'constructor', 'zr~aaaa1111~session', 'aaaa1111']) assert.equal(getSnapshot(id), undefined)
+
+  configure({ sidebar: false, header: false, hosts: {
+    local: { alias: ' Studio ' },
+    aaaa1111: { alias: 'Studio', color: 'blue', icon: 'cloud' },
+    bbbb2222: { color: '#aBcDeF' },
+  } })
+  const saved = getSnapshot('aaaa1111')
+  assert.deepEqual(saved, { label: 'Studio (aaaa1111)', path: HOST_GLYPHS.cloud, light: '#2465a8', dark: '#83baff' })
+  assert.equal(getSnapshot('local').label, 'Studio')
+  update({ serverName: 'First server', closed: { session: 'idle' }, servers: {
+    aaaa1111: { state: 'online', serverName: 'One', displayName: 'One-1', serverIcon: 'robot', bridgedPlugins: ['internal'] },
+    bbbb2222: { state: 'offline', serverName: 'Two' },
+    cccc3333: { serverName: 'Three', displayName: 'Three-1' },
+  } })
+  assert.deepEqual(getSnapshot('aaaa1111'), { ...saved, path: HOST_GLYPHS.robot })
+  assert.deepEqual(getSnapshot('bbbb2222'), { label: 'Two', path: HOST_GLYPHS.server, light: '#abcdef', dark: '#abcdef' })
+  assert.equal(getSnapshot('cccc3333').label, 'Three-1')
+  assert.equal(getSnapshot('dddd4444'), undefined)
+  update({ servers: {} })
+  assert.equal(getSnapshot('cccc3333'), undefined)
+})
+
+test('zenHostAppearance preserves references across polls and releases subscriptions on disable, unsubscribe and unload', async t => {
+  const { service, configure, update, locale, status, root, plugin } = await hostService(t)
+  const { getSnapshot, subscribe } = service
+  const local = getSnapshot('local')
+  assert.equal(status.listeners.size, 0)
+  const changes = []
+  const off = subscribe(() => changes.push(getSnapshot('aaaa1111')))
+  const offSecond = subscribe(() => {})
+  assert.equal(status.listeners.size, 1)
+  update({ servers: { aaaa1111: { state: 'online', serverName: 'One' } } })
+  const remote = changes.at(-1)
+  assert.equal(remote.label, 'One')
+  update({ servers: { aaaa1111: { state: 'offline', serverName: 'One' } } })
+  assert.equal(changes.at(-1), remote)
+  assert.equal(getSnapshot('local'), local)
+  assert.equal(getSnapshot('aaaa1111'), remote)
+  locale.publish(zh)
+  assert.equal(changes.length, 3)
+  assert.equal(getSnapshot('local').label, '本机')
+  configure({ hosts: { aaaa1111: { alias: 'Build' } } })
+  assert.equal(changes.at(-1).label, 'Build')
+  configure({ enabled: false })
+  assert.equal(changes.at(-1), undefined)
+  assert.equal(getSnapshot('local'), undefined)
+  assert.equal(status.listeners.size, 0)
+  configure({})
+  assert.equal(changes.at(-1).label, 'One')
+  off()
+  assert.equal(status.listeners.size, 1)
+  offSecond()
+  assert.equal(status.listeners.size, 0)
+  const count = changes.length
+  configure({ enabled: false })
+  assert.equal(changes.length, count)
+  const offLast = subscribe(() => {})
+  assert.equal(status.listeners.size, 0)
+  configure({})
+  assert.equal(status.listeners.size, 1)
+  await plugin.dispose()
+  assert.equal(root.get('zenHostAppearance'), undefined)
+  assert.equal(status.listeners.size, 0)
+  assert.equal(locale.listeners.size, 0)
+  assert.equal(getSnapshot('local'), undefined)
+  offLast()
 })

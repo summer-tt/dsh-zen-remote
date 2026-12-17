@@ -1,5 +1,6 @@
 import type { ClientContext } from './compat/types.ts';
 import type { MobileNavKey } from './locales.ts';
+export type { ZenHostAppearanceService } from './host-appearance-service.ts';
 declare module '@deepseek-ai/dsh-client-ui-slots' {
     interface LocaleNamespaceMap {
         'mobileNav': MobileNavKey;

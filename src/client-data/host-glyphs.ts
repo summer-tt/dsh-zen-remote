@@ -1,4 +1,4 @@
-import type { HostIcon } from './session-host-appearance.ts'
+import { hostColorHex, isHostPresetColor, type HostColor, type HostHexColor, type HostIcon, type HostPresetColor } from './session-host-appearance.ts'
 
 export const HOST_GLYPHS = {
   monitor: 'M6 14h4m-2-3v3M2.5 2.5h11a1 1 0 0 1 1 1V10a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1Z',
@@ -35,3 +35,19 @@ export const HOST_GLYPHS = {
   minipc: 'm2 8 2-4h8l2 4v4H2zm0 0h12m-9 2h.2m2 0h3',
   orb: 'M14 8A6 6 0 1 1 2 8a6 6 0 0 1 12 0Zm-3.5 0a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Z',
 } as const satisfies Record<HostIcon, string>
+
+const DARK_COLORS: Record<HostPresetColor, HostHexColor> = {
+  gray: '#a9b0bc',
+  blue: '#83baff',
+  teal: '#66d5c4',
+  violet: '#c7a5ff',
+  amber: '#f8c277',
+  rose: '#ffa0c7',
+  indigo: '#a9afff',
+  green: '#a7d983',
+}
+
+export function hostGlyph(icon: HostIcon, color: HostColor): { path: string; light: HostHexColor; dark: HostHexColor } {
+  const light = hostColorHex(color)
+  return { path: HOST_GLYPHS[icon], light, dark: isHostPresetColor(color) ? DARK_COLORS[color] : light }
+}

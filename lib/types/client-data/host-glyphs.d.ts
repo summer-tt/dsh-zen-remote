@@ -1,3 +1,4 @@
+import { type HostColor, type HostHexColor, type HostIcon } from './session-host-appearance.ts';
 export declare const HOST_GLYPHS: {
     readonly monitor: "M6 14h4m-2-3v3M2.5 2.5h11a1 1 0 0 1 1 1V10a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1Z";
     readonly cloud: "M4.5 12.5a3 3 0 1 1 .3-6 3.5 3.5 0 0 1 6.8.6 2.7 2.7 0 1 1 .4 5.4Z";
@@ -32,5 +33,10 @@ export declare const HOST_GLYPHS: {
     readonly rings: "M9 6.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0ZM14 9.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0Z";
     readonly minipc: "m2 8 2-4h8l2 4v4H2zm0 0h12m-9 2h.2m2 0h3";
     readonly orb: "M14 8A6 6 0 1 1 2 8a6 6 0 0 1 12 0Zm-3.5 0a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Z";
+};
+export declare function hostGlyph(icon: HostIcon, color: HostColor): {
+    path: string;
+    light: HostHexColor;
+    dark: HostHexColor;
 };
 //# sourceMappingURL=host-glyphs.d.ts.map
