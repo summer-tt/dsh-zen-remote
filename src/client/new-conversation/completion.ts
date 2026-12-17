@@ -1,3 +1,6 @@
+import { formatSessionTarget } from './session-target.ts'
+import { LOCAL_HOST } from './target.ts'
+
 export interface DraftCompletionSession {
   readonly id: string
   readonly hostId?: string
@@ -114,8 +117,8 @@ export function formatDraftSessionMention({ id, label }: Pick<DraftCompletionSes
   return `@[${label.replace(/[\\\]]/gu, '\\$&')}](dsh-session:${payload})`
 }
 
-/** Recover editable chips from stored draft text without changing its wire representation. */
-export function draftSessionReferenceSpans(text: string) {
+/** Explicit snapshot URIs take precedence over stored file metadata. */
+export function draftNativeSessionReferenceSpans(text: string) {
   return Array.from(text.matchAll(/@\[((?:\\[\\\]]|[^\\\]\n])*)\]\(dsh-session:([A-Za-z0-9_-]+)\)/gu)).flatMap(match => {
     const [clipboardText, encodedLabel, payload] = match
     if (encodedLabel === undefined || payload === undefined) return []
@@ -129,6 +132,51 @@ export function draftSessionReferenceSpans(text: string) {
       return []
     }
   })
+}
+
+/** Only titles containing their own @ need help locating the start of a peer mention. */
+export function draftPeerMentions(
+  sessions: readonly DraftCompletionSession[], hostId: string, locate: (host: string, id: string) => string | undefined,
+) {
+  const mentions = new Map<string | undefined, string[]>()
+  for (const session of sessions) {
+    if (!session.label.includes('@') || (session.hostId ?? LOCAL_HOST) === hostId) continue
+    const address = locate(hostId, session.id)
+    const rows = mentions.get(address) ?? []
+    rows.push(formatSessionTarget(session.label, address))
+    mentions.set(address, rows)
+  }
+  // Multiple unavailable targets share the same suffix. Prefer the full title.
+  for (const rows of mentions.values()) rows.sort((a, b) => b.length - a.length)
+  return mentions
+}
+
+/** Recover session chips without changing the text copied or sent to the Host. */
+export function draftSessionReferenceSpans(text: string, options: {
+  unavailable?: string
+  files?: readonly DraftFileReference[] | undefined
+  peerMentions?: ReadonlyMap<string | undefined, readonly string[]>
+} = {}) {
+  const spans = draftNativeSessionReferenceSpans(text)
+  const targets = / \[DSH session target(?:: (zr~[a-f0-9]{8}~[A-Za-z0-9][A-Za-z0-9._-]{0,254})| unavailable from this Host)\]/gu
+  let from = 0
+  for (const match of text.matchAll(targets)) {
+    const [suffix, address] = match
+    const end = match.index + suffix.length
+    // Without a matching catalog entry, stop at the nearest @ so preceding
+    // mentions stay separate even when pasting from an unknown Host.
+    const known = options.peerMentions?.get(address)?.find(value => text.endsWith(value, end))
+    const start = from
+    from = end
+    const offset = known === undefined ? start + text.slice(start, match.index).lastIndexOf('@') : end - known.length
+    if (offset < start || options.files?.some(file => offset < file.offset + file.length && file.offset < end)) continue
+    const title = text.slice(offset + 1, match.index)
+    const clipboardText = text.slice(offset, end)
+    if (!title || formatSessionTarget(title, address) !== clipboardText) continue
+    const label = address === undefined ? `${options.unavailable ?? 'Address unavailable'} · ${title}` : title
+    spans.push({ offset, length: clipboardText.length, label, clipboardText })
+  }
+  return spans.sort((a, b) => a.offset - b.offset)
 }
 
 /** Make the selected skill match the Host's whitespace-bounded /name grammar. */

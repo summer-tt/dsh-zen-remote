@@ -35,7 +35,7 @@ import { remoteWorkspaceCopy, type RemoteWorkspaceActions } from './RemoteWorksp
 import type { DraftSkillCandidate } from '../../client-data/draft-skills.ts'
 import { useDraftCompletion } from './DraftCompletionMenu.tsx'
 import { DraftPermissionPicker, draftPermissionMessage, type DraftPermissionOption, type DraftPermissionState } from './DraftPermissionPicker.tsx'
-import { draftSessionReferenceSpans, isDraftSkillReserved, type DraftCompletionSession, type DraftFileCandidate, type DraftFileReference } from './completion.ts'
+import { draftPeerMentions, draftSessionReferenceSpans, isDraftSkillReserved, type DraftCompletionSession, type DraftFileCandidate, type DraftFileReference } from './completion.ts'
 import {
   Button, IconChevronLeftOutlineRegular, IconChevronRightOutlineRegular, IconCloseFillRegular,
   IconFolderCloseRegular, IconPlusOutlineMedium, IconPlusOutlineRegular, ImageLightbox, Menu, observeComposition, type ImageLightboxLabels, type MenuEntry,
@@ -112,6 +112,7 @@ export interface NewConversationCopy {
   readonly hostLabel: string
   readonly workspaceLabel: string
   readonly localHost: string
+  readonly addressUnavailable: string
   readonly chooseWorkspace: string
   readonly noWorkspaces: string
   readonly loadingHosts: string
@@ -782,7 +783,13 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
       select: offset => { el.setSelectionRange(offset, offset) },
     }
   }, [])
-  const references = useMemo(() => draftSessionReferenceSpans(text), [text])
+  const hasPeerTarget = text.includes(' [DSH session target')
+  const peerMentions = useMemo(() => hasPeerTarget
+    ? draftPeerMentions(view.completionSessions, target.hostId, actions.locateSessionTarget) : new Map(),
+  [hasPeerTarget, view.completionSessions, target.hostId, actions.locateSessionTarget, directory])
+  const references = useMemo(() => draftSessionReferenceSpans(text, {
+    unavailable: copy.addressUnavailable, files: view.fileReferences, peerMentions,
+  }), [text, copy.addressUnavailable, view.fileReferences, peerMentions])
   const imagePicker = useRef<HTMLInputElement>(null)
   const imagePickerTarget = useRef<number | undefined>(undefined)
   const composition = useRef<ReturnType<typeof observeComposition> | undefined>(undefined)

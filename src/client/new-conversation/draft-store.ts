@@ -9,7 +9,7 @@
  * the Workspace draft only when the Workspace draft is empty, and keeps the
  * Host's record; an existing Workspace draft wins.
  */
-import { draftSessionReferenceSpans, type DraftFileReference } from './completion.ts'
+import { draftNativeSessionReferenceSpans, type DraftFileReference } from './completion.ts'
 import { draftKey, type HostId, type WorkspaceId } from './target.ts'
 
 /** What one draft holds: its text, plus whether anything was ever stored for it. */
@@ -48,7 +48,7 @@ const PREFIX = 'dsh.zen.newConversation.'
 /** Decode one stored value; malformed JSON or shape yields no record. */
 export function validDraftFileReferences(text: string, value: unknown): readonly DraftFileReference[] {
   if (!Array.isArray(value)) return []
-  const sessions = draftSessionReferenceSpans(text)
+  const sessions = draftNativeSessionReferenceSpans(text)
   const references: DraftFileReference[] = []
   let end = 0
   for (const row of value) {

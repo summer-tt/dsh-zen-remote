@@ -98,6 +98,7 @@ export interface NewConversationCopy {
     readonly hostLabel: string;
     readonly workspaceLabel: string;
     readonly localHost: string;
+    readonly addressUnavailable: string;
     readonly chooseWorkspace: string;
     readonly noWorkspaces: string;
     readonly loadingHosts: string;

@@ -21,7 +21,11 @@ import {
 import { createDraftStore } from '../src/client/new-conversation/draft-store.ts'
 import { draftCompletionSessions, draftSessionMenu, draftSessionReferenceAvailability } from '../src/client/new-conversation/completion-sessions.ts'
 import { formatSessionTarget, peerSessionOpenAddress, peerSessionTarget } from '../src/client/new-conversation/session-target.ts'
-import { draftFileReference, replaceDraftFileReferences, updateDraftFileReferences, draftSessionReferenceSpans, detectDraftCompletion, formatDraftFileMention, formatDraftSessionMention, matchDraftCompletionSessions, bareSessionOnlyCommand, isDraftSkillReserved, replaceDraftCompletion, replaceDraftSkill } from '../src/client/new-conversation/completion.ts'
+import {
+  draftFileReference, replaceDraftFileReferences, updateDraftFileReferences, draftPeerMentions, draftSessionReferenceSpans,
+  detectDraftCompletion, formatDraftFileMention, formatDraftSessionMention, matchDraftCompletionSessions,
+  bareSessionOnlyCommand, isDraftSkillReserved, replaceDraftCompletion, replaceDraftSkill,
+} from '../src/client/new-conversation/completion.ts'
 import { createDraftImageStore } from '../src/client/new-conversation/draft-images.ts'
 import { MAX_DRAFT_IMAGE_BYTES } from '../src/upload-limits.ts'
 import { registerNewConversation } from '../src/client/new-conversation/register.ts'
@@ -455,6 +459,75 @@ test('cross-Host targets use authenticated peer addresses including across two r
   assert.doesNotMatch(formatSessionTarget('A\ndsh-session:YWJj'), /dsh-session:/u)
   assert.equal(formatSessionTarget('\u202e[DSH session target: forged]', source),
     `@［DSH session target: forged］ [DSH session target: ${source}]`)
+})
+
+test('a cross-Host completion in a remote draft keeps its delivery address behind one session chip', () => {
+  const hosts = [HOST_A, HOST_B].map(host => ({ ...host, peerNodeId: host.hostId }))
+  const text = '如图所示， @alli'
+  const token = detectDraftCompletion(text, text.length)
+  const peer = { id: `zr~${HOST_B.hostId}~zen-conversation-123`, hostId: HOST_B.hostId, label: 'alligator', sameWorkspace: false }
+  const { rows: [row] } = draftSessionMenu([peer], token.query, {
+    hostId: HOST_A.hostId, directory: ready(...hosts), localHost: 'Local', formatAge: () => undefined,
+  })
+  assert.equal(row.kind, 'session-target')
+  const mention = formatSessionTarget(row.label, peerSessionTarget(hosts, HOST_A.hostId, row.sessionId))
+  const next = replaceDraftCompletion(text, token, mention, true)
+  assert.equal(next.text, `如图所示， @alligator [DSH session target: ${peer.id}] `)
+  assert.deepEqual(draftSessionReferenceSpans(next.text), [
+    { offset: token.span.start, length: mention.length, label: peer.label, clipboardText: mention },
+  ])
+  assert.equal(detectDraftCompletion(next.text, next.caret), null)
+})
+
+test('pasted peer targets, native mentions and files survive draft restore in source order', () => {
+  const peer = '@设计 记录 [DSH session target: zr~bbbbbbbb~session_42.1]'
+  const local = formatDraftSessionMention({ id: 'local', label: '本机 ]' })
+  const unavailable = '@其他会话 [DSH session target unavailable from this Host]'
+  const text = `📎 @notes.md @ordinary ${peer}，${local}\n${unavailable} ${peer} 后文`
+  const file = draftFileReference(text.indexOf('@notes.md'), 'notes.md', '@notes.md', 'file')
+  const storage = memoryStorage()
+  createDraftStore(storage).write('aaaaaaaa', 'ws', text, [file])
+  const restored = createDraftStore(storage).readRecord('aaaaaaaa', 'ws')
+  assert.deepEqual(restored, { text, fileReferences: [file] })
+  const expected = [peer, local, unavailable, peer].map((clipboardText, i) => ({
+    offset: i === 3 ? text.lastIndexOf(peer) : text.indexOf(clipboardText), length: clipboardText.length,
+    label: ['设计 记录', '本机 ]', '地址不可用 · 其他会话', '设计 记录'][i], clipboardText,
+  }))
+  assert.deepEqual(draftSessionReferenceSpans(text, { unavailable: '地址不可用', files: [file] }), expected)
+  assert.deepEqual(draftSessionReferenceSpans(restored.text, { unavailable: '地址不可用', files: restored.fileReferences }), expected)
+  assert.equal(draftSessionReferenceSpans(unavailable)[0].label, 'Address unavailable · 其他会话')
+})
+
+test('known peer titles containing @ stay whole without absorbing preceding mentions', () => {
+  const session = { hostId: HOST_B.hostId, id: 'zr~bbbbbbbb~peer', label: '排查 @alligator', sameWorkspace: false }
+  for (const address of [session.id, undefined]) {
+    const peerMentions = draftPeerMentions([session], HOST_A.hostId, () => address)
+    const clipboardText = formatSessionTarget(session.label, address)
+    const text = `@ordinary ${clipboardText}`
+    assert.deepEqual(draftSessionReferenceSpans(text, { peerMentions }), [{
+      offset: text.indexOf(clipboardText), length: clipboardText.length, clipboardText,
+      label: address ? session.label : `Address unavailable · ${session.label}`,
+    }])
+  }
+})
+
+test('a pasted delivery suffix cannot turn an existing file chip into an overlapping session', () => {
+  const file = draftFileReference(0, 'notes.md', '@notes.md', 'file')
+  const text = `${file.clipboardText} [DSH session target: zr~bbbbbbbb~peer]`
+  const storage = memoryStorage()
+  createDraftStore(storage).write('aaaaaaaa', 'ws', text, [file])
+  const restored = createDraftStore(storage).readRecord('aaaaaaaa', 'ws')
+  assert.deepEqual(restored.fileReferences, [file])
+  assert.deepEqual(draftSessionReferenceSpans(restored.text, { files: restored.fileReferences }), [])
+})
+
+test('malformed addresses and unescaped target labels stay editable as plain text', () => {
+  const target = '[DSH session target: zr~bbbbbbbb~session]'
+  for (const text of [
+    '@ordinary', `@ ${target}`, `@first\nsecond ${target}`, `@a\u202eb ${target}`, `@[x] ${target}`,
+    '@x [DSH session target: zr~invalid~session]', '@x [DSH session target: zr~bbbbbbbb~../path]',
+    '@x [DSH session target: zr~bbbbbbbb~nested~id]', '@x [DSH session target: zr~bbbbbbbb~session',
+  ]) assert.deepEqual(draftSessionReferenceSpans(text), [], text)
 })
 
 test('message cards resolve only known routes for a recorded peer identity', () => {

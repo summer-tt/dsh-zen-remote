@@ -51,8 +51,21 @@ export declare function detectDraftCompletion(text: string, caret: number, files
 export declare function formatDraftFileMention(candidate: DraftFileCandidate, quoted: boolean, drill?: boolean): string | undefined;
 /** Encode the same JSON string and base64url payload as DSH's session URI. */
 export declare function formatDraftSessionMention({ id, label }: Pick<DraftCompletionSession, 'id' | 'label'>): string;
-/** Recover editable chips from stored draft text without changing its wire representation. */
-export declare function draftSessionReferenceSpans(text: string): {
+/** Explicit snapshot URIs take precedence over stored file metadata. */
+export declare function draftNativeSessionReferenceSpans(text: string): {
+    offset: number;
+    length: number;
+    label: string;
+    clipboardText: string;
+}[];
+/** Only titles containing their own @ need help locating the start of a peer mention. */
+export declare function draftPeerMentions(sessions: readonly DraftCompletionSession[], hostId: string, locate: (host: string, id: string) => string | undefined): Map<string | undefined, string[]>;
+/** Recover session chips without changing the text copied or sent to the Host. */
+export declare function draftSessionReferenceSpans(text: string, options?: {
+    unavailable?: string;
+    files?: readonly DraftFileReference[] | undefined;
+    peerMentions?: ReadonlyMap<string | undefined, readonly string[]>;
+}): {
     offset: number;
     length: number;
     label: string;
