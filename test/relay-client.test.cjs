@@ -1099,18 +1099,60 @@ function fakeClock() {
 const OFFLINE_502 = () => [502, { ok: false }]
 const handshakeHits = (relay) => relay.seen.filter((r) => r.url === HANDSHAKE).length
 
+for (const reply of ['pending', 'stale-legacy', 'stale-pending']) {
+  test(`periodic handshake distinguishes heartbeat metadata from a newer handshake (${reply})`, async t => {
+    const clock = fakeClock()
+    const refresh = Promise.withResolvers()
+    let handshakes = 0
+    const client = createRelayClient({
+      getServerUrl: () => 'https://peer.invalid', getToken: () => 'test', clock, infoRefreshMs: 30_000,
+      fetchImpl: async url => {
+        if (url.endsWith(STREAM)) return new Response('{"type":"ping","serverName":"renamed"}\n{"type":"end"}\n')
+        if (++handshakes === 2) return refresh.promise
+        return Response.json({ ...HANDSHAKE_OK()[1], supportsVerifiedHistoryWindow: true })
+      },
+    })
+    t.after(() => client.stop())
+    await client.connect()
+    clock.advance(30_000)
+    assert.equal(handshakes, 2)
+    if (reply === 'pending') {
+      for await (const _ of client.openStream('session', 'follow', {})) assert.fail('a ping is not an item')
+      assert.equal(client.handshakeInfo.serverName, 'renamed')
+    } else await client.connect()
+    refresh.resolve(reply === 'stale-legacy' ? Response.json(HANDSHAKE_OK()[1])
+      : Response.json({ ok: false, reason: 'history-service-pending' }, { status: 503 }))
+    await new Promise(resolve => setImmediate(resolve))
+    if (reply === 'pending') {
+      assert.equal(client.state, 'offline')
+      assert.equal(client.nextRetryAt, clock.now() + 1000)
+      await assert.rejects(client.invoke('session', 'list', {}), { code: 'offline' })
+      assert.equal(handshakes, 2)
+    } else {
+      assert.equal(client.state, 'online')
+      assert.equal(client.handshakeInfo.supportsVerifiedHistoryWindow, true)
+      assert.equal(client.nextRetryAt, null)
+    }
+  })
+}
+
 for (const [status, reason, terminal] of [[401, 'unpaired', 'revoked'], [403, 'relay-only', 'incompatible']]) {
   test(`pending peer handshake ignores late RPC success and stops on ${status}`, async t => {
     const clock = fakeClock()
     const delayed = Promise.withResolvers()
+    const lateFailure = Promise.withResolvers()
     let response = HANDSHAKE_OK()
     const client = createRelayClient({
       getServerUrl: () => 'https://peer.invalid', getToken: () => 'test', clock, infoRefreshMs: 0,
-      fetchImpl: async url => url.endsWith(HANDSHAKE) ? Response.json(response[1], { status: response[0] }) : delayed.promise,
+      fetchImpl: async url => {
+        if (url.endsWith(HANDSHAKE)) return Response.json(response[1], { status: response[0] })
+        return url.endsWith(STREAM) ? lateFailure.promise : delayed.promise
+      },
     })
     t.after(() => client.stop())
     await client.connect()
     const read = client.invoke('session', 'list', {})
+    const stream = client.openStream('session', 'follow', {})[Symbol.asyncIterator]().next()
     response = [503, { ok: false, reason: 'history-service-pending' }]
     await assert.rejects(client.connect(), { code: 'offline' })
     delayed.resolve(Response.json({ ok: true, value: { items: [] } }))
@@ -1120,10 +1162,53 @@ for (const [status, reason, terminal] of [[401, 'unpaired', 'revoked'], [403, 'r
     assert.notEqual(client.nextRetryAt, null)
     response = [status, { ok: false, reason }]
     await assert.rejects(client.connect(), { code: terminal })
+    lateFailure.reject(new Error('old stream disconnected'))
+    await assert.rejects(stream, { code: 'offline' })
     assert.equal(client.state, terminal)
+    assert.equal(client.lastError, terminal)
     assert.equal(client.nextRetryAt, null)
+    response = HANDSHAKE_OK()
+    await client.connect()
+    assert.equal(client.state, 'online')
   })
 }
+
+test('a concurrent revocation survives fingerprint computation and a weaker late refusal', async t => {
+  const started = Promise.withResolvers()
+  const fingerprints = Promise.withResolvers()
+  const refusal = Promise.withResolvers()
+  const weaker = Promise.withResolvers()
+  let refresh = false
+  const client = createRelayClient({
+    getServerUrl: () => 'https://peer.invalid', getToken: () => 'test', infoRefreshMs: 0,
+    computeOwnFingerprints() {
+      if (!refresh) return {}
+      started.resolve()
+      return fingerprints.promise
+    },
+    fetchImpl: async url => {
+      if (url.endsWith(HANDSHAKE)) return Response.json({ ...HANDSHAKE_OK()[1], supportsVerifiedHistoryWindow: refresh })
+      return url.endsWith(STREAM) ? weaker.promise : refusal.promise
+    },
+  })
+  t.after(() => client.stop())
+  const original = await client.connect()
+  const read = client.invoke('session', 'list', {})
+  const stream = client.openStream('session', 'follow', {})[Symbol.asyncIterator]().next()
+  refresh = true
+  const connecting = client.connect()
+  await started.promise
+  refusal.resolve(Response.json({ ok: false, reason: 'unpaired' }, { status: 401 }))
+  await assert.rejects(read, { code: 'revoked' })
+  weaker.resolve(Response.json({ ok: false, reason: 'relay-only' }, { status: 403 }))
+  await assert.rejects(stream, { code: 'incompatible' })
+  fingerprints.resolve({})
+  await assert.rejects(connecting, { code: 'revoked' })
+  assert.equal(client.handshakeInfo, original)
+  assert.equal(client.state, 'revoked')
+  assert.equal(client.authenticatedCredentialsIdentity, undefined)
+  assert.equal(client.nextRetryAt, null)
+})
 
 test('T43: the ladder walks 1/2/5/10/30/30s and resets to 1s after a success', async () => {
   const relay = await startFakeRelay()

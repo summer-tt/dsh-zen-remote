@@ -854,6 +854,8 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
 
   let state: RelayState = 'unpaired'
   let handshakeInfo: RelayHandshake | undefined
+  // Heartbeats and name pushes replace handshakeInfo without renegotiating capabilities.
+  let handshakeGeneration = 0
   let compat: RelayCompatVerdict | undefined
   let lastHandshakeDigest: string | undefined
   let historyAdmissionIdentity = {}
@@ -885,11 +887,21 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     }
   }
 
+  function terminalFailure(): 'revoked' | 'incompatible' | undefined {
+    return state === 'revoked' || state === 'incompatible' ? state : undefined
+  }
+
   function setState(next: RelayState): void {
     // A late RPC or stream response cannot confirm the pending history capability.
     if (next === 'online' && needsHandshake) return
+    // Only an explicit connect or path replacement can leave a refusal. A late
+    // transport failure must not arm another retry after the peer refused us.
+    if ((next === 'online' || next === 'offline') && terminalFailure() && !path.signal.aborted) return
+    // Revocation also invalidates cached credentials. A weaker refusal cannot restore them.
+    if (state === 'revoked' && next === 'incompatible') return
     if (state === next) return
     state = next
+    if (next === 'revoked' || next === 'incompatible') lastError = next
     // The reconnect hooks ride the transitions (T43): landing offline arms
     // the next wait; online resets the ladder; the three user-action states
     // never reconnect and drop any pending wait; an attempt start leaves the
@@ -995,6 +1007,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   /** Record the failing call's code for the diagnostics surface (the CODE
    * only — messages quote URLs, and codes never carry credentials). */
   function noteFailure(code: string): void {
+    if (terminalFailure()) return
     lastError = sanitizeCode(code)
   }
 
@@ -1213,7 +1226,9 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     // round-trip makes the answer's deviceName a PRE-push record.
     const digestAtStart = credentialsDigest
     const pushSeqAtStart = deviceNamePushSeq
-    const infoAtStart = handshakeInfo
+    const generation = handshakeGeneration
+    const current = () => !stopped && state === 'online' && credentialsDigest === digestAtStart &&
+      handshakeGeneration === generation
     let payload: unknown
     try {
       const controller = new AbortController()
@@ -1227,9 +1242,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         if (!response.ok) {
           if (response.status === 503) {
             const failure = await readPayload(response)
-            if (!stopped && state === 'online' && credentialsDigest === digestAtStart && handshakeInfo === infoAtStart) {
-              requireHistoryHandshake(failure)
-            }
+            if (current()) requireHistoryHandshake(failure)
           }
           return
         }
@@ -1240,7 +1253,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     } catch {
       return
     }
-    if (stopped || state !== 'online' || credentialsDigest !== digestAtStart) return
+    if (!current()) return
     if (!isRecord(payload) || payload.ok !== true || payload.relayProtocol !== RELAY_PROTOCOL) return
     // The refresh updates presentation and live capabilities. The initial
     // handshake owns serverId, dshVersion and fingerprints. An absent
@@ -1562,7 +1575,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         throw new RelayError('offline', timedOut ? `no response within ${activeTimeoutMs} ms` : messageOf(error))
       }
       if (response.status >= 200 && response.status < 300 && isRecord(payload) && payload.ok === true) {
-        lastError = undefined
+        if (!terminalFailure() && !needsHandshake) lastError = undefined
         if (applySuccessState) setState('online')
         return payload
       }
@@ -1612,6 +1625,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       const attemptPath = path.signal
       const creds = requireCredentials(true)
       const previous = state
+      handshakeGeneration++
       setState('connecting')
       let payload: Record<string, unknown>
       try {
@@ -1633,22 +1647,26 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         // when the restore left the state untouched (e.g. an online verdict
         // surviving an unmapped handshake failure). Server-supplied codes go
         // through the sanitizer first (T43-fix).
-        if (error instanceof RelayError) lastError = sanitizeCode(error.code)
+        if (error instanceof RelayError) noteFailure(error.code)
         throw error
       }
       // The protocol gate runs BEFORE the online transition: an incompatible
       // server must end `incompatible`, never flicker through online.
-      checkPath(attemptPath)
+      const checkAttempt = (): void => {
+        checkPath(attemptPath)
+        const refusal = terminalFailure()
+        if (refusal) throw new RelayError(refusal, 'the peer refused a concurrent request')
+      }
+      checkAttempt()
       if (payload.relayProtocol !== RELAY_PROTOCOL) {
         setState('incompatible')
-        lastError = 'incompatible'
         throw new RelayError(
           'incompatible',
           `the server speaks relay protocol ${String(payload.relayProtocol)}, this client speaks ${RELAY_PROTOCOL}`,
         )
       }
       const serverIcon = parseHostIcon(payload.serverIcon)
-      handshakeInfo = {
+      const info: RelayHandshake = {
         relayProtocol: RELAY_PROTOCOL,
         serverId: typeof payload.serverId === 'string' ? payload.serverId : '',
         serverName: typeof payload.serverName === 'string' ? payload.serverName : '',
@@ -1692,11 +1710,12 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
           own = (await options.computeOwnFingerprints()) ?? {}
         } catch {
         }
-        checkPath(attemptPath)
-        compat = compareFingerprints(handshakeInfo.fingerprints, own)
+        checkAttempt()
+        compat = compareFingerprints(info.fingerprints, own)
       }
       // Digest of exactly the credentials this handshake used — never the
       // plaintext values (T23a-fix).
+      handshakeInfo = info
       needsHandshake = false
       lastHandshakeDigest = relayCredentialsDigest(creds.url, creds.token)
       snapshotUnsupported = false
