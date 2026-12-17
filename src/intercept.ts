@@ -2838,9 +2838,10 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
   // Only the initial local cut can defer a Host. New arrivals and retries
   // must not reopen a completed restore, even when a server ID is reused.
   const awaitingWorkspace = new Set<PoolGlobalSlot>()
-  // A slow consumer may still be reading the preceding trio. Hold the
-  // authority check for each first baseline until its pin set is delivered.
+  // Display waits can expire before a Host connects or retries. Track delivery
+  // independently and retire only the exact checks captured by a pin frame.
   const queuedWorkspaces = new Map<PoolGlobalSlot, () => boolean>()
+  const pinReceipts = new WeakMap<object, [PoolGlobalSlot, () => boolean][]>()
   let trackedWorkspaces = false
   const deferredServers = () => [...awaitingWorkspace].map(slot => slot.serverId)
 
@@ -2849,10 +2850,11 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
 
   const pushOut = (frames: readonly unknown[], current?: () => boolean): void => {
     if (frames.length === 0) return
-    const pending = [...queuedWorkspaces.values()]
-    const allowed = () => current?.() !== false && pending.every(authorized => authorized())
+    const pending = [...queuedWorkspaces.entries()]
+    const allowed = () => current?.() !== false && pending.every(([, authorized]) => authorized())
     for (const frame of frames) {
       const composed = pending.length && isPlainObject(frame) && (frame.type === 'order' || frame.type === 'archived' || frame.type === 'pinned')
+      if (composed && frame.type === 'pinned') pinReceipts.set(frame, pending)
       channel.push(frame, composed ? allowed : current)
     }
     if (isWorkspace) {
@@ -3052,11 +3054,12 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
             deps.onRemoteFrame?.(slot.serverId, endpoint, frame)
             const current = (): boolean => !slot.removed && !controller.signal.aborted && delivery.current()
             const out = slot.merger.onRemote(frame, current)
-            const initial = isWorkspace && isPlainObject(frame) && frame.type === 'baseline' && awaitingWorkspace.delete(slot)
+            const baseline = isWorkspace && isPlainObject(frame) && frame.type === 'baseline'
+            if (baseline) awaitingWorkspace.delete(slot)
             if (out.length > 0) {
               if (isWorkspace) {
                 const allowed = (): boolean => !slot.removed && !controller.signal.aborted && delivery.authorized()
-                if (initial) queuedWorkspaces.set(slot, allowed)
+                if (baseline) queuedWorkspaces.set(slot, allowed)
                 pushOut(out.filter((outFrame) => isPlainObject(outFrame) && (outFrame.type === 'upsert' || outFrame.type === 'remove')), allowed)
                 pushCanonicalTrio(allowed)
               } else {
@@ -3322,9 +3325,9 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
       if (result.done === true) break
       if (result.current?.() === false) continue
       const frame = result.value
-      if (queuedWorkspaces.size && isPlainObject(frame) && frame.type === 'pinned' && Array.isArray(frame.deferredRelayServers)) {
-        for (const slot of queuedWorkspaces.keys()) {
-          if (!frame.deferredRelayServers.includes(slot.serverId)) queuedWorkspaces.delete(slot)
+      if (queuedWorkspaces.size && isPlainObject(frame) && frame.type === 'pinned') {
+        for (const [slot, authorized] of pinReceipts.get(frame) ?? []) {
+          if (queuedWorkspaces.get(slot) === authorized) queuedWorkspaces.delete(slot)
         }
       }
       // Ending before the first baseline is terminal in Core. Arm the restart

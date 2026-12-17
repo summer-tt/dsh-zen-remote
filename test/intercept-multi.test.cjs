@@ -524,6 +524,60 @@ test('revocation fences an unconsumed baseline in every queued Host merge and st
   ])
 })
 
+for (const recovery of ['retry', 'late connection']) {
+  for (const loss of ['revoked', 'pairing replaced']) {
+    test(`queued workspace metadata is discarded after ${recovery} when access is lost (${loss})`, async t => {
+      const clock = fakeClock()
+      const { relayA, relayB } = bothRelays()
+      if (recovery === 'late connection') relayA.transition('offline')
+      const pool = bothPool(relayA, relayB)
+      const { gateway, localGate } = createMergeGateway()
+      const { handle } = installPool(gateway, pool, { clock })
+      const reader = (await gateway.wireStream.open('workspace/follow', { args: {} }))[Symbol.asyncIterator]()
+      t.after(async () => { await reader.return(); handle.uninstall() })
+      localGate.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+      const [initial] = await readSome(reader, 1)
+      if (recovery === 'retry') {
+        assert.deepEqual(initial.value.deferredRelayServers, [SID_A, SID_B])
+        relayA.streams[0].gate.throwNow(new RelayError('too-many-streams', 'busy', 429))
+        await settle()
+        clock.advance(5000)
+      } else {
+        assert.deepEqual(initial.value.deferredRelayServers, [SID_B])
+        relayA.transition('online')
+      }
+      await settle()
+      const a = workspaceBaseline('private', 'private-name', ['hidden'])
+      relayA.streams.at(-1).gate.push({ ...a, value: { ...a.value, archivedSessionIds: ['hidden'], pinnedSessionIds: ['secret'] } })
+      await settle()
+      relayB.streams[0].gate.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: ['keep'] } })
+      await settle()
+      // The retry signal queued an older pin set with only B deferred. It must not
+      // acknowledge A's later baseline, which the reader has not even seen yet.
+      if (recovery === 'retry') assert.deepEqual((await readSome(reader, 3)).at(-1).deferredRelayServers, [SID_B])
+      if (loss === 'revoked') {
+        relayA.authenticatedCredentialsIdentity = undefined
+        relayA.transition('revoked')
+      } else {
+        pool.views[0].historyPairingReplacing = true
+        handle.notePoolEvent()
+      }
+      localGate.push({ type: 'marker' })
+      const delivered = []
+      for (;;) {
+        const [frame] = await readSome(reader, 1)
+        if (frame.type === 'marker') break
+        if (frame.type !== 'remove') delivered.push(frame)
+      }
+      assert.deepEqual(delivered, [
+        { type: 'order', workspaceIds: [] },
+        { type: 'archived', archivedSessionIds: [] },
+        { type: 'pinned', pinnedSessionIds: [VB('keep')], deferredRelayServers: [] },
+      ])
+    })
+  }
+}
+
 test('MS-3 workspace merge: a local baseline after cached remote baselines composes all servers in pairing order', async () => {
   const { relayA, relayB } = bothRelays()
   const pool = bothPool(relayA, relayB)
