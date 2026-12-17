@@ -21,7 +21,7 @@ const relayId = '0123abcd'
 const version = 'host-version'
 
 // Exchange real encrypted gateway frames. Only the gateway transport and the Core service are test doubles.
-async function peerHistory(t, { legacy = false, browserVersion = false, v4 = true, cold = false, gatewayPage, attestedPage } = {}) {
+async function peerHistory(t, { legacy = false, browserVersion = false, v4 = true, cold = false, gatewayPage, attestedPage, listing } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'zr-peer-history-'))
   const store = createShareStore({ file: join(root, 'shares.json'), idleHours: 48 })
   store.share(id)
@@ -48,7 +48,8 @@ async function peerHistory(t, { legacy = false, browserVersion = false, v4 = tru
     supportsQueueActions: () => true, supportsExpectedPromptTurn: () => true,
     gateway: {
       wireStream: { open: async (_endpoint, _payload, _uplink, _peer, signal) => makeEventsGate(signal).iterable },
-      invoke: async ({ method, args }) => method === 'page' ? gatewayPage?.(args.request) ?? { records: [], legacy: true } : { items: [] },
+      invoke: async call => call.method === 'page' ? gatewayPage?.(call.args.request) ?? { records: [], legacy: true }
+        : listing ? listing(call) : { items: [] },
       async *stream({ method, args }) {
         assert.equal(method, 'follow')
         reads.push({ method, request: args.request })
@@ -99,6 +100,7 @@ async function peerHistory(t, { legacy = false, browserVersion = false, v4 = tru
     const peer = { principal: { kind: 'owner' } }
     const gate = makeLocalGate(signal)
     const gateway = new LocalEventsGateway(gate)
+    if (listing) gateway.dispatchRpc = async () => ({ ok: true, value: { items: [] } })
     handle = installIntercept({ raw: gateway, pool, getHistoryBrowserPeer: () => peer, prewarm: false })
     gate.push({ type: 'ready', clientId: 'browser' })
     gate.push({ type: 'emit', event: 'api-session/history-owner', args: [{ ownerEpoch: 'owner', supportsHistoryWindowStart: true }] })
@@ -116,7 +118,8 @@ async function peerHistory(t, { legacy = false, browserVersion = false, v4 = tru
       await waitFor(() => find() !== undefined)
       return find()
     }
-    return { frames, address, page, follow, handle, next }
+    const list = _request => gateway.rpcBridge('session/list', { args: { _request } }, signal, peer)
+    return { frames, address, page, follow, handle, next, list }
   }
   return { handler, device: `peer:${a.nodeId}`, nodeId: b.nodeId, store, client, pool, info, signal, reads, mount, openBrowser, replaceMuxSession }
 }
@@ -138,6 +141,37 @@ async function httpRelay(t, handler) {
 function historyEvents(env) {
   return env.client.openStream('$zr', 'events', {}, env.signal, { historyEvents: true })[Symbol.asyncIterator]()
 }
+
+test('cold titles cross a paired encrypted relay into both legacy lists and window-specific snapshots', async t => {
+  const row = { sessionId: id, formatStatus: 'current', running: false, agentAvailable: false, updatedAt: 1, blank: false }
+  const titleSnapshot = { title: 'From the log', asOfSeq: 41 }
+  const queries = []
+  const env = await peerHistory(t, { listing: call => {
+    if (call.namespace !== 'session') return { items: [] }
+    if (call.method === 'list') return { items: [row] }
+    queries.push([call.namespace, call.method, call.args])
+    return { kind: 'sequenced', values: { title: titleSnapshot.title, privateState: 'hidden' }, asOfSeq: 41 }
+  } })
+  const fake = await httpRelay(t, env.handler)
+  const other = await fake(env.device, 'invoke', { namespace: 'session', method: 'list', args: { _request: {} } })
+  assert.equal((await other.json()).value.items[0].titleSnapshot, undefined)
+  assert.equal(queries.length, 0)
+  const browser = await env.openBrowser()
+  const route = await browser.next()
+  const virtual = { ...row, sessionId: browser.address.sessionId, titleSnapshot }
+  assert.deepEqual((await browser.list({})).value.items, [virtual])
+  const request = { incrementalRelay: true, relayEventClientId: 'browser', relaySnapshotVersion: 1, relaySyncVersion: 1 }
+  assert.equal((await browser.list(request)).value.relaySyncVersion, 1)
+  const snapshot = () => browser.frames.find(frame => frame.event === 'api-session/relay-snapshot' && frame.args[0].relaySyncVersion === 1)?.args[0]
+  await waitFor(() => snapshot() !== undefined)
+  assert.equal(snapshot().relayEventClientId, 'browser')
+  assert.equal(snapshot().routeEpoch, route.routeEpoch)
+  assert.equal(snapshot().complete, true)
+  assert.deepEqual(snapshot().items, [virtual])
+  assert.ok(queries.length >= 2)
+  for (const query of queries) assert.deepEqual(query, ['session', 'projections', { request: { sessionId: id } }])
+  assert.equal(Object.hasOwn(row, 'titleSnapshot'), false)
+})
 
 test('history handshake distinguishes paired desktop, HTTP peer header and authenticated mux', async t => {
   const env = await peerHistory(t)

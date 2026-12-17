@@ -464,6 +464,146 @@ test('invoke: unregistered methods are 403 forbidden-method, registered ones wit
   } finally { await server.stop() }
 })
 
+const coldRow = (sessionId, fields = {}) => ({ sessionId, formatStatus: 'current', running: false, agentAvailable: false, ...fields })
+const coldList = (server, signal, auth = AUTH) => server.fetch('/_dsh/zen-remote/relay/v1/invoke', {
+  ...post('/i', { namespace: 'session', method: 'list', args: { _request: {} } }, auth), signal,
+})
+
+test('cold titles: an authorized 46-row list repairs just one current row, with no other projection data', async t => {
+  const current = coldRow('missing')
+  const named = Array.from({ length: 45 }, (_, i) => coldRow(`ok-${i}`, i % 2
+    ? { titleSnapshot: { title: 'already known', asOfSeq: 10 } }
+    : { projections: { kind: 'cached', asOfSeq: 2, values: { title: null } } }))
+  const rows = [...named, current]
+  const result = { items: [...rows, coldRow('private')], hasMore: false }
+  const parts = makeParts('cold-list', { invokeImpl: call => call.method === 'list' ? result
+    : { kind: 'sequenced', asOfSeq: 212, values: { title: 'actual', internal: ['hidden'] } } })
+  for (const row of rows) parts.store.share(row.sessionId)
+  const server = await startServer(parts.handler)
+  t.after(server.stop)
+  const response = await (await coldList(server)).json()
+  assert.deepEqual(response, { ok: true, value: { hasMore: false, items: [
+    ...named, { ...current, titleSnapshot: { title: 'actual', asOfSeq: 212 } },
+  ] } })
+  assert.deepEqual(parts.calls.map(({ namespace, method, args }) => [namespace, method, args]), [
+    ['session', 'list', { _request: {} }], ['session', 'projections', { request: { sessionId: 'missing' } }],
+  ])
+  assert.ok(!Object.hasOwn(current, 'titleSnapshot'))
+})
+
+test('cold titles: preserve unsupported, active, legacy and failed rows; only explicit sequenced null is untitled', async t => {
+  const items = [coldRow('legacy', { formatStatus: 'migration-required' }), coldRow('busy', { running: true }),
+    coldRow('live', { agentAvailable: true }), coldRow('child', { origin: 'subagent' }), { sessionId: 'old' },
+    coldRow('zr~aaaaaaaa~nested'), coldRow('text', { projectionValues: { title: 'already' } }),
+    ...['blank', 'not-found', 'error', 'cached', 'no-key', 'bad-seq', 'empty'].map(id => coldRow(id))]
+  const parts = makeParts('cold-errors', { invokeImpl: call => {
+    if (call.method === 'list') return { items }
+    const id = call.args.request.sessionId
+    if (id === 'error') throw new Error('failure')
+    if (id === 'not-found') return null
+    return { kind: id === 'cached' ? 'cached' : 'sequenced', asOfSeq: id === 'bad-seq' ? -2 : -1,
+      values: id === 'no-key' ? {} : { title: id === 'empty' ? '' : null } }
+  } })
+  for (const row of items) parts.store.share(row.sessionId)
+  const server = await startServer(parts.handler)
+  t.after(server.stop)
+  const accessible = items.filter(row => row.sessionId !== 'zr~aaaaaaaa~nested')
+  assert.deepEqual((await (await coldList(server)).json()).value.items, accessible.map(row => row.sessionId !== 'blank' ? row
+    : { ...row, titleSnapshot: { title: null, asOfSeq: -1 } }))
+  assert.equal(parts.calls.length, 8)
+})
+
+test('cold titles: bound calls on a large list and keep existing summaries on deadline', { timeout: 6000 }, async t => {
+  const items = Array.from({ length: 46 }, (_, i) => coldRow(`session-${i}`))
+  const pending = Promise.withResolvers()
+  let slow = false
+  const parts = makeParts('cold-limit', { invokeImpl: call => {
+    if (call.method === 'list') return { items }
+    if (slow && call.args.request.sessionId !== 'session-0') return pending.promise
+    return { kind: 'sequenced', asOfSeq: 10, values: { title: 'verified' } }
+  } })
+  for (const row of items) parts.store.share(row.sessionId)
+  const server = await startServer(parts.handler)
+  t.after(server.stop)
+  const first = (await (await coldList(server)).json()).value.items
+  assert.equal(first.length, 46)
+  assert.equal(first.filter(row => row.titleSnapshot).length, 8)
+  assert.equal(parts.calls.length, 9)
+  slow = true
+  const second = (await (await coldList(server)).json()).value.items
+  assert.deepEqual(second, [first[0], ...items.slice(1)])
+  assert.equal(parts.calls.length, 13)
+  assert.ok(parts.calls.slice(-2).every(call => call.signal.aborted))
+  // The timed-out provider does not release capacity until its real work settles.
+  assert.deepEqual((await (await coldList(server)).json()).value.items, items)
+  assert.equal(parts.calls.length, 14)
+  pending.resolve(null)
+})
+
+test('cold titles: limit concurrent work per device and relay without sharing results', async () => {
+  const { ColdListTitles } = require('../lib/cold-list-titles.js')
+  const titles = new ColdListTitles()
+  const input = { items: [coldRow('A'), coldRow('B')] }
+  const reads = []
+  const gate = Promise.withResolvers()
+  const load = device => titles.fill(input, device, new AbortController().signal, () => true, async id => {
+    reads.push([device, id])
+    await gate.promise
+    return { kind: 'sequenced', asOfSeq: 0, values: { title: device } }
+  })
+  const one = load('one')
+  const two = load('two')
+  const same = load('one')
+  const three = load('three')
+  assert.deepEqual(reads, [['one', 'A'], ['one', 'B'], ['two', 'A'], ['two', 'B']])
+  gate.resolve()
+  assert.equal(await same, input)
+  assert.equal(await three, input)
+  assert.equal((await one).items[0].titleSnapshot.title, 'one')
+  assert.equal((await two).items[1].titleSnapshot.title, 'two')
+  assert.equal((await load('three')).items[0].titleSnapshot.title, 'three')
+})
+
+test('cold titles: revoke then immediately re-share cancels pending reads and rejects stale delivery', async t => {
+  const ready = Promise.withResolvers()
+  const pending = Promise.withResolvers()
+  const parts = makeParts('cold-revoke', { invokeImpl: call => {
+    if (call.method === 'list') return { items: [coldRow('shared')] }
+    ready.resolve(call.signal)
+    return pending.promise
+  } })
+  parts.store.share('shared')
+  const server = await startServer(parts.handler)
+  t.after(server.stop)
+  const response = coldList(server)
+  const signal = await ready.promise
+  parts.store.unshare('shared', 'manual')
+  parts.store.share('shared')
+  assert.equal(signal.aborted, true)
+  pending.resolve({ kind: 'sequenced', asOfSeq: 22, values: { title: 'stale' } })
+  assert.deepEqual(await (await response).json(), { ok: false, error: { code: 'not-shared' } })
+})
+
+test('cold titles: a disconnected reader cancels the projection lookup', async t => {
+  const started = Promise.withResolvers()
+  const stopped = Promise.withResolvers()
+  const parts = makeParts('cold-hangup', { invokeImpl: call => {
+    if (call.method === 'list') return { items: [coldRow('shared')] }
+    call.signal.addEventListener('abort', () => stopped.resolve(), { once: true })
+    started.resolve()
+    return stopped.promise
+  } })
+  parts.store.share('shared')
+  const server = await startServer(parts.handler)
+  t.after(server.stop)
+  const controller = new AbortController()
+  const response = coldList(server, controller.signal)
+  await started.promise
+  controller.abort()
+  await assert.rejects(response, { name: 'AbortError' })
+  await stopped.promise
+})
+
 test('invoke: session/modelCatalog leaves with its failures emptied (T52-fix)', async () => {
   // The host's per-group failure text is its own load error (endpoint URLs,
   // credential states); the sub-client discards `failures` anyway, so the

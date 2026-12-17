@@ -57,6 +57,7 @@ import { createDeferredRewindTracker, withDeferredFork, type DeferredRewindTrack
 import { ensureServerIdMigrated, readStateFile, STATE_FILE_NAME, writeStateFile } from './state-store.js'
 import { decideHttpRoute, decideInvoke, decideStream, decideUploadQuery, parseEventResultBody } from './relay-access.js'
 import { filterJobBatchFrame } from './job-batch.js'
+import { ColdListTitles } from './cold-list-titles.js'
 import { StreamAdmission, type StreamRefusal } from './stream-admission.js'
 import { isEndpointMissingError } from './catalog-compat.js'
 import {
@@ -1332,6 +1333,8 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
    * continuity (never suspend/resume).
    */
   let shareEpoch = randomBytes(16).toString('hex')
+  const coldTitles = new ColdListTitles()
+  let titleLifetime = new AbortController()
   const pendingHistoryPages = new Map<string, Set<() => void>>()
   // The ONLY rotation site. This listener is installed at handler creation,
   // before any per-stream subscriber, and share-store `emit` is synchronous
@@ -1345,6 +1348,8 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         // The revoked session may be the ancestor authorizing a child's jobs.
         for (const id of recentJobs.keys()) if (!isAccessible(id)) recentJobs.delete(id)
         shareEpoch = randomBytes(16).toString('hex')
+        titleLifetime.abort()
+        titleLifetime = new AbortController()
         asyncCompact.cancelUnshared(isAccessible)
       }
     }),
@@ -2173,6 +2178,8 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           args: catalogForSession ? {} : args,
           signal: hangUp.signal,
         }, options.getPeer)
+        const listEpoch = shareEpoch
+        const listMux = decision.filter === 'session-list' ? authenticatedRelaySession(req) : undefined
         if (stagedPrompt) {
           // Fence admission to the current event leg and live Host capability.
           // After invoke starts, preserve its acknowledgement or failure.
@@ -2260,18 +2267,39 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             return
           }
         }
-        const travels =
-          decision.filter === 'session-list'
-            ? filterSessionListResult(value, isAccessible)
-            : decision.filter === 'session-reference-candidates'
-              ? filterAccessibleCandidateRows(value, isAccessible)
-              : decision.filter === 'model-catalog'
-                ? filterModelCatalogResult(value)
-                : decision.filter === 'workspace-value'
-                  ? filterWorkspaceValueResult(value, isAccessible)
-                  : decision.filter === 'session-search'
-                    ? filterSessionSearchResult(value, isAccessible)
-                    : value
+        if (decision.filter === 'session-list') {
+          const filtered = filterSessionListResult(value, isAccessible)
+          const authorizationFailure = (): string | undefined => {
+            if (serverClosedReason !== null) return 'server-restart'
+            if (listEpoch !== shareEpoch) return 'not-shared'
+            if (listMux !== authenticatedRelaySession(req)) return 'history-route-changed'
+            return undefined
+          }
+          const allowed = (id: string) => authorizationFailure() === undefined && isAccessible(id)
+          const identified = device !== '' && (!device.startsWith('peer:') || listMux !== undefined)
+          const result = !identified ? filtered : await coldTitles.fill(filtered, device,
+            AbortSignal.any([hangUp.signal, titleLifetime.signal]), allowed,
+            (sessionId, signal) => gateway.invoke({ ...invocation, method: 'projections', args: { request: { sessionId } }, signal }))
+          if (hangUp.signal.aborted) return
+          // The share table or an inherited grant may change during a cold read or gzip.
+          await responseCompressedJson(req, res, 200, { ok: true, value: result }, () => {
+            const failure = authorizationFailure()
+            if (failure !== undefined) return failure
+            if (isPlainObject(result) && Array.isArray(result.items) && result.items.some(row =>
+              !isAccessible(row.sessionId) || (typeof row.parentSessionId === 'string' && !isAccessible(row.parentSessionId)))) return 'not-shared'
+            return undefined
+          })
+          return
+        }
+        const travels = decision.filter === 'session-reference-candidates'
+          ? filterAccessibleCandidateRows(value, isAccessible)
+          : decision.filter === 'model-catalog'
+            ? filterModelCatalogResult(value)
+            : decision.filter === 'workspace-value'
+              ? filterWorkspaceValueResult(value, isAccessible)
+              : decision.filter === 'session-search'
+                ? filterSessionSearchResult(value, isAccessible)
+                : value
         const isBinaryMethod = INVOKE_BINARY_RESULT_METHODS.has(`${namespace}/${method}`)
         if (isBinaryMethod) {
           const ifVersion = headerValue(req, IF_VERSION_HEADER)?.trim()
@@ -3804,6 +3832,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
     for (const subscription of liveEventSubscriptions) subscription.publishHistoryRewind?.(sessionId)
   }
   handle.closeAll = (reason: string): void => {
+    titleLifetime.abort()
     for (const pending of pendingHistoryPages.values()) for (const invalidate of pending) invalidate()
     pendingHistoryPages.clear()
     asyncCompact.close()
