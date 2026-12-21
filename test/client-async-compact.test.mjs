@@ -81,19 +81,19 @@ test('older Core can leave the optional child injection unmounted', t => {
   assert.equal(f.decoration, undefined)
 })
 
-test('an accepted remote operation gets an acknowledgement and only logs its final result through Core', async t => {
+test('an accepted remote operation stays silent and only logs its final result through Core', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const f = fixture(t, ({ action, requestId }) => action === undefined
     ? accepted(requestId)
     : status(requestId, { status: 'failed', commandId: 'cmd-native' }))
   assert.equal(f.decoration.ui.run(remote), undefined)
   await flush()
-  assert.deepEqual(f.notices, [['info', 'The Host accepted the compact request. Its result will appear in the conversation.']])
+  assert.deepEqual(f.notices, [])
   assert.match(f.calls[0].requestId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u)
   t.mock.timers.tick(500)
   await flush()
   assert.deepEqual(f.calls[1], { ...f.calls[0], action: 'status' })
-  assert.equal(f.notices.length, 1)
+  assert.equal(f.notices.length, 0)
   assert.deepEqual(f.nativeCalls, [])
 })
 

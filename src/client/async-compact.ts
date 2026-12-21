@@ -4,13 +4,11 @@ import { fromVirtual } from '../virtual-id.ts'
 const PATH = '/_dsh/zen-remote/client/compact'
 const LOCALE = 'zenRemoteCompact'
 const zh = {
-  accepted: 'Host 已接收压缩请求。结果将显示在对话中。',
   refused: 'Host 未接收压缩请求（{code}）。',
   unknown: '未能确认 Host 是否已接收压缩请求。请先查看对话中的压缩记录，再决定是否重试。',
   failed: '压缩未能开始（{code}）。',
 }
 const en: Record<keyof typeof zh, string> = {
-  accepted: 'The Host accepted the compact request. Its result will appear in the conversation.',
   refused: 'The Host did not accept the compact request ({code}).',
   unknown: 'Could not confirm whether the Host accepted the compact request. Check the conversation before trying again.',
   failed: 'Compaction could not start ({code}).',
@@ -150,7 +148,6 @@ export function registerAsyncCompact(ctx: ClientContext): void {
         return
       }
       if (reply.kind === 'value' && reply.receipt.accepted === true) {
-        notify(id, 'info', t('accepted'))
         await observeAdmission(id, requestId)
         return
       }
@@ -159,7 +156,6 @@ export function registerAsyncCompact(ctx: ClientContext): void {
       const status = await readStatus(id, requestId)
       if (status === undefined) notify(id, 'error', t('unknown'))
       else {
-        notify(id, 'info', t('accepted'))
         if (status.status === 'running') await observeAdmission(id, requestId)
         else reportStatus(id, status)
       }

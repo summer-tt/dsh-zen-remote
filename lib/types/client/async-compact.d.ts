@@ -1,6 +1,5 @@
 import type { ClientContext } from './compat/types.ts';
 declare const zh: {
-    accepted: string;
     refused: string;
     unknown: string;
     failed: string;
