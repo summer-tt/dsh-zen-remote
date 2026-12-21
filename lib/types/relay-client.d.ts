@@ -192,6 +192,8 @@ export interface CreateRelayClientOptions {
      * invalid epoch or an epoch change fails history admission closed until a
      * fresh handshake lands under the new epoch. */
     getPairingEpoch?: () => string | undefined;
+    /** Pool-owned clients may rotate the epoch while a dedupe handshake settles. */
+    allowPairingEpochChangeDuringHandshake?: boolean;
 }
 export interface RelayClient {
     readonly state: RelayState;

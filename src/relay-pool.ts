@@ -251,6 +251,7 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
       getServerUrl: () => liveRecord().serverUrl,
       getToken: () => liveRecord().token,
       getPairingEpoch: () => liveRecord().pairingEpoch,
+      allowPairingEpochChangeDuringHandshake: true,
       computeOwnFingerprints: options.computeOwnFingerprints,
       ...(fetchOverride !== undefined
         ? { fetchImpl: fetchOverride }

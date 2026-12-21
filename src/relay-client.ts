@@ -338,6 +338,8 @@ export interface CreateRelayClientOptions {
    * invalid epoch or an epoch change fails history admission closed until a
    * fresh handshake lands under the new epoch. */
   getPairingEpoch?: () => string | undefined
+  /** Pool-owned clients may rotate the epoch while a dedupe handshake settles. */
+  allowPairingEpochChangeDuringHandshake?: boolean
 }
 
 export interface RelayClient {
@@ -1677,7 +1679,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         checkPath(attemptPath)
         const refusal = terminalFailure()
         if (refusal) throw new RelayError(refusal, 'the peer refused a concurrent request')
-        if (pairingEpochBound && currentPairingEpoch() !== epochAtAttempt) {
+        if (pairingEpochBound && !options.allowPairingEpochChangeDuringHandshake && currentPairingEpoch() !== epochAtAttempt) {
           if (state === 'connecting') setState(previous === 'unpaired' ? 'offline' : previous)
           noteFailure('offline')
           throw new RelayError('offline', 'pairing epoch changed during handshake')
