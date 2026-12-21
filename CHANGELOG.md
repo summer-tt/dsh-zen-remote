@@ -4,6 +4,11 @@
 [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases)（tag 驱动自动生成）。
 界面半边的细节叙事另见 [`docs/interface.md`](docs/interface.md) 的「更新日志」一节。
 
+## 3.1.2+7.5（2026-12-21）
+
+- 修复 virtual peer 的历史记录 admission retry 在 `nodeId` 与 relay handshake `serverId` 不同的场景下被错误取消的问题。
+- 修复 job/follow ownership probe 在客户端关闭请求后仍可能占用 stream admission 的问题。
+
 ## 3.1.2+7.4（2026-12-17）
 
 - 远端主机重启时，如果会话服务还在启动，Zen 会单独重试该主机的历史记录协商。当前窗口仍可接收本机和其他在线主机的事件。
