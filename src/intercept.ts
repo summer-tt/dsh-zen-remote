@@ -81,7 +81,7 @@
 
 import { isPlainObject } from './plain-object.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { SessionListRequests, type SessionListDiagnostic } from './session-list-requests.js'
 import { HostSessionSync, WindowSessionSync, syncRequest, type SyncRequest, type SyncTrigger, type SyncReason, type SessionSyncStatus, type WindowStatus } from './session-sync.js'
 import { diagnosticId, type ConnectionDiagnostic, type RelayReason } from './connection-diagnostics.js'
@@ -105,6 +105,18 @@ import {
   type SessionHistoryCacheOptions,
   type SessionHistoryCacheStats,
 } from './session-history-cache.js'
+import {
+  canonicalizeHistoryPageParams,
+  historyNamespaceOf,
+  normalizeHistoryAddressSelector,
+  type HistoryNamespace,
+  type HistoryPageRecord,
+} from './history-types.js'
+import { createHistoryPageStore, type HistoryPageStore } from './history-page-store.js'
+import {
+  createHistoryRetrievalCoordinator,
+  type HistoryRetrievalCoordinator,
+} from './history-retrieval.js'
 import {
   createSessionPrewarmScheduler,
   type SessionPrewarmOptions,
@@ -830,6 +842,9 @@ export interface InstallInterceptOptions {
   createSessionInventorySlot?: (serverId?: string) => SessionInventorySlot
   lang?: InterceptLang | (() => InterceptLang) | undefined
   historyCache?: SessionHistoryCache | SessionHistoryCacheOptions | false
+  profileDataDir?: string
+  historyPageStore?: HistoryPageStore | false
+  historyRetrieval?: HistoryRetrievalCoordinator | false
   prewarm?: SessionPrewarmOptions | false
 }
 
@@ -1319,6 +1334,67 @@ function extractContiguousDelta(records: unknown[], fromCursor: number, toCursor
     }
   }
   return expected === toCursor + 1 ? out : undefined
+}
+
+function historyHeaderFingerprint(value: unknown): string {
+  const raw = isPlainObject(value) ? value : {}
+  const header = isPlainObject(raw.header) ? raw.header : {}
+  const fingerprintInput = JSON.stringify({
+    id: typeof header.id === 'string' ? header.id : undefined,
+    parentSession: typeof header.parentSession === 'string' ? header.parentSession : undefined,
+    version: typeof raw.version === 'string' ? raw.version : undefined,
+    historyVersion: typeof raw.historyVersion === 'string' ? raw.historyVersion : undefined,
+  })
+  return createHash('sha256').update(fingerprintInput).digest('hex')
+}
+
+function historyPageRecordFromResponse(
+  namespace: HistoryNamespace,
+  address: unknown,
+  params: unknown,
+  throughSeq: unknown,
+  response: unknown,
+): HistoryPageRecord | undefined {
+  const identity = normalizeHistoryAddressSelector(address)
+  const canonicalParams = canonicalizeHistoryPageParams(params)
+  if (identity === undefined || canonicalParams === undefined || !isPlainObject(response) || !Array.isArray(response.records)) {
+    return undefined
+  }
+  if (typeof response.hasMore !== 'boolean') return undefined
+  const seqs = response.records.map(unwrapFollowSeq)
+  if (seqs.some((seq): seq is undefined => seq === undefined)) return undefined
+  const firstSeq = seqs.length > 0 ? seqs[0] : undefined
+  const lastSeq = seqs.length > 0 ? seqs[seqs.length - 1] : undefined
+  if (firstSeq !== undefined && lastSeq !== undefined && lastSeq - firstSeq + 1 !== seqs.length) return undefined
+  if (response.hasMore !== (firstSeq !== undefined && firstSeq > 0)) return undefined
+  const normalizedThroughSeq = typeof throughSeq === 'number' && Number.isSafeInteger(throughSeq) ? throughSeq : undefined
+  const range = {
+    ...(normalizedThroughSeq === undefined ? {} : { throughSeq: normalizedThroughSeq }),
+    ...(firstSeq === undefined ? {} : { startSeq: firstSeq }),
+    ...(lastSeq === undefined ? {} : { endSeq: lastSeq }),
+  }
+  return {
+    formatVersion: 1,
+    serverId: namespace.serverId,
+    pairingEpoch: namespace.pairingEpoch,
+    originalSessionId: identity.originalSessionId,
+    address: identity.address,
+    addressKey: identity.addressKey,
+    ...(canonicalParams.beforeSeq === undefined ? {} : { beforeSeq: canonicalParams.beforeSeq }),
+    params: canonicalParams,
+    range,
+    records: structuredClone(response.records),
+    hasMore: response.hasMore,
+    writtenAt: Date.now(),
+    headerFingerprint: historyHeaderFingerprint(response),
+  }
+}
+
+function historyPageResponseFromRecord(record: HistoryPageRecord): unknown {
+  return {
+    records: structuredClone(record.records),
+    hasMore: record.hasMore,
+  }
 }
 
 function adjustAssistantRevision(frame: unknown, revOffset: number): unknown {
@@ -5086,14 +5162,14 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     shareEpochs.delete(serverId)
     cacheObservationRevisions.set(previous.pairing, nextHistoryCacheRevision())
     for (const owner of historyOwners()) revokeGrant(owner, serverId)
-    historyCache?.deleteServer(serverId)
+    purgeHistoryServer(serverId)
   }
   const checkCacheAuthorizations = (): void => {
     for (const owner of historyOwners()) {
       if (isHistoryBrowser(owner.peer)) continue
       for (const id of owner.grants.keys()) {
         revokeGrant(owner, id)
-        historyCache?.deleteServer(id)
+        purgeHistoryServer(id)
       }
       owner.suspended.clear()
     }
@@ -5137,6 +5213,64 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             clock,
             ...(options.historyCache ?? {}),
           })
+  const historyPageStore: HistoryPageStore | undefined =
+    options.historyPageStore === false
+      ? undefined
+      : options.historyPageStore ?? (options.profileDataDir === undefined
+        ? undefined
+        : (() => {
+            try {
+              return createHistoryPageStore({ profileDataDir: options.profileDataDir as string })
+            } catch (error) {
+              log?.('history page store disabled: %s', error instanceof Error ? error.message : String(error))
+              return undefined
+            }
+          })())
+  const historyNamespaceFor = (serverId: string, client: RelayClient): HistoryNamespace | undefined => {
+    let epoch: unknown
+    try {
+      epoch = pool?.getByServerId(serverId)?.pairingEpoch ?? (client as RelayClient & { pairingEpoch?: unknown }).pairingEpoch
+    } catch {
+      epoch = undefined
+    }
+    return historyNamespaceOf(serverId, epoch)
+  }
+  const historyRetrieval: HistoryRetrievalCoordinator | undefined =
+    options.historyRetrieval === false
+      ? undefined
+      : options.historyRetrieval ?? createHistoryRetrievalCoordinator({
+          fetchPage: async (context, signal) => {
+            const payload = isPlainObject(context.payload) ? context.payload : undefined
+            const client = payload?.client as RelayClient | undefined
+            const args = payload?.args
+            if (client === undefined || args === undefined) throw new RelayError('remote-offline', 'History page client is unavailable')
+            return client.invoke('session', 'page', args, signal)
+          },
+          fetchColdSafeSnapshot: async (context, signal) => {
+            const payload = isPlainObject(context.payload) ? context.payload : undefined
+            const client = payload?.client as RelayClient | undefined
+            if (client === undefined || typeof (client as RelayClient & { fetchSessionSnapshot?: unknown }).fetchSessionSnapshot !== 'function') {
+              throw new RelayError('gateway/invocation-unavailable', 'Cold-safe history snapshot is unavailable')
+            }
+            return (client as RelayClient & { fetchSessionSnapshot: (request: unknown, signal?: AbortSignal) => Promise<unknown> }).fetchSessionSnapshot(
+              payload?.request ?? {}, signal)
+          },
+          isNamespaceCurrent: (namespace) => {
+            const client = pool?.getByServerId(namespace.serverId)?.client ??
+              (getServerId !== undefined && singleGetServerId() === namespace.serverId ? singleRelay : undefined)
+            return client !== undefined && historyNamespaceFor(namespace.serverId, client)?.pairingEpoch === namespace.pairingEpoch
+          },
+        })
+  const purgeHistoryServer = (serverId: string): void => {
+    historyRetrieval?.fenceServer(serverId)
+    historyCache?.deleteServer(serverId)
+    historyPageStore?.deleteServer(serverId)
+  }
+  const purgeAllHistory = (): void => {
+    historyRetrieval?.fenceAll()
+    historyCache?.clearAll()
+    historyPageStore?.purgeAll()
+  }
   const foregroundActiveByServer = new Map<string, number>()
   const foregroundBusyListeners = new Set<(serverId: string, busy: boolean) => void>()
   const enterForeground = (serverId: string): (() => void) => {
@@ -5424,7 +5558,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
     catalogGenerations.set(oldServerId, (catalogGenerations.get(oldServerId) ?? 0) + 1)
     serverCatalogCaches.delete(oldServerId)
-    historyCache?.deleteServer(oldServerId)
+    purgeHistoryServer(oldServerId)
     prewarmScheduler?.onServerRemoved(oldServerId)
     for (const sink of [...eventRemovalSinks]) sink(oldServerId, [...drained])
   }
@@ -5437,11 +5571,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           catalogGeneration += 1
           serverCatalogCache = undefined
           if (sid !== undefined) {
-            historyCache?.deleteServer(sid)
+            purgeHistoryServer(sid)
             prewarmScheduler?.onServerRemoved(sid)
           }
           if (lastSingleServerId !== undefined && lastSingleServerId !== sid) {
-            historyCache?.deleteServer(lastSingleServerId)
+            purgeHistoryServer(lastSingleServerId)
             prewarmScheduler?.onServerRemoved(lastSingleServerId)
           }
           lastSingleServerId = undefined
@@ -5506,7 +5640,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           if (state === 'unpaired' || state === 'revoked') {
             catalogGenerations.set(serverId, (catalogGenerations.get(serverId) ?? 0) + 1)
             serverCatalogCaches.delete(serverId)
-            historyCache?.deleteServer(serverId)
+            purgeHistoryServer(serverId)
             prewarmScheduler?.onServerRemoved(serverId)
             return
           }
@@ -5855,6 +5989,13 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       const pageThroughSeq = pageRequest?.throughSeq
       const pageTurnWindow = isPlainObject(pageRequest?.turnWindow) ? pageRequest.turnWindow : undefined
       const pageAddress = pageRequest?.address
+      const historyNamespace = pageAddress === undefined ? undefined : historyNamespaceFor(serverId, client)
+      const historyPageParams = pageRequest === undefined
+        ? undefined
+        : canonicalizeHistoryPageParams({
+            ...pageRequest,
+            ...(pageTurnWindow === undefined ? {} : { turnWindow: pageTurnWindow }),
+          })
       const pageCacheable =
         !verified && historyCache !== undefined &&
         endpoint === 'session/page' && pageRequest !== undefined &&
@@ -5883,7 +6024,34 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               : {}),
           }
         : undefined
-      if (pageCacheable && pageParams !== undefined) {
+      const historyPageCacheable =
+        !verified && historyNamespace !== undefined && historyPageParams !== undefined &&
+        endpoint === 'session/page' && pageAddress !== undefined &&
+        historyPageStore !== undefined &&
+        typeof pageBeforeSeq === 'number' && Number.isSafeInteger(pageBeforeSeq) && pageBeforeSeq >= 0 &&
+        typeof pageThroughSeq === 'number' && Number.isSafeInteger(pageThroughSeq) && pageBeforeSeq <= pageThroughSeq + 1
+      if (historyPageCacheable && historyNamespace !== undefined && historyPageParams !== undefined) {
+        const currentNamespace = historyNamespace
+        const accept = (candidate: unknown): HistoryPageRecord | undefined => {
+          if (!isPlainObject(candidate)) return undefined
+          const row = candidate as Record<string, unknown>
+          const range = isPlainObject(row.range) ? row.range as Record<string, unknown> : undefined
+          if (row.serverId !== currentNamespace.serverId || row.pairingEpoch !== currentNamespace.pairingEpoch ||
+            range?.throughSeq !== pageThroughSeq) return undefined
+          return candidate as unknown as HistoryPageRecord
+        }
+        const memoryHit = historyCache?.getPage(currentNamespace, pageAddress as SessionAddressInput, historyPageParams, { currentNamespace })
+        const cachedPage = accept(memoryHit) ?? accept(historyPageStore?.getPage(
+          currentNamespace,
+          pageAddress as SessionAddressInput,
+          historyPageParams,
+          { currentNamespace },
+        ))
+        if (cachedPage !== undefined) {
+          clearClosed(virtuals)
+          return { ok: true, value: historyPageResponseFromRecord(cachedPage) }
+        }
+      } else if (pageCacheable && pageParams !== undefined) {
         const cachedPage = historyCache.getPage(serverId, pageAddress as SessionAddressInput, pageParams)
         if (cachedPage !== undefined) {
           clearClosed(virtuals)
@@ -5915,7 +6083,16 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           value = await client.invoke(namespace, relayMethod, clone, signal, queueRoute.leg)
         } else {
           value = historyRoute === undefined
-            ? await client.invoke(namespace, method, clone, signal)
+            ? historyPageCacheable && historyRetrieval !== undefined && historyNamespace !== undefined && historyPageParams !== undefined
+              ? await historyRetrieval.fetchPage({
+                  namespace: historyNamespace,
+                  address: pageAddress as SessionAddressInput,
+                  params: historyPageParams,
+                  throughSeq: pageThroughSeq,
+                  generation: historyRetrieval.generation(historyNamespace),
+                  payload: { client, args: clone },
+                }, { signal })
+              : await client.invoke(namespace, method, clone, signal)
             : await client.invoke(namespace, method, clone, historyRouteSignal(historyRoute, signal), historyRoute.leg,
               attestedPage ? historyRoute.shareEpoch : undefined)
         }
@@ -5948,7 +6125,13 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         return { ok: true, value: { ...restored, workspace: ws } }
       }
       const rewrittenValue = rewriteResult(endpoint, restored, serverId, remoteDefaultOf(serverId))
-      if (pageCacheable && pageParams !== undefined) {
+      if (historyPageCacheable && historyNamespace !== undefined && historyPageParams !== undefined && pageAddress !== undefined) {
+        const record = historyPageRecordFromResponse(historyNamespace, pageAddress, historyPageParams, pageThroughSeq, rewrittenValue)
+        if (record !== undefined) {
+          historyCache?.putPage(record)
+          historyPageStore?.putPage(record)
+        }
+      } else if (pageCacheable && pageParams !== undefined) {
         historyCache?.putPage(serverId, pageAddress as SessionAddressInput, pageParams, structuredClone(rewrittenValue))
       }
       if ((endpoint === 'session/create' || endpoint === 'session/fork' || endpoint === 'sidechat/fork') && isPlainObject(rewrittenValue)) {
@@ -7421,7 +7604,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               // No live route to close: the entry's own epochs already went
               // out (or were never announced on this generation), so this
               // is where the Zen cache for a dropped suspended server dies.
-              purge: (serverId) => historyCache?.deleteServer(serverId),
+              purge: (serverId) => purgeHistoryServer(serverId),
               rewind: (route, sessionId) => {
                 if (!isCurrentHistoryRoute(route)) return false
                 historyCache?.deleteSessionFamily(route.serverId, sessionId)
@@ -7439,7 +7622,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
                   // Core holds its authorized history and the next leg on the
                   // same continuity resumes. Every other close wipes the
                   // server exactly as before (unshare, re-pair, revoke…).
-                  if (suspended !== true) historyCache?.deleteServer(route.serverId)
+                   if (suspended !== true) purgeHistoryServer(route.serverId)
                 }
               },
             } } : {}),
@@ -7870,7 +8053,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       activeRemoteFollows.clear()
       lastFollowedSession = undefined
       prewarmScheduler?.dispose()
-      historyCache?.clearAll()
+      purgeAllHistory()
+      historyRetrieval?.dispose()
       foregroundActiveByServer.clear()
       foregroundBusyListeners.clear()
       for (const listener of [...uninstallListeners]) listener()

@@ -30,6 +30,7 @@ import type { ConfigSource } from './config.js';
 import { createRelayClient } from './relay-client.js';
 import type { RelayClient, RelayClock, RelayState } from './relay-client.js';
 import { MAX_PAIRED_SERVERS } from './state-store.js';
+import type { HistoryPairingIdentity } from './history-types.js';
 export interface ServerNameEntry {
     entryId: string;
     serverName: string;
@@ -47,12 +48,14 @@ export interface RelayPoolEntryView {
     entryId: string;
     serverUrl: string;
     serverId: string | undefined;
+    /** The live pairing generation (history cache namespace segment). */
+    pairingEpoch: string;
     /** Device identity of the current pairing after its first confirmed handshake. */
     confirmedPairingId?: string;
     pairingDeviceId?: string;
     identityPending?: true;
     /** In-memory identity after handshake, scoped to one pairing or virtual mount. */
-    historyPairing?: object;
+    historyPairing?: HistoryPairingIdentity;
     historyPairingReplacing?: true;
     /** The handshake's server name; the persisted name until one lands. */
     serverName: string | undefined;

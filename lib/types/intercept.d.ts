@@ -87,6 +87,8 @@ import type { RelayPool } from './relay-pool.js';
 import type { GatewayShapeCheck } from './intercept-shape.js';
 import { type ResultAttachment } from './invoke-binary.js';
 import { type SessionHistoryCache, type SessionHistoryCacheOptions, type SessionHistoryCacheStats } from './session-history-cache.js';
+import { type HistoryPageStore } from './history-page-store.js';
+import { type HistoryRetrievalCoordinator } from './history-retrieval.js';
 import { type SessionPrewarmOptions } from './session-prewarm.js';
 import { virtualizeProjectionValues } from './merge-streams.js';
 export { virtualizeProjectionValues };
@@ -365,6 +367,9 @@ export interface InstallInterceptOptions {
     createSessionInventorySlot?: (serverId?: string) => SessionInventorySlot;
     lang?: InterceptLang | (() => InterceptLang) | undefined;
     historyCache?: SessionHistoryCache | SessionHistoryCacheOptions | false;
+    profileDataDir?: string;
+    historyPageStore?: HistoryPageStore | false;
+    historyRetrieval?: HistoryRetrievalCoordinator | false;
     prewarm?: SessionPrewarmOptions | false;
 }
 export interface PoolEventDetail {

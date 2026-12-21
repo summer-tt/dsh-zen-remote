@@ -12,9 +12,13 @@
  *   snapshots; a `visited` session refreshed by prewarm never downgrades.
  * - Contiguous live-stream appending with turn- and `sourceEventSeqs`-safe
  *   prefix trimming at `maxRecordsPerSession` (`600`).
+ * - Namespaced `session/page` cache keyed by `HistoryNamespace` + canonical
+ *   address + canonical request params, validating format version, range,
+ *   dense sequence continuity, overlap consistency and header conflicts.
  * - Injectable clock for offline server TTL (`30 min`) and one-shot handoff
  *   slots (`2,000 ms`) that auto-close unconsumed upstream iterators.
  */
+import { type HistoryAddressSelector, type HistoryPageCanonicalParams, type HistoryPageRecord, type HistoryNamespace } from './history-types.js';
 export declare const DEFAULT_MAX_TOTAL_BYTES: number;
 export declare const DEFAULT_MAX_BYTES_PER_SERVER: number;
 export declare const DEFAULT_MAX_SNAPSHOT_BYTES: number;
@@ -77,6 +81,12 @@ export interface PageCacheKeyParams {
     minMessages?: number;
     minTurns?: number;
 }
+export interface HistoryPageCacheLookupOptions {
+    /** Live namespace; a rotated or malformed epoch fails closed as a miss. */
+    currentNamespace?: HistoryNamespace;
+    /** Only answer when the cached page belongs to this header/history version. */
+    headerFingerprint?: string;
+}
 export interface SnapshotDeltaInput {
     baseCursor: number;
     cursor: number;
@@ -134,11 +144,18 @@ export interface SessionHistoryCache {
     applyDelta(serverId: string, address: SessionAddressInput, delta: SnapshotDeltaInput): CachedSnapshotFrame | undefined;
     updateProjections(serverId: string, address: SessionAddressInput, projections: unknown): boolean;
     markStale(serverId: string, address: SessionAddressInput): void;
+    getPage(namespace: HistoryNamespace, address: HistoryAddressSelector | SessionAddressInput, params?: HistoryPageCanonicalParams | PageCacheKeyParams | unknown, options?: HistoryPageCacheLookupOptions): HistoryPageRecord | undefined;
     getPage(serverId: string, address: SessionAddressInput, params: PageCacheKeyParams): unknown | undefined;
+    putPage(record: HistoryPageRecord): boolean;
+    putPage(namespace: HistoryNamespace, page: HistoryPageRecord): boolean;
+    putPage(namespace: HistoryNamespace, address: HistoryAddressSelector | SessionAddressInput, params: HistoryPageCanonicalParams | PageCacheKeyParams | unknown, page: HistoryPageRecord): boolean;
     putPage(serverId: string, address: SessionAddressInput, params: PageCacheKeyParams, value: unknown): boolean;
+    deletePage(namespace: HistoryNamespace, address: HistoryAddressSelector | SessionAddressInput, params?: HistoryPageCanonicalParams | PageCacheKeyParams | unknown): boolean;
+    deletePage(serverId: string, address: SessionAddressInput, params: PageCacheKeyParams): boolean;
     markServerOffline(serverId: string): void;
     markServerOnline(serverId: string): void;
-    deleteSessionFamily(serverId: string, rootOrChildId: string, childrenOf?: (id: string) => Iterable<string> | undefined): void;
+    deleteSessionFamily(serverId: string | HistoryNamespace, rootOrChildId: string, childrenOf?: (id: string) => Iterable<string> | undefined): void;
+    deleteNamespace(namespace: HistoryNamespace): void;
     deleteServer(serverId: string): void;
     clearAll(): void;
     parkHandoff(serverId: string, address: SessionAddressInput, payload: HandoffPayload): void;

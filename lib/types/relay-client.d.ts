@@ -188,6 +188,10 @@ export interface CreateRelayClientOptions {
     peerRecoveryMarginMs?: number;
     uploadRecoveryMarginMs?: number;
     firstFrameTimeoutMs?: number;
+    /** Live pairing epoch for the history cache namespace. When provided, an
+     * invalid epoch or an epoch change fails history admission closed until a
+     * fresh handshake lands under the new epoch. */
+    getPairingEpoch?: () => string | undefined;
 }
 export interface RelayClient {
     readonly state: RelayState;
@@ -202,6 +206,8 @@ export interface RelayClient {
     readonly authenticatedCredentialsIdentity: object | undefined;
     /** Identity usable for an online history admission attempt. */
     readonly historyAdmissionIdentity: object | undefined;
+    /** The live legal pairing epoch, or undefined when absent/malformed. */
+    readonly pairingEpoch: string | undefined;
     /** Epoch ms of the next automatic reconnect, or null while none is
      * scheduled (connected, attempting, or in a state that never reconnects).
      * Rendered by the settings page as "离线，将于 N 秒后重试". */

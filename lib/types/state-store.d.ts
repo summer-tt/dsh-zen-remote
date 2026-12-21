@@ -22,6 +22,11 @@ export interface PairedServerRecord {
     serverName?: string;
     deviceId?: string;
     deviceName?: string;
+    /** History cache generation for this pairing: minted with the first pair,
+     * preserved across restarts, and rotated on every re-pair/credential
+     * change, same-server dedupe and server identity change. Legacy rows may
+     * still lack it until {@link ensurePairedServerPairingEpochs} adopts them. */
+    pairingEpoch?: string;
     /** When the pairing was first added (epoch ms) — decides the merged
      * sidebar order and the -1/-2 numbering of duplicate display names. */
     createdAt: number;
@@ -158,6 +163,14 @@ export declare function ensureSharesMigrated(stateFile: string): void;
  * Invalid rows are skipped — one hostile record must not hide the rest.
  */
 export declare function listPairedServers(filePath: string): PairedServerRecord[];
+/**
+ * Guarantee every persisted paired record carries a legal `pairingEpoch`.
+ * Valid epochs are returned untouched (restart persistence); legacy or
+ * malformed rows mint a fresh epoch — any page namespace from before the
+ * migration is therefore unreachable, never adopted. Writes at most once,
+ * and writes nothing when every row is already current.
+ */
+export declare function ensurePairedServerPairingEpochs(filePath: string): PairedServerRecord[];
 export type UpsertPairingResult = {
     ok: true;
     record: PairedServerRecord;
@@ -196,6 +209,7 @@ export declare function recordServerHandshake(filePath: string, entryId: string,
     deviceName?: string;
 }): {
     removedEntryIds: string[];
+    pairingEpoch?: string;
 };
 export declare function removePairedServer(filePath: string, entryId: string): boolean;
 export declare function clearPairedServers(filePath: string): number;

@@ -894,6 +894,15 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       return undefined
     }
   }
+  const profileDataDir = (): string | undefined => {
+    try {
+      const profile = (ctx as Context & { reflect?: { get(name: string): unknown } }).reflect?.get('profileContext') as
+        { dir?: unknown } | undefined
+      return typeof profile?.dir === 'string' && profile.dir !== '' ? profile.dir : undefined
+    } catch {
+      return undefined
+    }
+  }
   // MS-5: the two role halves are INDEPENDENT branches now, not an either/or
   // — a future 'peer' deploy (servesRole AND connectsRole both true) runs
   // both; host runs only the serving half; client only the dialing half.
@@ -2636,6 +2645,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           controller?.invalidateDesktopRelayHistory?.(id, scope)
         },
         getCurrentSession: () => reportedCurrentSession,
+        profileDataDir: profileDataDir(),
         lang: resolveActiveLang,
         // PB-25b: each merged stream reports its real-session inventory
         // share into the union above.
