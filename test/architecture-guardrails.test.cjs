@@ -1942,3 +1942,153 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname are defined onl
     '共享判定函数只能在共享模块里定义：\n  ' + offenders.join('\n  '),
   )
 })
+
+// ---------------------------------------------------------------------------
+// ⑮ 历史缓存边界：page store / retrieval / memory cache 保持独立依赖方向，
+//    page store 只用注入的 profileDataDir（不回落 $HOME、不涉及 token 等凭据），
+//    intercept 读取顺序固定为 memory → persistent → remote，预热默认 Top 10
+//    且按近期访问顺序并跳过 running:true/未知，构建产物与测试入口齐备。
+// ---------------------------------------------------------------------------
+test('⑮ history cache boundaries: injected profile dir, no implicit HOME/token, read order, prewarm gate and built artifacts', () => {
+  const offenders = []
+  const moduleImports = (rel) => collectModuleSpecifiers(rel)
+  const localImports = (rel) => moduleImports(rel).filter((spec) => spec.startsWith('.'))
+  const allowedLocal = {
+    'src/history-page-store.ts': new Set(['./history-types.js', './plain-object.js']),
+    'src/history-retrieval.ts': new Set(['./history-types.js', './plain-object.js']),
+    'src/history-types.ts': new Set([]),
+    'src/session-history-cache.ts': new Set(['./plain-object.js', './history-types.js']),
+  }
+  for (const [rel, allowed] of Object.entries(allowedLocal)) {
+    for (const spec of localImports(rel)) {
+      if (!allowed.has(spec)) offenders.push(`${rel}: local import ${spec} crosses the history module boundary`)
+    }
+    for (const spec of moduleImports(rel)) {
+      if (spec.startsWith('@deepseek-ai/')) offenders.push(`${rel}: must not import DSH internals (${spec})`)
+      if (rel === 'src/session-history-cache.ts' && /^(?:node:)?fs(?:\/|$)/.test(spec)) {
+        offenders.push(`${rel}: in-memory cache must not import filesystem (${spec})`)
+      }
+    }
+  }
+
+  const historySources = [
+    'src/history-page-store.ts',
+    'src/history-retrieval.ts',
+    'src/history-types.ts',
+    'src/session-history-cache.ts',
+  ]
+  for (const rel of historySources) {
+    const text = read(rel)
+    if (/\bhomedir\s*\(|\btmpdir\s*\(|process\.env\b|DSH_HOME/.test(text)) {
+      offenders.push(`${rel}: must not fall back to an implicit HOME/tmpdir/profile path`)
+    }
+    if (/\b(?:token|authorization|bearer|password|secret)\b/i.test(text)) {
+      offenders.push(`${rel}: must not persist or reference credential fields`)
+    }
+  }
+
+  const prewarmText = read('src/session-prewarm.ts')
+  if (!/export const DEFAULT_PREWARM_TOP_N = 10\b/.test(prewarmText)) {
+    offenders.push('src/session-prewarm.ts: default Top N must stay 10')
+  }
+  if (!/const requireRecentAccess = deps\.requireRecentAccess \?\? true/.test(prewarmText)) {
+    offenders.push('src/session-prewarm.ts: recent-access ordering must default on')
+  }
+  if (!/c\.running !== false/.test(prewarmText)) {
+    offenders.push('src/session-prewarm.ts: cold and refresh prewarm must skip running:true/unknown')
+  }
+  if (!/fetchSessionSnapshot\(/.test(prewarmText)) {
+    offenders.push('src/session-prewarm.ts: prewarm must use the cold-safe snapshot pull')
+  }
+
+  const interceptText = read('src/intercept.ts')
+  const memoryAt = interceptText.indexOf('historyCache?.getPage(currentNamespace')
+  const persistentAt = interceptText.indexOf('historyPageStore?.getPage(')
+  const remoteAt = interceptText.indexOf('historyRetrieval.fetchPage({')
+  if (!(memoryAt >= 0 && persistentAt > memoryAt && remoteAt > persistentAt)) {
+    offenders.push('src/intercept.ts: session/page read order must stay memory -> persistent -> remote')
+  }
+  if (!/createHistoryPageStore\(\{\s*profileDataDir:\s*options\.profileDataDir as string\s*\}\)/.test(interceptText)) {
+    offenders.push('src/intercept.ts: historyPageStore must be created only from the injected profileDataDir')
+  }
+  if (/profileDataDir\s*:\s*(?:process\.env|homedir|os\.homedir)/.test(interceptText)) {
+    offenders.push('src/intercept.ts: profileDataDir must never fall back to HOME')
+  }
+
+  const builtArtifacts = [
+    'lib/history-types.js',
+    'lib/history-page-store.js',
+    'lib/history-retrieval.js',
+    'lib/session-prewarm.js',
+    'lib/types/history-types.d.ts',
+    'lib/types/history-page-store.d.ts',
+    'lib/types/history-retrieval.d.ts',
+  ]
+  for (const rel of builtArtifacts) {
+    if (!fs.existsSync(path.join(root, rel))) {
+      offenders.push(`${rel}: built artifact is missing (run pnpm build and commit lib/)`)
+    }
+  }
+  for (const rel of builtArtifacts.filter((file) => file.endsWith('.js'))) {
+    const text = read(rel)
+    if (/\bhomedir\s*\(|process\.env\.HOME\b/.test(text)) {
+      offenders.push(`${rel}: built history module references an implicit HOME path`)
+    }
+  }
+  if (!read('lib/history-page-store.js').includes('zen-remote-history-pages')) {
+    offenders.push('lib/history-page-store.js: page store directory constant missing from build output')
+  }
+  if (!/DEFAULT_PREWARM_TOP_N = 10\b/.test(read('lib/session-prewarm.js'))) {
+    offenders.push('lib/session-prewarm.js: built prewarm default Top N is not 10')
+  }
+
+  const pkg = JSON.parse(read('package.json'))
+  if (!/scripts\/run-tests\.mjs/.test(pkg.scripts?.test ?? '') ||
+      !/scripts\/sync-doc-version\.mjs --check/.test(pkg.scripts?.test ?? '')) {
+    offenders.push('package.json: test script must run scripts/run-tests.mjs and sync-doc-version.mjs --check')
+  }
+  for (const entry of ['lib', 'src', 'docs']) {
+    if (!Array.isArray(pkg.files) || !pkg.files.includes(entry)) {
+      offenders.push(`package.json: files allowlist must include ${entry}`)
+    }
+  }
+
+  const remoteDocs = read('docs/remote-access.md')
+  const mapDocs = read('docs/codebase-map.md')
+  for (const token of [
+    'zen-remote-history-pages',
+    'pairingEpoch',
+    '0700',
+    '0600',
+    'Top `10`',
+    'running: false',
+    '持久化历史页',
+    '远端 `session/page`',
+    'token',
+  ]) {
+    if (!remoteDocs.includes(token)) {
+      offenders.push(`docs/remote-access.md: missing history cache contract wording (${token})`)
+    }
+  }
+  if (remoteDocs.includes('Top `16`') || remoteDocs.includes('协商式传输压缩、纯内存会话缓存与自动预热')) {
+    offenders.push('docs/remote-access.md: stale pure-memory/Top16 wording remains')
+  }
+  for (const token of [
+    'src/history-types.ts',
+    'src/history-page-store.ts',
+    'src/history-retrieval.ts',
+    'Top `10`',
+    'zen-remote-history-pages',
+  ]) {
+    if (!mapDocs.includes(token)) {
+      offenders.push(`docs/codebase-map.md: missing history module mapping (${token})`)
+    }
+  }
+  if (mapDocs.includes('Top `16`')) offenders.push('docs/codebase-map.md: stale Top16 wording remains')
+
+  assert.deepEqual(
+    offenders,
+    [],
+    '⑮ 历史缓存边界护栏失败（命中：' + (offenders[0] ?? '') + '）。\n  ' + offenders.join('\n  '),
+  )
+})
