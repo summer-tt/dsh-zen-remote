@@ -481,7 +481,7 @@ test('childrenOf recursion, deleteServer, updateProjections, markStale, maxPageB
   assert.ok(cache.stats().pageBytes <= singlePageCap * 2)
 })
 
-test('T5 prewarm: picks Top 16 root sessions by updatedAt desc, skips subagents, and enforces concurrency=1', async () => {
+test('T5 prewarm: picks Top 10 recently followed root sessions and enforces concurrency=1', async () => {
   const clock = fakeClock()
   const cache = createSessionHistoryCache({ clock })
   const calls = []
@@ -520,18 +520,19 @@ test('T5 prewarm: picks Top 16 root sessions by updatedAt desc, skips subagents,
   items.push({ sessionId: 'sub-1', origin: 'subagent', updatedAt: new Date(1_800_000_000_000).toISOString() })
   items.push({ sessionId: 'sub-2', parentSession: 's-25', updatedAt: new Date(1_800_000_000_000).toISOString() })
 
+  for (let i = 1; i <= 25; i += 1) scheduler.noteSessionAccess('srv-1', `s-${i}`)
   scheduler.noteSessionList('srv-1', { items })
   // Drive microtasks until queue settles
   for (let i = 0; i < 60; i += 1) await Promise.resolve()
 
   assert.equal(maxInFlight, 1, 'concurrency strictly <= 1')
-  assert.equal(calls.length, 16, 'only Top 16 root sessions prewarmed')
+  assert.equal(calls.length, 10, 'only Top 10 recently followed root sessions prewarmed')
   assert.deepEqual(
     calls,
-    Array.from({ length: 16 }, (_, i) => `s-${25 - i}`),
-    'prewarmed strictly in updatedAt descending order',
+    Array.from({ length: 10 }, (_, i) => `s-${25 - i}`),
+    'prewarmed strictly in recent-follow order',
   )
-  assert.equal(cache.stats().prewarmedCount, 16)
+  assert.equal(cache.stats().prewarmedCount, 10)
   assert.equal(cache.getSnapshot('srv-1', 'sub-1'), undefined)
   assert.equal(cache.getSnapshot('srv-1', 'sub-2'), undefined)
   scheduler.dispose()
@@ -570,7 +571,8 @@ test('T5 prewarm: foreground busy aborts in-flight fetch immediately and resumes
     idleDelayMs: 300,
   })
 
-  scheduler.noteSessionList('srv-1', { items: [{ sessionId: 's-1', updatedAt: 1000 }] })
+  scheduler.noteSessionAccess('srv-1', 's-1')
+  scheduler.noteSessionList('srv-1', { items: [{ sessionId: 's-1', updatedAt: 1000, running: false }] })
   await Promise.resolve()
   assert.equal(attempts.length, 1)
   assert.equal(attempts[0].aborted, false)
@@ -645,13 +647,17 @@ test('T5 prewarm: status running true->false and control seq>cursor trigger incr
   })
   scheduler.noteSessionList('srv-1', {
     items: [
-      { sessionId: 's-1', updatedAt: 2000, running: true },
+       { sessionId: 's-1', updatedAt: 2000, running: false },
       { sessionId: 's-gone', updatedAt: 1000, running: false },
     ],
   })
+  scheduler.noteSessionAccess('srv-1', 's-1')
+  scheduler.noteSessionAccess('srv-1', 's-gone')
   for (let i = 0; i < 20; i += 1) await Promise.resolve()
   assert.equal(cache.getSnapshot('srv-1', 's-1').cursor, 10)
   assert.equal(cache.getSnapshot('srv-1', 's-gone').cursor, 10)
+
+  scheduler.noteSessionStatus('srv-1', 's-1', true)
 
   // While running=true, control watermark > cursor marks dirty without fetching immediately
   const callsBeforeProj = calls.length
@@ -675,6 +681,7 @@ test('T5 prewarm: status running true->false and control seq>cursor trigger incr
 
   // Oversized snapshot bypassed without looping
   mode = 'oversized'
+  scheduler.noteSessionAccess('srv-1', 's-huge')
   scheduler.noteSessionList('srv-1', { items: [{ sessionId: 's-huge', updatedAt: 3000, running: false }] })
   for (let i = 0; i < 10; i += 1) await Promise.resolve()
   const hugeCalls = calls.filter((c) => c.address.sessionId === 's-huge').length
@@ -689,7 +696,8 @@ test('T5 prewarm: status running true->false and control seq>cursor trigger incr
 
   // 404 unsupported disables prewarm for server until online reset
   mode = '404'
-  scheduler.noteSessionList('srv-1', { items: [{ sessionId: 's-404', updatedAt: 4000 }] })
+  scheduler.noteSessionAccess('srv-1', 's-404')
+  scheduler.noteSessionList('srv-1', { items: [{ sessionId: 's-404', updatedAt: 4000, running: false }] })
   for (let i = 0; i < 10; i += 1) await Promise.resolve()
   const callsAt404 = calls.length
   scheduler.noteSessionList('srv-1', { items: [{ sessionId: 's-after-404', updatedAt: 5000 }] })

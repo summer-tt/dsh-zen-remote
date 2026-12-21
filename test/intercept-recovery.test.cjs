@@ -1917,8 +1917,8 @@ test('T4 Step 0 handoff enters foreground to preempt prewarm, and Case C persist
 
   relay.invokeValues['session/list'] = {
     items: [
-      { sessionId: LOCAL_ID, title: 'main', updatedAt: '2026-01-01T00:00:00Z' },
-      { sessionId: 's-other', title: 'other', updatedAt: '2026-01-01T00:00:01Z' },
+       { sessionId: LOCAL_ID, title: 'main', updatedAt: '2026-01-01T00:00:00Z', running: false },
+       { sessionId: 's-other', title: 'other', updatedAt: '2026-01-01T00:00:01Z', running: false },
     ],
   }
   await gateway.rpcBridge('session/list', { args: {} }, undefined, gateway.operatorPeer())

@@ -1,11 +1,16 @@
 /**
  * Background cold-safe prewarm scheduler for connected remote servers (T5).
  *
- * - Discovers shared root sessions via `session/list` (or a single proactive
- *   fallback pull when an online target supports `fetchSessionSnapshot`),
- *   excluding `subagent` children and sorting by `updatedAt` descending.
- * - Maintains strict `concurrency = 1` per `serverId` across the Top `16`
- *   root sessions, using `fetchSessionSnapshot` (cold-safe single-frame pull).
+ * - Orders prewarm candidates strictly by Zen-observed recent remote
+ *   `session/follow` access (`noteSessionAccess`, most-recent-first). Passive
+ *   `session/list` metadata (including `updatedAt`) never manufactures
+ *   recency; it only supplies `running` state and lets `workspace/follow`
+ *   frames manage sharing/purge bookkeeping.
+ * - Maintains strict `concurrency = 1` per `serverId` across the per-server
+ *   Top `10` recently accessed root sessions, using `fetchSessionSnapshot`
+ *   (cold-safe single-frame pull). Cold and refresh tasks both skip sessions
+ *   whose `running` state is `true` or unknown (only `running: false` is
+ *   eligible).
  * - Immediately aborts any in-flight prewarm when foreground RPC/stream setup
  *   starts (`notifyForegroundBusy(serverId, true)`), and waits `idleDelayMs`
  *   (`300 ms`) after foreground goes idle before resuming.
@@ -19,7 +24,7 @@ import type { RelayClient } from './relay-client.js'
 import type { CacheClock, SessionHistoryCache } from './session-history-cache.js'
 import { isPlainObject as isRecord } from './plain-object.js'
 
-export const DEFAULT_PREWARM_TOP_N = 16
+export const DEFAULT_PREWARM_TOP_N = 10
 export const DEFAULT_PREWARM_IDLE_DELAY_MS = 300
 export const DEFAULT_PROACTIVE_LIST_DELAY_MS = 1000
 
@@ -42,6 +47,8 @@ export interface SessionPrewarmOptions {
   topN?: number
   idleDelayMs?: number
   proactiveListDelayMs?: number
+  /** Compatibility mode for callers without a Desktop profile. */
+  requireRecentAccess?: boolean
   clock?: CacheClock
 }
 
@@ -58,12 +65,17 @@ export interface SessionPrewarmSchedulerDeps {
   topN?: number
   idleDelayMs?: number
   proactiveListDelayMs?: number
+  requireRecentAccess?: boolean
   clock?: CacheClock
   onError?: (serverId: string, sessionId: string, error: unknown) => void
 }
 
 export interface SessionPrewarmScheduler {
   noteSessionList(serverId: string, rawListResult: unknown): void
+  /** Record a Zen-observed remote `session/follow` access (most recent wins). */
+  noteSessionAccess(serverId: string, sessionId: string): void
+  /** Observed session ids for this server, most recently accessed first. */
+  recentSessions(serverId: string): readonly string[]
   noteWorkspaceSessions(serverId: string, workspaceId: string, rawSessionIds: readonly string[]): void
   noteWorkspaceRemoved(serverId: string, workspaceId: string): void
   noteWorkspaceFrame(serverId: string, frame: unknown): void
@@ -79,12 +91,11 @@ export interface SessionPrewarmScheduler {
 
 interface CandidateEntry {
   sessionId: string
-  updatedAtMs: number
-  running: boolean
+  running: boolean | undefined
   observedSeq?: number
   lastSyncedSeq?: number
+  lastAccessSeq?: number
   dirty: boolean
-  hasListMeta: boolean
 }
 
 interface ServerPrewarmState {
@@ -101,15 +112,7 @@ interface ServerPrewarmState {
   unsupportedClient: RelayClient | undefined
   oversizedCursorBySession: Map<string, number>
   failedSessions: Set<string>
-}
-
-function parseUpdatedAtMs(raw: unknown): number {
-  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
-  if (typeof raw === 'string' && raw !== '') {
-    const parsed = Date.parse(raw)
-    if (Number.isFinite(parsed)) return parsed
-  }
-  return 0
+  accessCounter: number
 }
 
 function unrefTimer(handle: unknown): void {
@@ -127,6 +130,7 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
   const topN = deps.topN ?? DEFAULT_PREWARM_TOP_N
   const idleDelayMs = deps.idleDelayMs ?? DEFAULT_PREWARM_IDLE_DELAY_MS
   const proactiveListDelayMs = deps.proactiveListDelayMs ?? DEFAULT_PROACTIVE_LIST_DELAY_MS
+  const requireRecentAccess = deps.requireRecentAccess ?? true
   const clock = deps.clock ?? defaultClock
 
   const servers = new Map<string, ServerPrewarmState>()
@@ -149,6 +153,7 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
         unsupportedClient: undefined,
         oversizedCursorBySession: new Map(),
         failedSessions: new Set(),
+        accessCounter: 0,
       }
       servers.set(serverId, state)
     }
@@ -203,14 +208,16 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
     serverId: string,
     state: ServerPrewarmState,
   ): { kind: 'cold' | 'refresh'; candidate: CandidateEntry; knownCursor?: number } | undefined {
-    const sorted = [...state.candidates.values()].sort((a, b) => {
-      if (a.hasListMeta !== b.hasListMeta) return a.hasListMeta ? -1 : 1
-      return b.updatedAtMs - a.updatedAtMs
-    })
+    const sorted = [...state.candidates.values()]
+      .filter((candidate) => !requireRecentAccess || candidate.lastAccessSeq !== undefined)
+      .sort((a, b) => {
+        if (!requireRecentAccess) return 0
+        return (b.lastAccessSeq as number) - (a.lastAccessSeq as number)
+      })
     const topCandidates = sorted.slice(0, topN)
 
     for (const c of topCandidates) {
-      if (isSessionActivelyFollowed?.(serverId, c.sessionId)) continue
+      if (c.running !== false || isSessionActivelyFollowed?.(serverId, c.sessionId)) continue
       if (state.failedSessions.has(c.sessionId)) continue
       const cached = cache.peekSnapshotMeta(serverId, c.sessionId)
       if (cached !== undefined) continue
@@ -224,7 +231,7 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
     for (const c of topCandidates) {
       if (isSessionActivelyFollowed?.(serverId, c.sessionId)) continue
       if (state.failedSessions.has(c.sessionId)) continue
-      if (c.running) continue
+      if (c.running !== false) continue
       const cached = cache.peekSnapshotMeta(serverId, c.sessionId)
       if (cached === undefined) continue
       const needsRefresh =
@@ -408,10 +415,8 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
       if (!state.candidates.has(id)) {
         state.candidates.set(id, {
           sessionId: id,
-          updatedAtMs: 0,
-          running: false,
+          running: undefined,
           dirty: false,
-          hasListMeta: false,
         })
       }
     }
@@ -434,24 +439,43 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
       if (!isRecord(item) || typeof item.sessionId !== 'string' || item.sessionId === '') continue
       if (item.origin === 'subagent') continue
       if (typeof item.parentSession === 'string' && item.parentSession !== '') continue
-      const updatedAtMs = parseUpdatedAtMs(item.updatedAt ?? item.lastActivityAt ?? item.createdAt)
-      const running = item.running === true
+      const running = item.running === true ? true : item.running === false ? false : undefined
       const existing = state.candidates.get(item.sessionId)
       if (existing !== undefined) {
-        existing.updatedAtMs = Math.max(existing.updatedAtMs, updatedAtMs)
         existing.running = running
-        existing.hasListMeta = true
       } else {
         state.candidates.set(item.sessionId, {
           sessionId: item.sessionId,
-          updatedAtMs,
           running,
           dirty: false,
-          hasListMeta: true,
         })
       }
     }
     scheduleServer(serverId)
+  }
+
+  function noteSessionAccess(serverId: string, sessionId: string): void {
+    if (disposed || serverId === '' || sessionId === '') return
+    const state = getOrCreateState(serverId)
+    const candidate = state.candidates.get(sessionId) ?? {
+      sessionId,
+      running: undefined,
+      dirty: false,
+    }
+    state.accessCounter += 1
+    candidate.lastAccessSeq = state.accessCounter
+    state.candidates.set(sessionId, candidate)
+    state.failedSessions.delete(sessionId)
+    scheduleServer(serverId)
+  }
+
+  function recentSessions(serverId: string): readonly string[] {
+    const state = servers.get(serverId)
+    if (state === undefined) return []
+    return [...state.candidates.values()]
+      .filter((candidate) => candidate.lastAccessSeq !== undefined)
+      .sort((a, b) => (b.lastAccessSeq as number) - (a.lastAccessSeq as number))
+      .map((candidate) => candidate.sessionId)
   }
 
   function noteWorkspaceSessions(serverId: string, workspaceId: string, rawSessionIds: readonly string[]): void {
@@ -506,11 +530,9 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
     if (candidate === undefined) {
       candidate = {
         sessionId,
-        updatedAtMs: 0,
-        running: false,
+        running: undefined,
         observedSeq: seq,
         dirty: false,
-        hasListMeta: false,
       }
       state.candidates.set(sessionId, candidate)
     } else if (candidate.observedSeq === undefined || seq > candidate.observedSeq) {
@@ -548,10 +570,8 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
     if (candidate === undefined) {
       candidate = {
         sessionId,
-        updatedAtMs: 0,
         running,
         dirty: false,
-        hasListMeta: false,
       }
       state.candidates.set(sessionId, candidate)
     } else {
@@ -628,6 +648,8 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
 
   return {
     noteSessionList,
+    noteSessionAccess,
+    recentSessions,
     noteWorkspaceSessions,
     noteWorkspaceRemoved,
     noteWorkspaceFrame,

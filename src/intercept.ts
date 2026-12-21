@@ -5511,9 +5511,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               if (rec.serverId === sid && rec.sessionId === sessId) return true
             }
             return false
-          },
-          ...(options.prewarm ?? {}),
-        })
+           },
+           ...(options.profileDataDir === undefined && options.prewarm?.requireRecentAccess === undefined
+             ? { requireRecentAccess: false }
+             : {}),
+           ...(options.prewarm ?? {}),
+         })
       : undefined
   if (prewarmScheduler !== undefined) {
     foregroundBusyListeners.add((sid, busy) => prewarmScheduler.notifyForegroundBusy(sid, busy))
@@ -7980,6 +7983,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       const claimed = virtuals[0]
       rememberVirtualSessionId(toVirtual(claimed.serverId, claimed.id))
       lastFollowedSession = { kind: 'remote', serverId: claimed.serverId, sessionId: claimed.id }
+      prewarmScheduler?.noteSessionAccess(claimed.serverId, claimed.id)
       const token = Symbol()
       activeRemoteFollows.set(token, { serverId: claimed.serverId, sessionId: claimed.id })
       return (async function* () {
