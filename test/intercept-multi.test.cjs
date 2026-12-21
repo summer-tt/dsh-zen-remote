@@ -1263,6 +1263,49 @@ test('an online Host downgrade ends the snapshot stream after revoking the verif
   assert.equal(revoked, true, 'the verified route was closed permanently')
 })
 
+test('history-route diagnostics record emit and close context', { timeout: 3000 }, async t => {
+  const records = []
+  const diagnostic = (event, level, fields) => records.push({ event, level, fields })
+  const { relayA, relayB, start, localGate } = listFixture(t, undefined, diagnostic)
+  relayB.transition('offline')
+  relayA.invokeValues['session/list'] = { items: [] }
+  const reader = await start()
+  localGate.push({ type: 'emit', event: 'api-session/history-owner', args: [{}] })
+  assert.equal((await readSome(reader, 1))[0].event, 'api-session/history-owner')
+  const gate = relayA.streams.at(-1).gate
+  gate.push({ type: 'history-ready', leg: 'a'.repeat(32), shareEpoch: 'b'.repeat(32) })
+  const [opened] = await readSome(reader, 1)
+  assert.equal(opened.event, 'api-session/history-route')
+  const routeEpoch = opened.args[0].routeEpoch
+  await nextLoop()
+  const openRecord = records.find(row => row.event === 'relay.history_route' && row.fields?.routeEpoch === routeEpoch &&
+    row.fields?.available === true)
+  assert.ok(openRecord)
+  assert.equal(openRecord.level, 'info')
+  assert.deepEqual(openRecord.fields, {
+    serverId: SID_A, routeEpoch, available: true, suspended: false, triggerReason: 'history-ready',
+    transient: false, clientState: 'online', historyEvents: true, slotControllerPresent: true,
+  })
+
+  relayA.transition('offline')
+  let suspendedFrame
+  for (let i = 0; i < 5 && suspendedFrame === undefined; i++) {
+    const [frame] = await readSome(reader, 1)
+    if (frame.event === 'api-session/history-route') suspendedFrame = frame
+  }
+  assert.equal(suspendedFrame?.args[0].available, false)
+  assert.equal(suspendedFrame?.args[0].suspended, true)
+  await nextLoop()
+  const closeRecords = records.filter(row => row.event === 'relay.history_route' &&
+    row.fields?.routeEpoch === routeEpoch && row.fields?.available === false)
+  assert.equal(closeRecords.length, 1, 'a close with an emitted frame logs once')
+  assert.deepEqual(closeRecords[0].fields, {
+    serverId: SID_A, routeEpoch, available: false, suspended: true, triggerReason: 'state-change',
+    transient: true, clientState: 'offline', historyEvents: true, slotControllerPresent: true,
+  })
+  await reader.return()
+})
+
 test('one online Host timeout retries without user actions or queries to healthy peers', async t => {
   const clock = fakeClock()
   const { relayA, relayB, list, start, handle } = listFixture(t, clock)

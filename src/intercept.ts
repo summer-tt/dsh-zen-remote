@@ -84,7 +84,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { SessionListRequests, type SessionListDiagnostic } from './session-list-requests.js'
 import { HostSessionSync, WindowSessionSync, syncRequest, type SyncRequest, type SyncTrigger, type SyncReason, type SessionSyncStatus, type WindowStatus } from './session-sync.js'
-import { diagnosticId, type ConnectionDiagnostic, type RelayReason } from './connection-diagnostics.js'
+import { diagnosticId, type ConnectionDiagnostic, type HistoryRouteTriggerReason, type RelayReason } from './connection-diagnostics.js'
 import { streamFailureInfo, streamRetryDelay } from './stream-admission.js'
 import { interceptJobBatch } from './job-batch.js'
 import { RelayError, defaultClock } from './relay-client.js'
@@ -3822,6 +3822,7 @@ interface PoolEventSlot {
 interface MergedEventsStreamMultiDeps {
   local: AsyncIterable<unknown>
   reportEnd(reason: RelayReason<'relay.events_ended'>): void
+  diagnostic?: ConnectionDiagnostic
   pool: RelayPool
   signal: AbortSignal | undefined
   recordFailure: RecordFailure
@@ -3887,6 +3888,30 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   const channel = createFrameChannel()
   let alive = true
   const slots = new Map<string, PoolEventSlot>()
+  const logHistoryRoute = (input: {
+    serverId: string
+    routeEpoch: string
+    available: boolean
+    suspended?: boolean
+    triggerReason: HistoryRouteTriggerReason
+    transient?: boolean
+    slot?: PoolEventSlot
+  }): void => {
+    if (deps.diagnostic === undefined) return
+    try {
+      deps.diagnostic('relay.history_route', 'info', {
+        serverId: input.serverId,
+        routeEpoch: input.routeEpoch,
+        available: input.available,
+        suspended: input.suspended === true,
+        triggerReason: input.triggerReason,
+        transient: input.transient === true,
+        clientState: input.slot?.client.state ?? 'unknown',
+        historyEvents: input.slot?.historyEvents === true,
+        slotControllerPresent: input.slot?.controller !== undefined,
+      })
+    } catch { /* Diagnostics must never interrupt the stream. */ }
+  }
   const onlineWaiters: (() => void)[] = []
   const flushWaiters = (): void => {
     for (const wake of onlineWaiters.splice(0)) wake()
@@ -4257,6 +4282,8 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     channel.push({ type: 'emit', event: 'api-session/history-route', args: [{
       serverId, routeEpoch: suspended.routeEpoch, available: false, continuityEpoch: suspended.continuityEpoch,
     }] })
+    logHistoryRoute({ serverId, routeEpoch: suspended.routeEpoch, available: false, suspended: false,
+      triggerReason: 'suspended-terminal', transient: false, slot: slots.get(serverId) })
   }
   /**
    * Drop a suspended continuity for good and make the loss visible on BOTH
@@ -4305,6 +4332,8 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         continuityEpoch: suspended.continuityEpoch, suspended: true,
         ...(suspended.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
       }] })
+      logHistoryRoute({ serverId, routeEpoch: suspended.routeEpoch, available: false, suspended: true,
+        triggerReason: 'suspended-reannounce', transient: false, slot })
     }
   }
   /**
@@ -4327,7 +4356,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     announceSuspended()
     for (const slot of [...slots.values()]) {
       if (slot.historyRoute !== undefined) {
-        historyRouteFrame(slot.historyRoute, true)
+        historyRouteFrame(slot.historyRoute, true, false, 'replay')
         if (slot.delivery) syncSlot(slot, [], true, 'reconnect')
       }
     }
@@ -4349,14 +4378,18 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       slot.authorizationRevision++
       invalidateDelivery(slot)
     }
+    const routeEpoch = randomUUID()
     const frame = { type: 'emit', event: 'api-session/history-route', args: [{
-      serverId, routeEpoch: randomUUID(), available: false,
+      serverId, routeEpoch, available: false,
       revokedCacheEpoch: authorization.cacheEpoch, cacheRevision: authorization.cacheRevision,
     }] }
+    logHistoryRoute({ serverId, routeEpoch, available: false, suspended: false,
+      triggerReason: 'cache-revoked', transient: false, slot })
     if (historyRoutesReplayed) channel.push(frame)
     else pendingCacheRevocations.push(frame)
   })
-  const historyRouteFrame = (route: HistoryRoute, available: boolean, suspended = false): void => {
+  const historyRouteFrame = (route: HistoryRoute, available: boolean, suspended: boolean,
+    triggerReason: HistoryRouteTriggerReason, logEmit = true): void => {
     // Before this generation's owner notice, the Core would drop the frame;
     // the live route is already in `historyRoutes` (reads work), and the
     // replay below announces it once the owner is known.
@@ -4381,6 +4414,10 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     const frame = { type: 'emit', event: 'api-session/history-route', args: [entry] }
     if (available) historySignals.add(frame)
     channel.push(frame)
+    if (logEmit) {
+      logHistoryRoute({ serverId: route.serverId, routeEpoch: route.epoch, available,
+        suspended: entry.suspended === true, triggerReason, transient: false, slot: slots.get(route.serverId) })
+    }
   }
   /**
    * Close the slot's history route. `transient` is the ONLY path that keeps
@@ -4394,7 +4431,8 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
    * after a local-leg death) leaves an already-suspended entry in place for
    * the next merged stream instead of dropping it.
    */
-  const closeHistoryRoute = (slot: PoolEventSlot, transient = false, preserveSuspended = false): void => {
+  const closeHistoryRoute = (slot: PoolEventSlot, triggerReason: HistoryRouteTriggerReason,
+    transient = false, preserveSuspended = false): void => {
     const route = slot.historyRoute
     if (route === undefined) {
       if (!transient && !preserveSuspended) dropSuspendedContinuity(slot.serverId)
@@ -4419,7 +4457,9 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     }
     deps.history?.change(route, false, keep)
     route.controller.abort()
-    if (localOpened) historyRouteFrame(route, false, keep)
+    if (localOpened) historyRouteFrame(route, false, keep, triggerReason, false)
+    logHistoryRoute({ serverId: slot.serverId, routeEpoch: route.epoch, available: false, suspended: keep,
+      triggerReason, transient, slot })
     if (!slot.removed) invalidateDelivery(slot)
   }
   /**
@@ -4493,7 +4533,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     // suspended entry from before the unshare never matches — it is purged
     // here (terminal frame + cache wipe) and the new route starts fresh.
     const continuityEpoch = continuityEpochFor(slot.serverId, cacheAuthorization)
-    closeHistoryRoute(slot)
+    closeHistoryRoute(slot, 'history-unshared')
     const route = {
       serverId: slot.serverId, epoch: randomUUID(), leg: frame.leg, client: slot.client,
       peer: deps.history.peer, pairing: slot.historyPairing, controller: new AbortController(),
@@ -4508,7 +4548,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     slot.historyRoute = route
     slot.readAfter = deps.sessionLists.lastStarted
     deps.history.change(route, true)
-    if (localOpened) historyRouteFrame(route, true)
+    if (localOpened) historyRouteFrame(route, true, false, 'history-ready')
     // A fast reconnect read can arrive while Core still has a suspended
     // history route. Publish again after the route becomes usable.
     if (snapshots && (slot.delivery || slot.authorizationRevision > 0)) syncSlot(slot, [], true, 'reconnect')
@@ -4638,7 +4678,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
           // here would drop what was just retained. Hence preserve: any
           // genuine terminal teardown (retire, uninstall, wall) has already
           // dropped the entry itself, so there is nothing left to protect.
-          closeHistoryRoute(slot, slot.linkDownAtEnd, true)
+          closeHistoryRoute(slot, 'leg-ended', slot.linkDownAtEnd, true)
           slot.linkDownAtEnd = false
           if (slot.controller === controller) slot.controller = undefined
         }
@@ -4671,7 +4711,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     slot.removed = true
     slot.offSync()
     slot.offState()
-    closeHistoryRoute(slot)
+    closeHistoryRoute(slot, 'slot-retired')
     slot.controller?.abort()
     for (const eventId of slot.shownEvents) channel.push({ type: 'cancel', eventId })
     slot.shownEvents.clear()
@@ -4794,7 +4834,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
             // with no route open right now — a later re-pair must never
             // resume onto it (the re-pair replaces `pairing` anyway).
             if (slot.controller !== undefined) {
-              closeHistoryRoute(slot)
+              closeHistoryRoute(slot, 'client-wall')
               slot.controller.abort()
             }
             dropSuspendedContinuity(serverId)
@@ -4819,7 +4859,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
           const queueCapabilityChanged = historyRoute?.shareEpoch !== undefined &&
             historyRoute.queueActionsVersion !== slot.client.handshakeInfo?.queueActionsVersion
           if (slot.controller !== undefined && (historyEvents !== slot.historyEvents || queueCapabilityChanged)) {
-            closeHistoryRoute(slot, state !== 'online')
+            closeHistoryRoute(slot, 'state-change', state !== 'online')
             slot.controller.abort()
           }
           noteSlotIdentity(slot)
@@ -4914,7 +4954,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     // keep-guard checks it, and the transient entry IS a live-stream event.
     for (const slot of [...slots.values()]) {
       slot.offSync()
-      closeHistoryRoute(slot, transient)
+      closeHistoryRoute(slot, 'stream-closed', transient)
       slot.controller?.abort()
     }
     alive = false
@@ -5061,7 +5101,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       slot.removed = true
       slot.offSync()
       slot.offState()
-      closeHistoryRoute(slot, false, true)
+      closeHistoryRoute(slot, 'stream-teardown', false, true)
       slot.controller?.abort()
     }
     slots.clear()
@@ -7544,6 +7584,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             local,
             pool,
             windowId: windowId ?? randomUUID(),
+            diagnostic: options.diagnostic,
             reportEnd: reason => options.diagnostic?.('relay.events_ended', 'warn', { connectionId: windowId, reason }),
             recordSnapshot(serverId, status) {
               if (recentSnapshots.length >= 128) recentSnapshots.shift()

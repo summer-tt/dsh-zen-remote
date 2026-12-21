@@ -490,7 +490,9 @@ test('parked virtual peer retries a missing controller without ending the negoti
   const clock = fakeClock()
   const controller = { state: 'ready' }
   const records = []
-  const diagnostic = (event, _level, fields) => records.push([event, fields.reason])
+  const diagnostic = (event, _level, fields) => {
+    if (event === 'relay.history_handshake') records.push([event, fields.reason])
+  }
   const env = await peerHistory(t, { clock, controller, diagnostic, listing: () => ({ items: [] }) })
   const other = await peerHistory(t, { clock, listing: () => ({ items: [] }) })
   await other.mount(env.pool).connect()
@@ -565,7 +567,7 @@ test('a confirmed downgrade after a peer restart revokes the cache and ends the 
   const reasons = []
   const env = await peerHistory(t, { controller, listing: () => ({ items: [] }),
     diagnostic(event, _level, fields) {
-      reasons.push([event, fields.reason])
+      if (event !== 'relay.history_route') reasons.push([event, fields.reason])
       throw new Error('diagnostic sink unavailable')
     } })
   const browser = await negotiatedBrowser(env)

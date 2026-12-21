@@ -8,13 +8,22 @@ type Event = 'plugin.started' | 'plugin.stopped'
   | `gateway.${'reconnect_requested' | 'opening' | 'error' | 'closed' | 'auth_timeout' | 'denied' | 'replaced' | 'retry' | 'recovered' | 'authorized' | 'pending' | 'paused' | 'mismatch'}`
   | `path.${'direct' | 'relay' | 'none'}`
   | `edge.${'send_ready' | 'receive_ready' | 'closed' | 'error' | 'timeout'}`
-  | 'relay.history_handshake' | 'relay.events_ended'
+  | 'relay.history_handshake' | 'relay.events_ended' | 'relay.history_route'
 
 const relayReasons = {
   'relay.history_handshake': ['history-service-pending', 'history-service-ready', 'history-unsupported'],
   'relay.events_ended': ['history-downgrade', 'local-events-ended', 'local-events-error'],
 } as const
 export type RelayReason<T extends keyof typeof relayReasons> = (typeof relayReasons)[T][number]
+
+const historyRouteTriggerReasons = [
+  'history-ready', 'history-unshared', 'replay', 'suspended-reannounce', 'suspended-terminal',
+  'cache-revoked', 'leg-ended', 'slot-retired', 'client-wall', 'state-change',
+  'stream-closed', 'stream-teardown',
+] as const
+export type HistoryRouteTriggerReason = (typeof historyRouteTriggerReasons)[number]
+const historyRouteTriggerSet = new Set<string>(historyRouteTriggerReasons)
+const clientStates = new Set(['unpaired', 'connecting', 'online', 'offline', 'revoked', 'incompatible', 'unknown'])
 
 const numericFields = ['code', 'attempt', 'attempts', 'delayMs', 'timeoutMs', 'durationMs', 'lastAliveAgoMs'] as const
 type Fields = Partial<Record<typeof numericFields[number], number>> & {
@@ -23,6 +32,15 @@ type Fields = Partial<Record<typeof numericFields[number], number>> & {
   previousConnectionId?: string
   operationId?: string
   peerId?: string
+  serverId?: string
+  routeEpoch?: string
+  available?: boolean
+  suspended?: boolean
+  triggerReason?: HistoryRouteTriggerReason
+  transient?: boolean
+  clientState?: string
+  historyEvents?: boolean
+  slotControllerPresent?: boolean
 }
 export type ConnectionDiagnostic = (event: Event, level: Level, fields?: Fields) => void
 
@@ -49,7 +67,21 @@ export function createConnectionDiagnostic(
       component: 'zen-remote', instanceId, event, level, ts: Date.now(), pid: runtime.pid,
       ...(event === 'gateway.reconnect_requested' ? reconnectContext : {}),
     }
-    if (event === 'relay.history_handshake' || event === 'relay.events_ended') {
+    if (event === 'relay.history_route') {
+      const serverId = typeof fields.serverId === 'string' && /^[0-9a-f]{8}$/u.test(fields.serverId) ? fields.serverId : undefined
+      const routeEpoch = diagnosticId(fields.routeEpoch)
+      const clientState = typeof fields.clientState === 'string' && clientStates.has(fields.clientState) ? fields.clientState : undefined
+      if (serverId === undefined || routeEpoch === undefined || typeof fields.available !== 'boolean' ||
+          typeof fields.suspended !== 'boolean' || fields.triggerReason === undefined ||
+          !historyRouteTriggerSet.has(fields.triggerReason) || typeof fields.transient !== 'boolean' ||
+          clientState === undefined || typeof fields.historyEvents !== 'boolean' ||
+          typeof fields.slotControllerPresent !== 'boolean') return
+      Object.assign(record, {
+        serverId, routeEpoch, available: fields.available, suspended: fields.suspended,
+        triggerReason: fields.triggerReason, transient: fields.transient, clientState,
+        historyEvents: fields.historyEvents, slotControllerPresent: fields.slotControllerPresent,
+      })
+    } else if (event === 'relay.history_handshake' || event === 'relay.events_ended') {
       const reasons: readonly string[] = relayReasons[event]
       if (fields.reason === undefined || !reasons.includes(fields.reason)) return
       Object.assign(record, { reason: fields.reason })

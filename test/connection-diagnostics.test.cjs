@@ -71,6 +71,29 @@ test('relay diagnostics accept only event-specific reasons and the browser conne
   ])
 })
 
+test('history-route diagnostics project the closed route field set', () => {
+  const messages = []
+  const diagnostic = createConnectionDiagnostic(undefined, {
+    env: { DSH_DESKTOP_DIAGNOSTICS: '1' }, pid: 7, send: msg => messages.push(msg.record),
+  })
+  const routeEpoch = randomUUID()
+  const fields = {
+    serverId: 'aaa11111', routeEpoch, available: false, suspended: true, triggerReason: 'leg-ended',
+    transient: true, clientState: 'offline', historyEvents: true, slotControllerPresent: false,
+  }
+  diagnostic('relay.history_route', 'info', { ...fields, token: 'private', sessionId: 'private', reason: 'private' })
+  for (const invalid of [
+    { triggerReason: 'private' }, { clientState: 'private' }, { serverId: 'private' }, { routeEpoch: 'private' },
+    { available: 'yes' }, { slotControllerPresent: 1 }, { historyEvents: undefined },
+  ]) {
+    diagnostic('relay.history_route', 'info', { ...fields, ...invalid })
+  }
+  assert.equal(messages.length, 1)
+  const { component, pid, ts, level, instanceId, ...record } = messages[0]
+  assert.deepEqual(record, { event: 'relay.history_route', ...fields })
+  assert.ok(!JSON.stringify(messages).includes('private'))
+})
+
 test('Desktop drops excess IPC records while the channel is blocked and resumes after completion', () => {
   const callbacks = []
   const diagnostic = createConnectionDiagnostic(undefined, {
