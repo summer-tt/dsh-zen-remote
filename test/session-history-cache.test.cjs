@@ -23,6 +23,10 @@ const {
 } = require('../lib/session-history-cache.js')
 const { createSessionPrewarmScheduler } = require('../lib/session-prewarm.js')
 const { RelayError } = require('../lib/relay-client.js')
+const {
+  canonicalizeHistoryPageParams,
+  normalizeHistoryAddressSelector,
+} = require('../lib/history-types.js')
 
 function fakeClock(start = 1_700_000_000_000) {
   let now = start
@@ -90,6 +94,57 @@ function makeRecord(seq, type = 'message', extra = {}) {
   return {
     type: 'event',
     event: makeEvent(seq, type, extra),
+  }
+}
+
+const EPOCH_A = 'a'.repeat(32)
+const EPOCH_B = 'b'.repeat(32)
+
+function makeNamespace(serverId = 'abcd1234', pairingEpoch = EPOCH_A) {
+  return { serverId, pairingEpoch }
+}
+
+function makeHistoryPageRecord(options = {}) {
+  const namespace = options.namespace ?? makeNamespace()
+  const address = options.address ?? { kind: 'session', sessionId: 'session-a' }
+  const identity = normalizeHistoryAddressSelector(address)
+  if (identity === undefined) throw new Error('test helper expects a valid address')
+  const params = options.params === undefined
+    ? {}
+    : canonicalizeHistoryPageParams(options.params)
+  if (params === undefined) throw new Error('test helper expects valid canonical params')
+  const records = options.records ?? [makeRecord(1), makeRecord(2)]
+  const firstSeq = records.length > 0 ? (records[0].event?.seq ?? records[0].seq) : undefined
+  const lastSeq = records.length > 0 ? (records.at(-1).event?.seq ?? records.at(-1).seq) : undefined
+  const range = options.range ?? {
+    ...(firstSeq !== undefined ? { startSeq: firstSeq, endSeq: lastSeq } : {}),
+    ...(options.throughSeq !== undefined ? { throughSeq: options.throughSeq } : {}),
+  }
+  const {
+    namespace: _namespace,
+    address: _address,
+    params: _params,
+    records: _records,
+    range: _range,
+    throughSeq: _throughSeq,
+    hasMore,
+    ...overrides
+  } = options
+  return {
+    formatVersion: 1,
+    serverId: namespace.serverId,
+    pairingEpoch: namespace.pairingEpoch,
+    originalSessionId: identity.originalSessionId,
+    address: identity.address,
+    addressKey: identity.addressKey,
+    ...(params.beforeSeq !== undefined ? { beforeSeq: params.beforeSeq } : {}),
+    params,
+    range,
+    records,
+    hasMore: hasMore ?? (firstSeq !== undefined && firstSeq > 0),
+    writtenAt: 1_700_000_000_000,
+    headerFingerprint: 'header-fp-1',
+    ...overrides,
   }
 }
 
@@ -673,4 +728,336 @@ test('empty session cursor -1 advances to 0, invalid snapshots are rejected, and
   assert.equal(cache.putSnapshot('srv-1', 'grow-1', hugeSnap, 'visited'), false)
   assert.equal(cache.getSnapshot('srv-1', 'grow-1'), undefined, 'stale same-session entry must be removed on oversized refresh')
   assert.ok(cache.getSnapshot('srv-1', 'warm-keep'), 'unrelated warm session must survive')
+})
+
+test('page cache uses namespace + canonical params and fails closed on epoch/header/version mismatch', () => {
+  const cache = createSessionHistoryCache()
+  const ns = makeNamespace()
+  const rotated = makeNamespace(undefined, EPOCH_B)
+  const address = { kind: 'session', sessionId: 'session-a' }
+  const paramsInput = { maxMessages: 10, turnWindow: { minMessages: 2, minTurns: 1 } }
+  const page = makeHistoryPageRecord({
+    namespace: ns,
+    address,
+    params: paramsInput,
+    records: [makeRecord(0), makeRecord(1)],
+    throughSeq: 1,
+    headerFingerprint: 'fp-1',
+  })
+  assert.equal(cache.putPage(page), true)
+
+  const found = cache.getPage(ns, address, { minTurns: 1, maxMessages: 10, turnWindow: { minMessages: 2 } })
+  assert.ok(found)
+  assert.deepEqual(found.params, { maxMessages: 10, minMessages: 2, minTurns: 1 })
+  assert.equal(found.headerFingerprint, 'fp-1')
+  found.records.push(makeRecord(99))
+  assert.equal(cache.getPage(ns, address, paramsInput).records.length, 2, 'cached record must be isolated from caller mutation')
+
+  // Rotated pairing epochs and mismatched live/header fingerprints fail closed.
+  assert.equal(cache.getPage(rotated, address, paramsInput), undefined)
+  assert.equal(cache.getPage(ns, address, paramsInput, { currentNamespace: rotated }), undefined)
+  assert.ok(cache.getPage(ns, address, paramsInput, { currentNamespace: makeNamespace() }))
+  assert.equal(cache.getPage(ns, address, paramsInput, { headerFingerprint: 'fp-other' }), undefined)
+  assert.ok(cache.getPage(ns, address, paramsInput, { headerFingerprint: 'fp-1' }))
+  assert.equal(cache.getPage(ns, address, { maxMessages: 5, minMessages: 6 }), undefined)
+  assert.equal(cache.getPage(ns, address, { beforeSeq: -1 }), undefined)
+
+  assert.equal(cache.putPage({ ...page, formatVersion: 2 }), false)
+  assert.equal(cache.putPage(ns, address, paramsInput, { ...page, pairingEpoch: EPOCH_B }), false)
+  assert.equal(cache.putPage({ ...page, originalSessionId: 'other' }), false)
+  assert.equal(cache.putPage({ ...page, addressKey: 'session:other' }), false)
+  assert.equal(cache.putPage({ ...page, params: { maxMessages: 5, minMessages: 6 } }), false)
+  assert.equal(cache.putPage(ns, address, { beforeSeq: 5 }, page), false, 'explicit params must match the record')
+
+  const params5 = { beforeSeq: 5, maxMessages: 10 }
+  const page5 = makeHistoryPageRecord({
+    namespace: ns,
+    address,
+    params: params5,
+    records: [makeRecord(3), makeRecord(4)],
+    range: { startSeq: 3, endSeq: 4 },
+    headerFingerprint: 'fp-1',
+  })
+  assert.equal(cache.putPage(ns, address, params5, page5), true)
+  assert.ok(cache.getPage(ns, address, { maxMessages: 10, beforeSeq: 5 }))
+
+  const subagent = { kind: 'subagent', parentSessionId: 'p-1', childSessionId: 'c-1', mode: 'explore' }
+  const page6 = makeHistoryPageRecord({
+    namespace: ns,
+    address: subagent,
+    records: [makeRecord(1), makeRecord(2)],
+    throughSeq: 2,
+    headerFingerprint: 'fp-1',
+  })
+  assert.equal(cache.putPage(ns, page6), true)
+  assert.ok(cache.getPage(ns, subagent, {}))
+
+  // Existing snapshot APIs stay independent and compatible.
+  assert.equal(cache.putSnapshot(ns.serverId, 'session-a', makeSnapshot(2, [makeRecord(1), makeRecord(2)]), 'visited'), true)
+  assert.ok(cache.getSnapshot(ns.serverId, 'session-a'))
+})
+
+test('page cache rejects non-contiguous, inconsistent-range, and bad-hasMore pages', () => {
+  const cache = createSessionHistoryCache()
+  const ns = makeNamespace()
+  const address = { kind: 'session', sessionId: 'validation-session' }
+  const emptyAddress = { kind: 'session', sessionId: 'empty-session' }
+  const put = (params, overrides) => cache.putPage(makeHistoryPageRecord({ namespace: ns, address, params, ...overrides }))
+  const putEmpty = (params, overrides) => cache.putPage(
+    makeHistoryPageRecord({ namespace: ns, address: emptyAddress, params, ...overrides }),
+  )
+
+  assert.equal(put({}, { records: [makeRecord(8), makeRecord(9), makeRecord(10)], throughSeq: 10 }), true)
+  assert.equal(put({ beforeSeq: 5 }, { records: [makeRecord(1), makeRecord(3)], range: { startSeq: 1, endSeq: 3 } }), false, 'seq gap rejected')
+  assert.equal(put({ beforeSeq: 5 }, { records: [makeRecord(1), makeRecord(2)], range: { startSeq: 0, endSeq: 2 } }), false, 'startSeq mismatch rejected')
+  assert.equal(put({ beforeSeq: 5 }, { records: [makeRecord(1), makeRecord(2)], range: { startSeq: 1, endSeq: 3 } }), false, 'endSeq mismatch rejected')
+  assert.equal(put({ beforeSeq: 5 }, { records: [makeRecord(1), makeRecord(2)], hasMore: false }), false, 'hasMore false with startSeq > 0 rejected')
+  assert.equal(put({}, { records: [makeRecord(0), makeRecord(1)], hasMore: true, throughSeq: 1 }), false, 'hasMore true with startSeq 0 rejected')
+  assert.equal(put({}, { records: [makeRecord(1), makeRecord(2)], throughSeq: 3 }), false, 'latest page must end at throughSeq')
+  assert.equal(
+    put({ beforeSeq: 5, throughSeq: 10 }, { records: [makeRecord(1), makeRecord(2)], throughSeq: 10 }),
+    false,
+    'older page must end immediately before beforeSeq',
+  )
+  assert.equal(
+    put({ beforeSeq: 5, throughSeq: 10 }, { records: [makeRecord(1), makeRecord(2), makeRecord(3), makeRecord(4)], throughSeq: 10 }),
+    true,
+  )
+  assert.equal(
+    put(
+      { beforeSeq: 10, throughSeq: 5 },
+      { records: [makeRecord(1), makeRecord(2)], range: { throughSeq: 5, startSeq: 1, endSeq: 2 } },
+    ),
+    false,
+    'beforeSeq must not exceed throughSeq + 1',
+  )
+  assert.equal(putEmpty({}, { records: [], hasMore: false, range: { throughSeq: -1 } }), true)
+  assert.equal(putEmpty({}, { records: [], hasMore: false, range: { throughSeq: 5 } }), false, 'empty latest page at positive cut rejected')
+  assert.equal(putEmpty({ beforeSeq: 0 }, { records: [], hasMore: false, range: { throughSeq: 5 } }), true)
+  assert.equal(putEmpty({ beforeSeq: 0 }, { records: [], hasMore: false, range: { startSeq: 0, endSeq: 0 } }), false)
+  assert.equal(
+    put({ beforeSeq: 5 }, { records: [{ type: 'event', event: { type: 'message', time: 1, data: {} } }], range: {} }),
+    false,
+    'record without seq rejected',
+  )
+  assert.equal(put({ beforeSeq: 5 }, { records: [], range: { startSeq: 4, endSeq: 3 } }), false)
+})
+
+test('page cache validates overlaps, deletes conflicting pages, and updates compatible logical pages', () => {
+  const cache = createSessionHistoryCache()
+  const ns = makeNamespace()
+  const address = { kind: 'session', sessionId: 'overlap-session' }
+  const mkRecords = (start, end) => Array.from({ length: end - start + 1 }, (_, i) => makeRecord(start + i))
+
+  const pageA = makeHistoryPageRecord({
+    namespace: ns,
+    address,
+    params: { beforeSeq: 10 },
+    records: mkRecords(5, 9),
+    headerFingerprint: 'fp-1',
+  })
+  const pageB = makeHistoryPageRecord({
+    namespace: ns,
+    address,
+    params: { beforeSeq: 12 },
+    records: mkRecords(6, 11),
+    headerFingerprint: 'fp-1',
+  })
+  assert.equal(cache.putPage(pageA), true)
+  assert.equal(cache.putPage(pageB), true)
+  assert.ok(cache.getPage(ns, address, { beforeSeq: 10 }))
+  assert.ok(cache.getPage(ns, address, { beforeSeq: 12 }))
+
+  const latest1 = makeHistoryPageRecord({
+    namespace: ns,
+    address,
+    throughSeq: 20,
+    records: mkRecords(18, 20),
+    headerFingerprint: 'fp-1',
+  })
+  assert.equal(cache.putPage(latest1), true)
+  assert.equal(cache.stats().pageCount, 3)
+  const latest2 = makeHistoryPageRecord({
+    namespace: ns,
+    address,
+    throughSeq: 22,
+    records: mkRecords(19, 22),
+    headerFingerprint: 'fp-1',
+  })
+  assert.equal(cache.putPage(latest2), true)
+  assert.equal(cache.stats().pageCount, 3, 'same logical key replaces instead of duplicating quota')
+  assert.deepEqual(cache.getPage(ns, address, {}).records.map((r) => r.event.seq), [19, 20, 21, 22])
+
+  const latestStale = makeHistoryPageRecord({
+    namespace: ns,
+    address,
+    throughSeq: 21,
+    records: mkRecords(19, 21),
+    headerFingerprint: 'fp-1',
+  })
+  assert.equal(cache.putPage(latestStale), false, 'stale older window must not shrink the cached logical page')
+  assert.deepEqual(cache.getPage(ns, address, {}).records.map((r) => r.event.seq), [19, 20, 21, 22])
+
+  const conflicting = makeHistoryPageRecord({
+    namespace: ns,
+    address,
+    params: { beforeSeq: 14 },
+    records: [
+      makeRecord(5), makeRecord(6), makeRecord(7), makeRecord(8),
+      makeRecord(9, 'message', { text: 'different-overlap' }),
+      makeRecord(10), makeRecord(11), makeRecord(12), makeRecord(13),
+    ],
+    headerFingerprint: 'fp-1',
+  })
+  assert.equal(cache.putPage(conflicting), false)
+  assert.equal(cache.getPage(ns, address, { beforeSeq: 10 }), undefined, 'conflicting overlap must delete cached page')
+  assert.equal(cache.getPage(ns, address, { beforeSeq: 12 }), undefined, 'all conflicting overlaps are deleted')
+  assert.ok(cache.getPage(ns, address, {}), 'non-overlapping page survives conflict deletion')
+
+  const fpAddress = { kind: 'session', sessionId: 'fp-session' }
+  const oldPage = makeHistoryPageRecord({
+    namespace: ns,
+    address: fpAddress,
+    params: { beforeSeq: 6 },
+    records: mkRecords(1, 5),
+    headerFingerprint: 'fp-old',
+  })
+  const newPage = makeHistoryPageRecord({
+    namespace: ns,
+    address: fpAddress,
+    params: { beforeSeq: 6 },
+    records: mkRecords(1, 5),
+    headerFingerprint: 'fp-new',
+  })
+  assert.equal(cache.putPage(oldPage), true)
+  assert.equal(cache.putPage(newPage), false, 'header fingerprint conflict rejects the conflicting version')
+  assert.equal(cache.getPage(ns, fpAddress, { beforeSeq: 6 }), undefined, 'old fingerprint entry is deleted')
+  assert.equal(cache.putPage(newPage), true, 'after conflict deletion the valid retry is admitted')
+  assert.ok(cache.getPage(ns, fpAddress, { beforeSeq: 6 }))
+
+  const rotated = makeNamespace(undefined, EPOCH_B)
+  const rotatedPage = makeHistoryPageRecord({
+    namespace: rotated,
+    address: fpAddress,
+    params: { beforeSeq: 6 },
+    records: mkRecords(1, 5),
+    headerFingerprint: 'fp-old',
+  })
+  assert.equal(cache.putPage(rotatedPage), true)
+  assert.equal(
+    cache.getPage(ns, fpAddress, { beforeSeq: 6 }, { currentNamespace: rotated }),
+    undefined,
+    'rotated live namespace fails closed on old epoch entries',
+  )
+  assert.ok(cache.getPage(rotated, fpAddress, { beforeSeq: 6 }, { currentNamespace: rotated }))
+})
+
+test('deep session family purge removes nested snapshots, namespaced pages, and handoffs; deleteNamespace is epoch scoped', () => {
+  const clock = fakeClock()
+  const cache = createSessionHistoryCache({ clock })
+  const ns = makeNamespace()
+  const rotated = makeNamespace(undefined, EPOCH_B)
+  let cleaned = 0
+  const root = { kind: 'session', sessionId: 'root-1' }
+  const child = { kind: 'subagent', parentSessionId: 'root-1', childSessionId: 'child-1', mode: 'inline' }
+  const grand = { kind: 'subagent', parentSessionId: 'child-1', childSessionId: 'grand-1', mode: 'inline' }
+  const unrelated = { kind: 'session', sessionId: 'root-2' }
+  cache.putSnapshot(ns.serverId, root, makeSnapshot(1, [makeRecord(1)]), 'visited')
+  cache.putSnapshot(ns.serverId, child, makeSnapshot(1, [makeRecord(1)]), 'visited')
+  cache.putSnapshot(ns.serverId, grand, makeSnapshot(1, [makeRecord(1)]), 'visited')
+  cache.putSnapshot(ns.serverId, unrelated, makeSnapshot(1, [makeRecord(1)]), 'visited')
+  cache.putPage(makeHistoryPageRecord({ namespace: ns, address: root, records: [makeRecord(1), makeRecord(2)] }))
+  cache.putPage(makeHistoryPageRecord({ namespace: ns, address: child, records: [makeRecord(1), makeRecord(2)] }))
+  cache.putPage(makeHistoryPageRecord({ namespace: rotated, address: grand, records: [makeRecord(1), makeRecord(2)] }))
+  cache.putPage(makeHistoryPageRecord({ namespace: ns, address: unrelated, records: [makeRecord(1), makeRecord(2)] }))
+  cache.parkHandoff(ns.serverId, grand, { snapshot: makeSnapshot(2, []), cleanup: () => { cleaned += 1 } })
+
+  // No childrenOf map: the cached parent links still expand the family downward.
+  cache.deleteSessionFamily(ns, 'root-1')
+  assert.equal(cache.getSnapshot(ns.serverId, root), undefined)
+  assert.equal(cache.getSnapshot(ns.serverId, child), undefined)
+  assert.equal(cache.getSnapshot(ns.serverId, grand), undefined)
+  assert.equal(cache.getPage(ns, root, {}), undefined)
+  assert.equal(cache.getPage(ns, child, {}), undefined)
+  assert.equal(cache.getPage(rotated, grand, {}), undefined)
+  assert.ok(cache.getSnapshot(ns.serverId, unrelated))
+  assert.ok(cache.getPage(ns, unrelated, {}))
+  assert.equal(cleaned, 1)
+
+  cache.putSnapshot(ns.serverId, child, makeSnapshot(1, [makeRecord(1)]), 'visited')
+  cache.putPage(makeHistoryPageRecord({ namespace: ns, address: child, records: [makeRecord(1), makeRecord(2)] }))
+  cache.deleteSessionFamily(ns.serverId, 'child-1', (id) => (id === 'child-1' ? ['grand-1'] : undefined))
+  assert.equal(cache.getSnapshot(ns.serverId, child), undefined)
+  assert.ok(cache.getSnapshot(ns.serverId, unrelated))
+
+  const legacyPage = { items: ['legacy'] }
+  cache.putPage(ns.serverId, 'legacy-session', { beforeSeq: 1 }, legacyPage)
+  const nsSession = { kind: 'session', sessionId: 'ns-session' }
+  const nsA1 = makeHistoryPageRecord({ namespace: ns, address: nsSession, records: [makeRecord(1), makeRecord(2)] })
+  const nsB1 = makeHistoryPageRecord({ namespace: rotated, address: nsSession, records: [makeRecord(1), makeRecord(2)] })
+  assert.equal(cache.putPage(nsA1), true)
+  assert.equal(cache.putPage(nsB1), true)
+  cache.deleteNamespace(ns)
+  assert.equal(cache.getPage(ns, nsSession, {}), undefined)
+  assert.ok(cache.getPage(rotated, nsSession, {}))
+  assert.deepEqual(cache.getPage(ns.serverId, 'legacy-session', { beforeSeq: 1 }), legacyPage)
+
+  assert.equal(cache.deletePage(rotated, nsSession, {}), true)
+  assert.equal(cache.deletePage(rotated, nsSession, {}), false)
+  assert.equal(cache.getPage(rotated, nsSession, {}), undefined)
+})
+
+test('page logical quota counts canonical logical pages once, preserves LRU, and rejects oversized bypass', () => {
+  const ns = makeNamespace()
+  const address = { kind: 'session', sessionId: 'quota-session' }
+  const mkPage = (beforeSeq, startSeq) => makeHistoryPageRecord({
+    namespace: ns,
+    address,
+    params: { beforeSeq },
+    records: [0, 1, 2, 3].map((offset) => makeRecord(startSeq + offset)),
+  })
+  const pageSize = estimateValueBytes(mkPage(5, 1))
+  const cache = createSessionHistoryCache({
+    maxSinglePageBytes: Math.floor(pageSize * 1.2),
+    maxPageBytes: Math.floor(pageSize * 2.1),
+    maxPages: 2,
+    maxTotalBytes: Math.floor(pageSize * 10),
+  })
+  const pA = mkPage(5, 1)
+  const pB = mkPage(10, 5)
+  assert.equal(cache.putPage(pA), true)
+  assert.equal(cache.putPage(pB), true)
+  assert.equal(cache.stats().pageCount, 2)
+  const bytesAfterTwo = cache.stats().pageBytes
+
+  const pA2 = makeHistoryPageRecord({
+    namespace: ns,
+    address,
+    params: { beforeSeq: 5 },
+    records: [0, 1, 2, 3].map((offset) => makeRecord(1 + offset)),
+    writtenAt: 1_700_000_000_500,
+  })
+  assert.equal(cache.putPage(pA2), true)
+  assert.equal(cache.stats().pageCount, 2, 're-putting one logical page must not double count quota')
+  assert.equal(cache.stats().pageBytes, bytesAfterTwo)
+
+  cache.getPage(ns, address, { beforeSeq: 5 })
+  const pC = mkPage(15, 9)
+  assert.equal(cache.putPage(pC), true)
+  assert.ok(cache.getPage(ns, address, { beforeSeq: 5 }))
+  assert.equal(cache.getPage(ns, address, { beforeSeq: 10 }), undefined, 'LRU logical page evicted')
+  assert.ok(cache.getPage(ns, address, { beforeSeq: 15 }))
+  assert.equal(cache.stats().pageCount, 2)
+
+  const statsBefore = cache.stats()
+  const huge = makeHistoryPageRecord({
+    namespace: ns,
+    address,
+    params: { beforeSeq: 30 },
+    records: [makeRecord(20, 'message', { text: 'z'.repeat(50_000) })],
+  })
+  assert.equal(cache.putPage(huge), false)
+  assert.deepEqual(cache.stats(), statsBefore)
+  assert.ok(cache.getPage(ns, address, { beforeSeq: 5 }))
+  assert.ok(cache.getPage(ns, address, { beforeSeq: 15 }))
 })
