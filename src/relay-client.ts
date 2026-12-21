@@ -63,6 +63,7 @@ import type { ServerPluginEntry } from './plugin-bridge.js'
 import { IF_VERSION_HEADER, PreviewCache, canonicalJson } from './preview-cache.js'
 import { isPlainObject as isRecord } from './plain-object.js'
 import { readStreamRefusal } from './stream-admission.js'
+import { isPairingEpoch } from './history-types.js'
 
 const RELAY_PROTOCOL = 1
 
@@ -333,6 +334,10 @@ export interface CreateRelayClientOptions {
   peerRecoveryMarginMs?: number
   uploadRecoveryMarginMs?: number
   firstFrameTimeoutMs?: number
+  /** Live pairing epoch for the history cache namespace. When provided, an
+   * invalid epoch or an epoch change fails history admission closed until a
+   * fresh handshake lands under the new epoch. */
+  getPairingEpoch?: () => string | undefined
 }
 
 export interface RelayClient {
@@ -348,6 +353,8 @@ export interface RelayClient {
   readonly authenticatedCredentialsIdentity: object | undefined
   /** Identity usable for an online history admission attempt. */
   readonly historyAdmissionIdentity: object | undefined
+  /** The live legal pairing epoch, or undefined when absent/malformed. */
+  readonly pairingEpoch: string | undefined
   /** Epoch ms of the next automatic reconnect, or null while none is
    * scheduled (connected, attempting, or in a state that never reconnects).
    * Rendered by the settings page as "离线，将于 N 秒后重试". */
@@ -859,6 +866,14 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   let compat: RelayCompatVerdict | undefined
   let lastHandshakeDigest: string | undefined
   let historyAdmissionIdentity = {}
+  const pairingEpochBound = options.getPairingEpoch !== undefined
+  const currentPairingEpoch = (): string | undefined => {
+    if (!pairingEpochBound) return undefined
+    const raw = options.getPairingEpoch?.()
+    return isPairingEpoch(raw) ? raw : undefined
+  }
+  let pairingEpochSnapshot = currentPairingEpoch()
+  let handshakePairingEpoch: string | undefined
   let connectInFlight: Promise<RelayHandshake> | undefined
   let snapshotUnsupported = false
   const previewCache = new PreviewCache()
@@ -958,6 +973,11 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     }
     if (credentialsDigest !== nextDigest) historyAdmissionIdentity = {}
     credentialsDigest = nextDigest
+    const nextPairingEpoch = currentPairingEpoch()
+    if (nextPairingEpoch !== pairingEpochSnapshot) {
+      pairingEpochSnapshot = nextPairingEpoch
+      historyAdmissionIdentity = {}
+    }
     return creds
   }
 
@@ -1624,6 +1644,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       // an unpaired client must never look like it is trying.
       const attemptPath = path.signal
       const creds = requireCredentials(true)
+      const epochAtAttempt = pairingEpochSnapshot
       const previous = state
       handshakeGeneration++
       setState('connecting')
@@ -1656,6 +1677,11 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         checkPath(attemptPath)
         const refusal = terminalFailure()
         if (refusal) throw new RelayError(refusal, 'the peer refused a concurrent request')
+        if (pairingEpochBound && currentPairingEpoch() !== epochAtAttempt) {
+          if (state === 'connecting') setState(previous === 'unpaired' ? 'offline' : previous)
+          noteFailure('offline')
+          throw new RelayError('offline', 'pairing epoch changed during handshake')
+        }
       }
       checkAttempt()
       if (payload.relayProtocol !== RELAY_PROTOCOL) {
@@ -1718,6 +1744,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       handshakeInfo = info
       needsHandshake = false
       lastHandshakeDigest = relayCredentialsDigest(creds.url, creds.token)
+      handshakePairingEpoch = epochAtAttempt
       snapshotUnsupported = false
       // A concurrent successful request may have already set the link online.
       // Listeners still need the confirmed identity from this handshake.
@@ -1823,8 +1850,12 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   function credentialsChanged(): void {
     const creds = currentCredentials()
     const digest = creds === undefined ? undefined : relayCredentialsDigest(creds.url, creds.token)
-    if (digest === credentialsDigest) return
+    const nextPairingEpoch = currentPairingEpoch()
+    const epochChanged = nextPairingEpoch !== pairingEpochSnapshot
+    if (digest === credentialsDigest && !epochChanged) return
     credentialsDigest = digest
+    pairingEpochSnapshot = nextPairingEpoch
+    if (epochChanged) handshakePairingEpoch = undefined
     historyAdmissionIdentity = {}
     snapshotUnsupported = false
     previewCache.clear()
@@ -2810,7 +2841,14 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     get lastHandshakeDigest(): string | undefined {
       return lastHandshakeDigest
     },
+    get pairingEpoch(): string | undefined {
+      return currentPairingEpoch()
+    },
     get authenticatedCredentialsIdentity(): object | undefined {
+      if (pairingEpochBound) {
+        const epoch = currentPairingEpoch()
+        if (epoch === undefined || epoch !== handshakePairingEpoch) return undefined
+      }
       const creds = currentCredentials()
       if (state === 'unpaired' || state === 'revoked' || creds === undefined) return undefined
       const current = relayCredentialsDigest(creds.url, creds.token)

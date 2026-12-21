@@ -33,6 +33,7 @@ import type { RelayClient, RelayClock, RelayState, CreateRelayClientOptions } fr
 import type { PairedServerRecord } from './state-store.js'
 import {
   clearPairedServers,
+  ensurePairedServerPairingEpochs,
   listPairedServers,
   MAX_PAIRED_SERVERS,
   migrateLegacyClientIntoServers,
@@ -40,6 +41,18 @@ import {
   removePairedServer,
   upsertPairedServer,
 } from './state-store.js'
+import { generatePairingEpoch, isPairingEpoch } from './history-types.js'
+import type { HistoryPairingIdentity } from './history-types.js'
+
+/** A live pool record always carries a legal pairing epoch. */
+type PoolRecord = PairedServerRecord & { pairingEpoch: string }
+
+function withPairingEpoch(record: PairedServerRecord): PoolRecord {
+  return {
+    ...record,
+    pairingEpoch: isPairingEpoch(record.pairingEpoch) ? record.pairingEpoch : generatePairingEpoch(),
+  }
+}
 
 export interface ServerNameEntry {
   entryId: string
@@ -81,12 +94,14 @@ export interface RelayPoolEntryView {
   entryId: string
   serverUrl: string
   serverId: string | undefined
+  /** The live pairing generation (history cache namespace segment). */
+  pairingEpoch: string
   /** Device identity of the current pairing after its first confirmed handshake. */
   confirmedPairingId?: string
   pairingDeviceId?: string
   identityPending?: true
   /** In-memory identity after handshake, scoped to one pairing or virtual mount. */
-  historyPairing?: object
+  historyPairing?: HistoryPairingIdentity
   historyPairingReplacing?: true
   /** The handshake's server name; the persisted name until one lands. */
   serverName: string | undefined
@@ -133,12 +148,14 @@ export interface RelayPoolOptions {
  * whose client talks to the remote peer through the E2EE mux's fetch adapter,
  * never through the disk's paired-servers list. */
 interface PoolEntry {
-  record: PairedServerRecord
+  record: PoolRecord
   client: RelayClient
   unsubscribe: () => void
-  historyPairing?: object
+  historyPairing?: HistoryPairingIdentity
   replacingPairing?: true
   virtual?: boolean
+  /** Last authenticated relay handshake serverId observed on a virtual mount. */
+  virtualServerId?: string
 }
 
 export interface RelayPool {
@@ -196,6 +213,7 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
   const buildView = (entry: PoolEntry, displayName: string): RelayPoolEntryView => ({
     entryId: entry.record.id,
     serverUrl: entry.record.serverUrl,
+    pairingEpoch: entry.record.pairingEpoch,
     // Virtual entries (PG-8) report the MOUNTED serverId — the peer's
     // nodeId — and ignore the handshake's own serverId: the `zr~<serverId>~`
     // virtual session ids must carry the nodeId that names the peer on the
@@ -227,10 +245,12 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
    * its known-length uploads ride the peer transport's mid-flight path
    * recovery. */
   const createClientFor = (record: PairedServerRecord, fetchOverride?: typeof fetch, peerRecoveryMarginMs?: number): RelayClient => {
-    const liveRecord = (): PairedServerRecord => pool.get(record.id)?.record ?? record
+    const fallbackRecord = withPairingEpoch(record)
+    const liveRecord = (): PoolRecord => pool.get(record.id)?.record ?? fallbackRecord
     const clientOptions: CreateRelayClientOptions = {
       getServerUrl: () => liveRecord().serverUrl,
       getToken: () => liveRecord().token,
+      getPairingEpoch: () => liveRecord().pairingEpoch,
       computeOwnFingerprints: options.computeOwnFingerprints,
       ...(fetchOverride !== undefined
         ? { fetchImpl: fetchOverride }
@@ -253,29 +273,45 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
     // relay serverId. A transient disconnect keeps the mount, whereas an
     // unmount (including identity replacement) retires its pairing for good.
     if (entry.virtual) {
-      if (info.supportsVerifiedHistoryWindow === true) entry.historyPairing ??= {}
+      const mountedServerId = entry.record.serverId ?? entry.record.id
+      let epochRotated = false
+      if (entry.virtualServerId !== undefined && entry.virtualServerId !== info.serverId) {
+        entry.record = { ...entry.record, pairingEpoch: generatePairingEpoch() }
+        delete entry.historyPairing
+        epochRotated = true
+      }
+      entry.virtualServerId = info.serverId
+      if (info.supportsVerifiedHistoryWindow === true) retainHistoryPairing(entry, mountedServerId)
       else delete entry.historyPairing
       entry.record = {
         ...entry.record,
         ...(info.deviceName !== undefined && info.deviceName !== '' ? { deviceName: info.deviceName } : {}),
       }
+      if (epochRotated) scheduleCredentialsChanged(entry)
       return
     }
     if (!/^[0-9a-f]{8}$/u.test(info.serverId) ||
       entry.client.lastHandshakeDigest !== relayCredentialsDigest(entry.record.serverUrl, entry.record.token)) return
-    entry.historyPairing ??= {}
-    delete entry.record.identityPending
+    const previousEpoch = entry.record.pairingEpoch
     const result = recordServerHandshake(stateFile, entry.record.id, {
       serverId: info.serverId,
       serverName: info.serverName,
       ...(info.deviceName !== undefined ? { deviceName: info.deviceName } : {}),
     })
-    entry.record = {
+    const pairingEpoch = result.pairingEpoch ?? previousEpoch
+    const epochRotated = pairingEpoch !== previousEpoch
+    const nextRecord: PoolRecord = {
       ...entry.record,
+      pairingEpoch,
       serverId: info.serverId,
       ...(info.serverName !== '' ? { serverName: info.serverName } : {}),
       ...(info.deviceName !== undefined ? { deviceName: info.deviceName } : {}),
     }
+    delete nextRecord.identityPending
+    entry.record = nextRecord
+    if (epochRotated) delete entry.historyPairing
+    retainHistoryPairing(entry, info.serverId)
+    if (epochRotated) scheduleCredentialsChanged(entry)
     for (const removedId of result.removedEntryIds) {
       const stale = pool.get(removedId)
       if (stale !== undefined) {
@@ -285,6 +321,25 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
       }
       options.onServerRemoved?.({ entryId: removedId, serverId: info.serverId, reason: 'dedupe' })
     }
+  }
+
+  /** Keep the opaque history-pairing identity stable while (serverId,
+   * pairingEpoch) hold, and replace it — never mutate in place — the moment
+   * either segment moves. */
+  const retainHistoryPairing = (entry: PoolEntry, serverId: string): void => {
+    const epoch = entry.record.pairingEpoch
+    const existing = entry.historyPairing
+    if (existing !== undefined && existing.serverId === serverId && existing.pairingEpoch === epoch) return
+    entry.historyPairing = { serverId, pairingEpoch: epoch }
+  }
+
+  /** A rotated epoch invalidates the client's admitted identity; a fresh
+   * handshake binds the new epoch without re-entering the online notify. */
+  const scheduleCredentialsChanged = (entry: PoolEntry): void => {
+    queueMicrotask(() => {
+      if (pool.get(entry.record.id) !== entry) return
+      entry.client.credentialsChanged()
+    })
   }
 
   const attach = (entry: PoolEntry): void => {
@@ -299,7 +354,8 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
     })
   }
 
-  const addEntry = (record: PairedServerRecord): void => {
+  const addEntry = (input: PairedServerRecord): void => {
+    const record = withPairingEpoch(input)
     const entry: PoolEntry = { record, client: createClientFor(record), unsubscribe: () => {} }
     attach(entry)
     pool.set(record.id, entry)
@@ -314,7 +370,7 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
       } catch {
       }
     }
-    for (const record of listPairedServers(stateFile)) addEntry(record)
+    for (const record of ensurePairedServerPairingEpochs(stateFile)) addEntry(record)
   }
 
   const detach = (entry: PoolEntry): void => {
@@ -359,6 +415,7 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
       if (!result.ok) return result
       const existing = pool.get(result.record.id)
       if (existing !== undefined) {
+        const nextRecord = withPairingEpoch(result.record)
         const replacing = existing.historyPairing !== undefined && existing.client.handshakeInfo?.supportsVerifiedHistoryWindow === true
         delete existing.historyPairing
         if (replacing) {
@@ -371,7 +428,7 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
             state: existing.client.state,
           })
         }
-        existing.record = result.record
+        existing.record = nextRecord
         delete existing.replacingPairing
         // The getters read the swapped record per request; this both cancels
         // a pending retry wait and dials the new credentials immediately.
@@ -415,12 +472,13 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
       if (existing !== undefined) {
         return entries().find((view) => view.entryId === input.entryId) as RelayPoolEntryView
       }
-      const record: PairedServerRecord = {
+      const record: PoolRecord = {
         id: input.entryId,
         serverUrl: `http://zr-peer-${input.serverId}.virtual`,
         token: 'peer-virtual',
         serverId: input.serverId,
         serverName: input.serverName,
+        pairingEpoch: generatePairingEpoch(),
         createdAt: Date.now(),
       }
       const entry: PoolEntry = {

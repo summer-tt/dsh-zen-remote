@@ -276,7 +276,8 @@ test('recordServerHandshake records the handshake and removes stale same-serverI
   const c = upsertPairedServer(file, { serverUrl: 'http://10.0.0.3:3088', token: 'tc' })
 
   const first = recordServerHandshake(file, a.record.id, { serverId: 'aaa11111', serverName: 'home', deviceName: 'desk' })
-  assert.deepEqual(first, { removedEntryIds: [] })
+  assert.deepEqual(first.removedEntryIds, [])
+  assert.match(first.pairingEpoch, /^[a-f0-9]{32}$/u)
   let list = listPairedServers(file)
   assert.equal(list.find((r) => r.id === a.record.id).serverId, 'aaa11111')
   assert.equal(list.find((r) => r.id === a.record.id).serverName, 'home')
@@ -285,7 +286,7 @@ test('recordServerHandshake records the handshake and removes stale same-serverI
   // Entry c now handshakes and reports the SAME serverId as entry a: the old
   // duplicate (a) is removed, the new one (c) is kept, b untouched.
   const second = recordServerHandshake(file, c.record.id, { serverId: 'aaa11111', serverName: 'home' })
-  assert.deepEqual(second, { removedEntryIds: [a.record.id] }, 'the stale same-server entry is reported as removed')
+  assert.deepEqual(second.removedEntryIds, [a.record.id], 'the stale same-server entry is reported as removed')
   list = listPairedServers(file)
   assert.equal(list.find((r) => r.id === a.record.id), undefined, 'the stale entry is gone from the file')
   assert.equal(list.length, 2)
@@ -295,6 +296,91 @@ test('recordServerHandshake records the handshake and removes stale same-serverI
   const unknown = recordServerHandshake(file, 'nonesuch', { serverId: 'bbb22222', serverName: 'x' })
   assert.deepEqual(unknown, { removedEntryIds: [] })
   assert.equal(listPairedServers(file).length, 2)
+})
+
+test('pairingEpoch: minted on first pairing, preserved across restart, rotated on re-pair/credential change and legacy adoption', (t) => {
+  const { upsertPairedServer, listPairedServers, ensurePairedServerPairingEpochs } = mod
+  const file = tempStateFile(t)
+  const first = upsertPairedServer(file, { serverUrl: 'http://10.0.0.1:3088', token: 't-first' })
+  assert.equal(first.ok, true)
+  assert.match(first.record.pairingEpoch, /^[a-f0-9]{32}$/u, 'first pairing mints a legal epoch')
+  assert.equal(listPairedServers(file)[0].pairingEpoch, first.record.pairingEpoch, 'the epoch persists')
+  const rawBefore = fs.readFileSync(file, 'utf8')
+  const ensured = ensurePairedServerPairingEpochs(file)
+  assert.equal(ensured.length, 1)
+  assert.equal(ensured[0].pairingEpoch, first.record.pairingEpoch, 'restart/ensure preserves a valid epoch')
+  assert.equal(fs.readFileSync(file, 'utf8'), rawBefore, 'no rewrite when every row already has a valid epoch')
+
+  // Credentials change on the same URL (fresh token) rotates the epoch in place.
+  const changed = upsertPairedServer(file, { serverUrl: 'http://10.0.0.1:3088/', token: 't-second' })
+  assert.equal(changed.ok, true)
+  assert.equal(changed.replaced, true)
+  assert.equal(changed.record.id, first.record.id)
+  assert.match(changed.record.pairingEpoch, /^[a-f0-9]{32}$/u)
+  assert.notEqual(changed.record.pairingEpoch, first.record.pairingEpoch, 'credential change rotates the epoch')
+  assert.equal(changed.record.identityPending, true)
+  assert.equal(listPairedServers(file)[0].pairingEpoch, changed.record.pairingEpoch)
+
+  // Explicit re-pair with the SAME token still starts a new generation.
+  const repair = upsertPairedServer(file, { serverUrl: 'http://10.0.0.1:3088', token: 't-second' })
+  assert.equal(repair.ok, true)
+  assert.notEqual(repair.record.pairingEpoch, changed.record.pairingEpoch, 're-pair rotates the epoch even with the same token')
+
+  // Legacy rows without a pairingEpoch, or carrying a malformed one, are adopted
+  // once; no old value survives as a usable epoch.
+  const legacyFile = tempStateFile(t, 'legacy.json')
+  fs.writeFileSync(legacyFile, JSON.stringify({
+    version: 1,
+    servers: [
+      { id: 'deadbeef', serverUrl: 'http://10.0.0.9:3088', token: 't-legacy', createdAt: 1 },
+      { id: 'cafebabe', serverUrl: 'http://10.0.0.7:3088', token: 't-bad', createdAt: 2, pairingEpoch: 'not-an-epoch' },
+    ],
+  }))
+  const adopted = ensurePairedServerPairingEpochs(legacyFile)
+  assert.equal(adopted.length, 2)
+  for (const row of adopted) assert.match(row.pairingEpoch, /^[a-f0-9]{32}$/u)
+  assert.notEqual(adopted[0].pairingEpoch, adopted[1].pairingEpoch)
+  const adoptedBefore = fs.readFileSync(legacyFile, 'utf8')
+  const adoptedAgain = ensurePairedServerPairingEpochs(legacyFile)
+  assert.deepEqual(adoptedAgain.map((r) => r.pairingEpoch), adopted.map((r) => r.pairingEpoch))
+  assert.equal(fs.readFileSync(legacyFile, 'utf8'), adoptedBefore, 'adoption persists and never mints again on restart')
+})
+
+test('recordServerHandshake: keeps epoch on stable identity, rotates on identity change and same-server dedupe, not twice on pending re-pair', (t) => {
+  const { upsertPairedServer, recordServerHandshake, listPairedServers } = mod
+  const file = tempStateFile(t)
+  const a = upsertPairedServer(file, { serverUrl: 'http://10.0.0.1:3088', token: 'ta' })
+  const epoch0 = a.record.pairingEpoch
+  const first = recordServerHandshake(file, a.record.id, { serverId: 'aaa11111', serverName: 'home' })
+  assert.equal(first.removedEntryIds.length, 0)
+  assert.equal(first.pairingEpoch, epoch0, 'first handshake binds the identity without rotating')
+  const stable = recordServerHandshake(file, a.record.id, { serverId: 'aaa11111', serverName: 'home' })
+  assert.equal(stable.pairingEpoch, epoch0, 'reconnect/handshake on the same identity keeps the epoch')
+
+  const changed = recordServerHandshake(file, a.record.id, { serverId: 'bbbb2222', serverName: 'moved' })
+  assert.match(changed.pairingEpoch, /^[a-f0-9]{32}$/u)
+  assert.notEqual(changed.pairingEpoch, epoch0, 'server identity change rotates the epoch')
+  assert.equal(listPairedServers(file).find((r) => r.id === a.record.id).pairingEpoch, changed.pairingEpoch)
+
+  // Re-pair rotates once; the pending handshake that follows must not mint again.
+  const rep = upsertPairedServer(file, { serverUrl: 'http://10.0.0.1:3088', token: 'ta-new' })
+  assert.equal(rep.record.identityPending, true)
+  const repEpoch = rep.record.pairingEpoch
+  assert.notEqual(repEpoch, changed.pairingEpoch)
+  const confirm = recordServerHandshake(file, a.record.id, { serverId: 'cccc3333', serverName: 'new-host' })
+  assert.equal(confirm.removedEntryIds.length, 0)
+  assert.equal(confirm.pairingEpoch, repEpoch, 'the pending handshake of a re-pair keeps the epoch minted by upsert')
+
+  // Same-server dedupe: earlier entry a is removed and survivor b gets a fresh epoch.
+  const b = upsertPairedServer(file, { serverUrl: 'http://10.0.0.2:3088', token: 'tb' })
+  const bEpoch = b.record.pairingEpoch
+  const dedupe = recordServerHandshake(file, b.record.id, { serverId: 'cccc3333', serverName: 'new-host' })
+  assert.deepEqual(dedupe.removedEntryIds, [a.record.id])
+  assert.notEqual(dedupe.pairingEpoch, bEpoch, 'same-server dedupe rotates the survivor epoch')
+  const rows = listPairedServers(file)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].id, b.record.id)
+  assert.equal(rows[0].pairingEpoch, dedupe.pairingEpoch)
 })
 
 test('a new pairing is not deduplicated by the old identity while it waits for its handshake', (t) => {
@@ -308,7 +394,7 @@ test('a new pairing is not deduplicated by the old identity while it waits for i
   assert.equal(pending.identityPending, true)
   assert.equal(pending.deviceId, undefined)
   const alias = upsertPairedServer(file, { serverUrl: 'http://10.0.0.2:3088', token: 'alias' })
-  assert.deepEqual(recordServerHandshake(file, alias.record.id, { serverId: 'aaaaaaaa', serverName: 'First' }), { removedEntryIds: [] })
+  assert.deepEqual(recordServerHandshake(file, alias.record.id, { serverId: 'aaaaaaaa', serverName: 'First' }).removedEntryIds, [])
   recordServerHandshake(file, first.record.id, { serverId: 'bbbbbbbb', serverName: 'Second' })
   const confirmed = listPairedServers(file).find(row => row.id === first.record.id)
   assert.equal(confirmed.serverId, 'bbbbbbbb')
@@ -374,7 +460,7 @@ test('every servers writer preserves serverId and sessions on disk (MS-phase1-fi
   expectIntact('upsertPairedServer (same-URL re-pair)')
 
   const handshaken = recordServerHandshake(file, added.record.id, { serverId: 'bbb22222', serverName: 'office' })
-  assert.deepEqual(handshaken, { removedEntryIds: [] })
+  assert.deepEqual(handshaken.removedEntryIds, [])
   expectIntact('recordServerHandshake')
 
   assert.equal(removePairedServer(file, seeded.id), true)

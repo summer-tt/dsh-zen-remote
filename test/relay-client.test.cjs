@@ -163,6 +163,7 @@ function makeClient(port, overrides = {}) {
     infoRefreshMs: overrides.infoRefreshMs ?? 0,
     ...(overrides.clock !== undefined ? { clock: overrides.clock } : {}),
     ...(overrides.computeOwnFingerprints !== undefined ? { computeOwnFingerprints: overrides.computeOwnFingerprints } : {}),
+    ...(overrides.getPairingEpoch !== undefined ? { getPairingEpoch: overrides.getPairingEpoch } : {}),
   })
   return { client, setUrl: (v) => { url = v }, setToken: (v) => { token = v } }
 }
@@ -393,6 +394,84 @@ test('T23a-fix: the recorded digest tracks exactly the credentials the handshake
     await client.connect()
     assert.notEqual(client.historyAdmissionIdentity, original, 'restoring credentials does not restore their old identity')
   } finally { await relay.stop() }
+})
+
+test('pairingEpoch: binds history admission identity and fails closed on rotation/malformed epochs (task-6)', async () => {
+  const relay = await startFakeRelay()
+  const epochA = 'a'.repeat(32)
+  const epochB = 'b'.repeat(32)
+  let epoch = epochA
+  const { client, setToken } = makeClient(relay.port, { getPairingEpoch: () => epoch })
+  try {
+    assert.equal(client.pairingEpoch, epochA)
+    await client.connect()
+    const first = client.historyAdmissionIdentity
+    assert.ok(first)
+    await client.connect()
+    assert.equal(client.historyAdmissionIdentity, first, 'same epoch and credentials keep the admission identity')
+    assert.equal(client.pairingEpoch, epochA)
+
+    // Credential change (same epoch) still rotates the admission identity.
+    setToken('tok-2')
+    await client.connect()
+    const afterToken = client.historyAdmissionIdentity
+    assert.ok(afterToken)
+    assert.notEqual(afterToken, first)
+
+    // Epoch rotation without a fresh handshake fails closed immediately.
+    epoch = epochB
+    assert.equal(client.pairingEpoch, epochB)
+    assert.equal(client.authenticatedCredentialsIdentity, undefined, 'handshake admitted under the old epoch is dead')
+    assert.equal(client.historyAdmissionIdentity, undefined)
+
+    // credentialsChanged notices the epoch-only move and runs a fresh handshake.
+    const handshakesBefore = relay.seen.filter((entry) => entry.url === HANDSHAKE).length
+    client.credentialsChanged()
+    await waitFor(() => client.state === 'online' && client.historyAdmissionIdentity !== undefined)
+    assert.equal(relay.seen.filter((entry) => entry.url === HANDSHAKE).length, handshakesBefore + 1)
+    const afterEpoch = client.historyAdmissionIdentity
+    assert.ok(afterEpoch)
+    assert.notEqual(afterEpoch, afterToken)
+
+    // A malformed epoch fails closed too, and never leaks the raw value.
+    epoch = 'not-a-pairing-epoch'
+    assert.equal(client.pairingEpoch, undefined)
+    assert.equal(client.authenticatedCredentialsIdentity, undefined)
+    assert.equal(client.historyAdmissionIdentity, undefined)
+    epoch = epochA
+    await client.connect()
+    assert.ok(client.historyAdmissionIdentity)
+    assert.notEqual(client.historyAdmissionIdentity, afterEpoch)
+  } finally { await relay.stop() }
+})
+
+test('pairingEpoch: an epoch change during an in-flight handshake fails closed without going online', async () => {
+  const relay = await startFakeRelay()
+  let epoch = 'c'.repeat(32)
+  let release = () => {}
+  relay.scenario.handshake = (req, res) => {
+    release = () => sendJson(res, 200, HANDSHAKE_OK()[1])
+    return undefined
+  }
+  const client = createRelayClient({
+    getServerUrl: () => `http://127.0.0.1:${relay.port}`,
+    getToken: () => 'tok-1',
+    getPairingEpoch: () => epoch,
+    infoRefreshMs: 0,
+  })
+  try {
+    const connecting = client.connect()
+    await waitFor(() => relay.seen.length === 1)
+    epoch = 'd'.repeat(32)
+    release()
+    await assert.rejects(connecting, { code: 'offline' })
+    assert.notEqual(client.state, 'online')
+    assert.equal(client.historyAdmissionIdentity, undefined)
+    assert.equal(client.pairingEpoch, epoch)
+  } finally {
+    client.stop()
+    await relay.stop()
+  }
 })
 
 test('invoke: the value rides out, the request carries bearer + json + the verbatim body', async () => {

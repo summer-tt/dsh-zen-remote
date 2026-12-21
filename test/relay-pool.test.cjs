@@ -20,10 +20,12 @@ const MODULE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'relay-pool.j
 
 let mod
 let relayCredentialsDigest
+let historyTypes
 test.before(async () => {
   mod = await import(MODULE_URL)
   const relayModule = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'relay-client.js')).href)
   relayCredentialsDigest = relayModule.relayCredentialsDigest
+  historyTypes = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'history-types.js')).href)
 })
 
 function tempStateFile(t) {
@@ -55,6 +57,7 @@ function makeFakeClientFactory(env) {
       deviceNameSyncing: false,
       stopped: false,
       credentialsChangedCalls: 0,
+      handshakePairingEpochs: [],
       deviceNames: [],
       listeners: new Set(),
       subscribe(listener) {
@@ -68,6 +71,7 @@ function makeFakeClientFactory(env) {
         if (this.stopped) throw new Error('stopped')
         const url = this.options.getServerUrl()
         const token = this.options.getToken()
+        this.handshakePairingEpochs.push(this.options.getPairingEpoch?.())
         const answer = env.get(`${url}|${token}`)
         if (answer === undefined) {
           this.state = 'offline'
@@ -81,6 +85,7 @@ function makeFakeClientFactory(env) {
           serverName: answer.serverName,
           dshVersion: 'test',
           fingerprints: {},
+          ...(answer.supportsVerifiedHistoryWindow === true ? { supportsVerifiedHistoryWindow: true } : {}),
         }
         this.lastHandshakeDigest = relayCredentialsDigest(url, token)
         this.state = 'online'
@@ -572,4 +577,227 @@ test('re-pair waits for current credentials before confirming the appearance ide
   assert.equal(confirmed.serverId, 'bbbbbbbb')
   assert.equal(confirmed.confirmedPairingId, 'new-device')
   assert.equal(confirmed.identityPending, undefined)
+})
+
+test('history namespace/page contract: namespace key round-trip and stale-epoch fail-closed lookups (task-6)', () => {
+  const {
+    HISTORY_PAGE_FORMAT_VERSION,
+    generatePairingEpoch,
+    isPairingEpoch,
+    historyNamespaceOf,
+    historyNamespaceKey,
+    parseHistoryNamespaceKey,
+    isHistoryNamespace,
+    matchHistoryNamespace,
+    isCurrentHistoryNamespace,
+    normalizeHistoryAddressSelector,
+    canonicalizeHistoryPageParams,
+    historyPageParamsKey,
+    normalizeHistoryPageRange,
+    historyPageLookupKey,
+    isSupportedHistoryPageFormatVersion,
+  } = historyTypes
+  assert.equal(HISTORY_PAGE_FORMAT_VERSION, 1)
+  assert.equal(isSupportedHistoryPageFormatVersion(1), true)
+  assert.equal(isSupportedHistoryPageFormatVersion(2), false)
+  const epoch = generatePairingEpoch()
+  assert.match(epoch, /^[a-f0-9]{32}$/u)
+  assert.equal(isPairingEpoch(epoch), true)
+  assert.equal(isPairingEpoch('A'.repeat(32)), false)
+
+  const ns = historyNamespaceOf('abcd1234', epoch)
+  assert.deepEqual(ns, { serverId: 'abcd1234', pairingEpoch: epoch })
+  assert.equal(historyNamespaceOf('abcd1234', 'bad'), undefined)
+  assert.equal(isHistoryNamespace(ns), true)
+  assert.equal(isHistoryNamespace({ serverId: 'abcd1234', pairingEpoch: 'bad' }), false)
+  const key = historyNamespaceKey(ns)
+  assert.match(key, /^v1-abcd1234-[a-f0-9]{32}$/u)
+  assert.deepEqual(parseHistoryNamespaceKey(key), ns)
+  assert.equal(parseHistoryNamespaceKey('v1-abcd1234-bad'), undefined)
+
+  const rotated = { serverId: 'abcd1234', pairingEpoch: generatePairingEpoch() }
+  assert.equal(matchHistoryNamespace(rotated, ns), undefined, 'old pairing epoch resolves to nothing')
+  assert.equal(matchHistoryNamespace(undefined, ns), undefined)
+  assert.deepEqual(matchHistoryNamespace(ns, { ...ns }), ns)
+  assert.equal(isCurrentHistoryNamespace(ns, rotated), false)
+  assert.equal(isCurrentHistoryNamespace(ns, ns), true)
+
+  const session = normalizeHistoryAddressSelector({ kind: 'session', sessionId: 'session-a' })
+  assert.equal(session.originalSessionId, 'session-a')
+  assert.equal(session.addressKey, 'session:session-a')
+  const sub = normalizeHistoryAddressSelector({ kind: 'subagent', parentSessionId: 'p1', childSessionId: 'c1', mode: 'explore' })
+  assert.equal(sub.originalSessionId, 'c1')
+  assert.equal(sub.addressKey, 'subagent:["p1","c1","explore"]')
+  assert.equal(normalizeHistoryAddressSelector({ kind: 'session', sessionId: '' }), undefined)
+  assert.equal(normalizeHistoryAddressSelector({ kind: 'subagent', parentSessionId: '', childSessionId: 'c1' }), undefined)
+
+  const params = canonicalizeHistoryPageParams({ beforeSeq: 5, maxMessages: 10, turnWindow: { minMessages: 2, minTurns: 1 } })
+  assert.deepEqual(params, { beforeSeq: 5, maxMessages: 10, minMessages: 2, minTurns: 1 })
+  assert.equal(canonicalizeHistoryPageParams({ beforeSeq: 5 }).beforeSeq, 5)
+  assert.equal(canonicalizeHistoryPageParams({ beforeSeq: -1 }), undefined)
+  assert.equal(canonicalizeHistoryPageParams({ maxMessages: 5, minMessages: 6 }), undefined)
+  assert.equal(historyPageParamsKey(params), historyPageParamsKey({ minTurns: 1, minMessages: 2, maxMessages: 10, beforeSeq: 5 }))
+  assert.equal(historyPageParamsKey({ beforeSeq: 5 }), '[5,null,null,null]')
+  assert.deepEqual(normalizeHistoryPageRange({ throughSeq: -1, startSeq: 0, endSeq: 3 }), { throughSeq: -1, startSeq: 0, endSeq: 3 })
+  assert.equal(normalizeHistoryPageRange({ throughSeq: -2 }), undefined)
+  assert.equal(normalizeHistoryPageRange({ startSeq: 4, endSeq: 3 }), undefined)
+
+  const identity = { originalSessionId: session.originalSessionId, addressKey: session.addressKey }
+  const lookup = historyPageLookupKey(ns, identity, params)
+  assert.equal(historyPageLookupKey({ ...ns }, identity, { ...params }), lookup)
+  assert.notEqual(historyPageLookupKey(rotated, identity, params), lookup, 'a rotated epoch addresses a different page key')
+})
+
+test('pairingEpoch: first pair mints it, restart preserves it, legacy rows are adopted once (task-6)', async (t) => {
+  const stateFile = tempStateFile(t)
+  const url = 'http://10.0.0.1:3088'
+  const env = new Map([[`${url}|tok-1`, { serverId: 'aaa11111', serverName: 'home' }]])
+  const { created, factory } = makeFakeClientFactory(env)
+  const pool = mod.createRelayPool(baseOptions(stateFile, { createClient: factory }))
+  const first = await pool.pair({ serverUrl: url, token: 'tok-1' })
+  assert.equal(first.ok, true)
+  assert.match(first.entry.pairingEpoch, /^[a-f0-9]{32}$/u)
+  await settle()
+  const entry = pool.entries()[0]
+  assert.equal(entry.pairingEpoch, first.entry.pairingEpoch)
+  assert.equal(entry.historyPairing.serverId, 'aaa11111')
+  assert.equal(entry.historyPairing.pairingEpoch, entry.pairingEpoch)
+  assert.equal(created[0].options.getPairingEpoch(), entry.pairingEpoch, 'the client reads the live epoch')
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).servers[0].pairingEpoch, entry.pairingEpoch)
+  pool.stop()
+
+  const restart = mod.createRelayPool(baseOptions(stateFile, { createClient: factory }))
+  await settle()
+  assert.equal(restart.entries().length, 1)
+  assert.equal(restart.entries()[0].pairingEpoch, entry.pairingEpoch, 'restart keeps the epoch')
+  restart.stop()
+
+  const legacyFile = tempStateFile(t)
+  fs.writeFileSync(legacyFile, JSON.stringify({
+    version: 1,
+    servers: [{ id: 'deadbeef', serverUrl: url, token: 'tok-1', createdAt: 1 }],
+  }))
+  const legacyPool = mod.createRelayPool(baseOptions(legacyFile, { createClient: factory }))
+  await settle()
+  const adopted = legacyPool.entries()[0]
+  assert.match(adopted.pairingEpoch, /^[a-f0-9]{32}$/u)
+  assert.equal(JSON.parse(fs.readFileSync(legacyFile, 'utf8')).servers[0].pairingEpoch, adopted.pairingEpoch)
+  legacyPool.stop()
+})
+
+test('pairingEpoch: re-pair and credential change rotate it and replace historyPairing (task-6)', async (t) => {
+  const stateFile = tempStateFile(t)
+  const url = 'http://10.0.0.1:3088'
+  const env = new Map([
+    [`${url}|tok-1`, { serverId: 'aaa11111', serverName: 'home' }],
+    [`${url}|tok-2`, { serverId: 'aaa11111', serverName: 'home' }],
+  ])
+  const { created, factory } = makeFakeClientFactory(env)
+  const pool = mod.createRelayPool(baseOptions(stateFile, { createClient: factory }))
+  const first = await pool.pair({ serverUrl: url, token: 'tok-1' })
+  await settle()
+  const epoch1 = pool.entries()[0].pairingEpoch
+  const pairing1 = pool.entries()[0].historyPairing
+  assert.ok(pairing1)
+
+  const repair = await pool.pair({ serverUrl: url, token: 'tok-2' })
+  assert.equal(repair.ok, true)
+  assert.equal(repair.replaced, true)
+  assert.notEqual(repair.entry.pairingEpoch, epoch1, 'credential change rotates immediately')
+  await settle()
+  const rotated = pool.entries()[0]
+  assert.equal(rotated.entryId, first.entry.entryId)
+  assert.equal(rotated.pairingEpoch, repair.entry.pairingEpoch)
+  assert.ok(rotated.historyPairing)
+  assert.notEqual(rotated.historyPairing, pairing1, 'historyPairing is replaced, never mutated in place')
+  assert.equal(rotated.historyPairing.serverId, 'aaa11111')
+  assert.equal(rotated.historyPairing.pairingEpoch, rotated.pairingEpoch)
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).servers[0].pairingEpoch, rotated.pairingEpoch)
+  assert.equal(created[0].options.getPairingEpoch(), rotated.pairingEpoch)
+  assert.equal(created.length, 1, 're-pair reuses the client')
+  assert.equal(created[0].credentialsChangedCalls, 1)
+  pool.stop()
+})
+
+test('pairingEpoch: server identity change rotates it and isolates the old history namespace (task-6)', async (t) => {
+  const stateFile = tempStateFile(t)
+  const url = 'http://10.0.0.1:3088'
+  const env = new Map([[`${url}|tok-1`, { serverId: 'aaaaaaaa', serverName: 'old' }]])
+  const { created, factory } = makeFakeClientFactory(env)
+  const pool = mod.createRelayPool(baseOptions(stateFile, { createClient: factory }))
+  const first = await pool.pair({ serverUrl: url, token: 'tok-1' })
+  await settle()
+  const before = pool.entries()[0]
+  assert.equal(before.serverId, 'aaaaaaaa')
+  const oldPairing = before.historyPairing
+  assert.ok(oldPairing)
+
+  env.set(`${url}|tok-1`, { serverId: 'bbbbbbbb', serverName: 'new' })
+  created[0].state = 'offline'
+  assert.equal(await pool.reconnect(first.entry.entryId), true)
+  await settle(12)
+  const after = pool.entries()[0]
+  assert.equal(after.serverId, 'bbbbbbbb')
+  assert.notEqual(after.pairingEpoch, before.pairingEpoch, 'identity change rotates the epoch')
+  assert.ok(after.historyPairing)
+  assert.notEqual(after.historyPairing, oldPairing)
+  assert.equal(after.historyPairing.serverId, 'bbbbbbbb')
+  assert.equal(after.historyPairing.pairingEpoch, after.pairingEpoch)
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).servers[0].pairingEpoch, after.pairingEpoch)
+  assert.equal(historyTypes.isCurrentHistoryNamespace(oldPairing, after.historyPairing), false, 'old epoch fails closed')
+  pool.stop()
+})
+
+test('pairingEpoch: same-server dedupe rotates the survivor epoch and removes the stale namespace (task-6)', async (t) => {
+  const stateFile = tempStateFile(t)
+  const env = new Map([
+    ['http://10.0.0.1:3088|tok-1', { serverId: 'aaa11111', serverName: 'home' }],
+    ['https://dsh.example.com|tok-2', { serverId: 'aaa11111', serverName: 'home' }],
+  ])
+  const { created, factory } = makeFakeClientFactory(env)
+  const removed = []
+  const pool = mod.createRelayPool(baseOptions(stateFile, {
+    createClient: factory,
+    onServerRemoved: (event) => removed.push(event),
+  }))
+  const first = await pool.pair({ serverUrl: 'http://10.0.0.1:3088', token: 'tok-1' })
+  await settle()
+  const moved = await pool.pair({ serverUrl: 'https://dsh.example.com', token: 'tok-2' })
+  assert.equal(moved.ok, true)
+  await settle(12)
+  const entries = pool.entries()
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].entryId, moved.entry.entryId)
+  assert.equal(entries[0].serverId, 'aaa11111')
+  assert.ok(created[1].handshakePairingEpochs.length >= 1)
+  assert.notEqual(entries[0].pairingEpoch, created[1].handshakePairingEpochs[0], 'dedupe rotates the survivor epoch')
+  assert.equal(entries[0].historyPairing.serverId, 'aaa11111')
+  assert.equal(entries[0].historyPairing.pairingEpoch, entries[0].pairingEpoch)
+  assert.deepEqual(removed, [{ entryId: first.entry.entryId, serverId: 'aaa11111', reason: 'dedupe' }])
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).servers[0].pairingEpoch, entries[0].pairingEpoch)
+  assert.equal(created[0].stopped, true)
+  pool.stop()
+})
+
+test('pairingEpoch: virtual mounts mint a fresh epoch per mount (task-6)', async (t) => {
+  const stateFile = tempStateFile(t)
+  const env = new Map([
+    ['http://zr-peer-aaa11111.virtual|peer-virtual', { serverId: 'bbbb1111', serverName: 'peer', supportsVerifiedHistoryWindow: true }],
+  ])
+  const { factory } = makeFakeClientFactory(env)
+  const pool = mod.createRelayPool(baseOptions(stateFile, { skipPersistedServers: true, createClient: factory }))
+  const mounted = pool.mountVirtual({ entryId: 'aaa11111', serverId: 'aaa11111', serverName: 'peer', fetchImpl: globalThis.fetch })
+  assert.match(mounted.pairingEpoch, /^[a-f0-9]{32}$/u)
+  await settle()
+  const first = pool.entries()[0]
+  assert.equal(first.historyPairing.serverId, 'aaa11111')
+  assert.equal(first.historyPairing.pairingEpoch, first.pairingEpoch)
+  assert.equal(pool.unmountVirtual('aaa11111'), true)
+  const remounted = pool.mountVirtual({ entryId: 'aaa11111', serverId: 'aaa11111', serverName: 'peer', fetchImpl: globalThis.fetch })
+  assert.notEqual(remounted.pairingEpoch, first.pairingEpoch, 'remount mints a new pairing epoch')
+  await settle()
+  const second = pool.entries()[0]
+  assert.notEqual(second.historyPairing, first.historyPairing)
+  assert.equal(second.historyPairing.pairingEpoch, second.pairingEpoch)
+  pool.stop()
 })

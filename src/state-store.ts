@@ -5,6 +5,7 @@ import { normalizeServerUrl } from './client-pairing.js'
 import { generatePeerIdentity, verifySelfCertifyingNodeId } from './peer/crypto.js'
 import type { TelemetryDailyCounters } from './telemetry/schema.js'
 import { isPlainObject } from './plain-object.js'
+import { generatePairingEpoch, isPairingEpoch } from './history-types.js'
 
 export const STATE_FILE_NAME = 'zen-remote-state.json'
 
@@ -44,6 +45,11 @@ export interface PairedServerRecord {
   serverName?: string
   deviceId?: string
   deviceName?: string
+  /** History cache generation for this pairing: minted with the first pair,
+   * preserved across restarts, and rotated on every re-pair/credential
+   * change, same-server dedupe and server identity change. Legacy rows may
+   * still lack it until {@link ensurePairedServerPairingEpochs} adopts them. */
+  pairingEpoch?: string
   /** When the pairing was first added (epoch ms) — decides the merged
    * sidebar order and the -1/-2 numbering of duplicate display names. */
   createdAt: number
@@ -552,6 +558,7 @@ function newPairedServerRecord(serverUrl: string, token: string, now?: number, d
     id: randomBytes(4).toString('hex'),
     serverUrl,
     token,
+    pairingEpoch: generatePairingEpoch(),
     createdAt: now ?? Date.now(),
     ...(deviceId !== undefined ? { deviceId } : {}),
     ...(deviceName !== undefined ? { deviceName } : {}),
@@ -571,6 +578,7 @@ function normalizeRecord(value: unknown): PairedServerRecord | undefined {
   if (typeof value.serverName === 'string' && value.serverName !== '') record.serverName = value.serverName
   if (typeof value.deviceId === 'string' && value.deviceId !== '') record.deviceId = value.deviceId
   if (typeof value.deviceName === 'string' && value.deviceName !== '') record.deviceName = value.deviceName
+  if (isPairingEpoch(value.pairingEpoch)) record.pairingEpoch = value.pairingEpoch
   return record
 }
 
@@ -587,6 +595,27 @@ export function listPairedServers(filePath: string): PairedServerRecord[] {
     if (record !== undefined) records.push(record)
   }
   return records
+}
+
+/**
+ * Guarantee every persisted paired record carries a legal `pairingEpoch`.
+ * Valid epochs are returned untouched (restart persistence); legacy or
+ * malformed rows mint a fresh epoch — any page namespace from before the
+ * migration is therefore unreachable, never adopted. Writes at most once,
+ * and writes nothing when every row is already current.
+ */
+export function ensurePairedServerPairingEpochs(filePath: string): PairedServerRecord[] {
+  const records = listPairedServers(filePath)
+  let changed = false
+  const next = records.map((record) => {
+    if (isPairingEpoch(record.pairingEpoch)) return record
+    changed = true
+    return { ...record, pairingEpoch: generatePairingEpoch() }
+  })
+  if (changed) {
+    writeStateFile(filePath, (current) => ({ ...current, version: 1, servers: next }))
+  }
+  return next
 }
 
 export type UpsertPairingResult =
@@ -616,10 +645,15 @@ export function upsertPairedServer(
   const records = listPairedServers(filePath)
   const existingIndex = records.findIndex((record) => record.serverUrl === normalized.url)
   if (existingIndex !== -1) {
+    const existing = records[existingIndex] as PairedServerRecord
     const updated: PairedServerRecord = {
-      ...records[existingIndex],
-      ...(records[existingIndex]?.token === token ? {} : { identityPending: true as const }),
+      ...existing,
+      ...(existing.token === token ? {} : { identityPending: true as const }),
       token,
+      // A re-pair (and any credential change that lands here) starts a new
+      // history generation, even when the gateway happened to hand back the
+      // same token shape.
+      pairingEpoch: generatePairingEpoch(),
       ...(deviceId !== undefined ? { deviceId } : {}),
       ...(deviceName !== undefined ? { deviceName } : {}),
     }
@@ -647,31 +681,44 @@ export function recordServerHandshake(
   filePath: string,
   entryId: string,
   handshake: { serverId: string; serverName: string; deviceName?: string },
-): { removedEntryIds: string[] } {
+): { removedEntryIds: string[]; pairingEpoch?: string } {
   if (!isLegalServerId(handshake.serverId)) return { removedEntryIds: [] }
   const records = listPairedServers(filePath)
-  if (!records.some((record) => record.id === entryId)) return { removedEntryIds: [] }
+  const target = records.find((record) => record.id === entryId)
+  if (target === undefined) return { removedEntryIds: [] }
   const removed: string[] = []
-  const nextServers: PairedServerRecord[] = []
+  const stale = new Set<string>()
   for (const record of records) {
-    if (record.id === entryId) {
-      delete record.identityPending
-      nextServers.push({
-        ...record,
-        serverId: handshake.serverId,
-        ...(typeof handshake.serverName === 'string' && handshake.serverName !== '' ? { serverName: handshake.serverName } : {}),
-        ...(typeof handshake.deviceName === 'string' && handshake.deviceName !== '' ? { deviceName: handshake.deviceName } : {}),
-      })
-      continue
-    }
+    if (record.id === entryId) continue
     if (record.identityPending !== true && record.serverId === handshake.serverId) {
       removed.push(record.id)
+      stale.add(record.id)
       continue
     }
-    nextServers.push(record)
+  }
+  const identityChanged = target.serverId !== undefined && target.serverId !== handshake.serverId
+  const identityPending = target.identityPending === true
+  // A re-pair already minted a fresh epoch via upsertPairedServer, so its
+  // pending handshake must not mint a second one. A confirmed identity
+  // change, a same-server dedupe merge, or a legacy row lacking an epoch all
+  // rotate; the old namespace then fails closed as a miss.
+  const rotate = !isPairingEpoch(target.pairingEpoch) || (identityChanged && !identityPending) || removed.length > 0
+  const pairingEpoch = rotate ? generatePairingEpoch() : target.pairingEpoch as string
+  const updated: PairedServerRecord = {
+    ...target,
+    serverId: handshake.serverId,
+    pairingEpoch,
+    ...(typeof handshake.serverName === 'string' && handshake.serverName !== '' ? { serverName: handshake.serverName } : {}),
+    ...(typeof handshake.deviceName === 'string' && handshake.deviceName !== '' ? { deviceName: handshake.deviceName } : {}),
+  }
+  delete updated.identityPending
+  const nextServers: PairedServerRecord[] = []
+  for (const record of records) {
+    if (record.id === entryId) nextServers.push(updated)
+    else if (!stale.has(record.id)) nextServers.push(record)
   }
   writeStateFile(filePath, (current) => ({ ...current, version: 1, servers: nextServers }))
-  return { removedEntryIds: removed }
+  return { removedEntryIds: removed, pairingEpoch }
 }
 
 export function removePairedServer(filePath: string, entryId: string): boolean {
