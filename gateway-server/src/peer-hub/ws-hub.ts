@@ -18,7 +18,8 @@
 // 落库、成功后才确认该批（PC-19：失败保留待写累计，不丢字节）。
 // 拓扑订阅（SSE）在成员变动、path-report、3s 速率跳动时重渲染快照推送。
 import { randomBytes } from 'node:crypto';
-import { authenticated, closing, diagnostic, eventLoopLag, heartbeat, socketId, trackSocket } from '../diagnostics.js';
+import { authenticated, closing, diagnostic, eventLoopLag, heartbeat, identify, socketId, trackSocket } from '../diagnostics.js';
+import type { DiagnosticResourceFields } from '../diagnostics.js';
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import { isIP } from 'node:net';
 import type { Duplex } from 'node:stream';
@@ -1413,6 +1414,7 @@ export class PeerWsHub {
       recommendedGatewayVersion,
       pathReports: new Map(),
     };
+    identify(ws, { nodeId, networkId });
 
     if ((member.status === 'authorized' || member.status === 'paused') && recommendedGatewayVersion !== null) {
       this.observedRecommendedGatewayVersion = maxSemver(
@@ -1565,7 +1567,15 @@ export class PeerWsHub {
     if (header.dstNodeId === conn.nodeId) return; // 自环不发
     const target = this.conns.get(conn.networkId)?.get(header.dstNodeId);
     if (target === undefined || target.ws.readyState !== target.ws.OPEN) {
-      diagnostic('warn', 'relay.route_unavailable', {}, conn.ws);
+      diagnostic('warn', 'relay.route_unavailable', {
+        ...(target !== undefined ? { target: target.ws } : {}),
+        targetNodeId: header.dstNodeId,
+        targetNetworkId: conn.networkId,
+        targetRole: 'primary',
+        targetState: target === undefined ? 'missing' : 'closed',
+        targetConnections: target === undefined ? 0 : 1,
+        ...(this.relayMeter?.diagnosticCounters() ?? {}),
+      }, conn.ws);
       return;
     }
     const quota = this.currentOwnerQuota(conn.networkId);
@@ -1575,13 +1585,19 @@ export class PeerWsHub {
       return;
     }
     if (isDataFrame && target.ws.bufferedAmount > this.maxTargetBufferedBytes) {
-      diagnostic('warn', 'relay.backpressure', { target: target.ws, bufferedBytes: target.ws.bufferedAmount }, conn.ws);
+      diagnostic('warn', 'relay.backpressure', {
+        target: target.ws, bufferedBytes: target.ws.bufferedAmount, bufferedLimitBytes: this.maxTargetBufferedBytes,
+        ...(this.relayMeter?.diagnosticCounters() ?? {}),
+      }, conn.ws);
       return;
     }
     if (!isDataFrame) {
       const maxControlBufferedBytes = Math.max(this.maxTargetBufferedBytes * 2, 1024 * 1024);
       if (target.ws.bufferedAmount > maxControlBufferedBytes) {
-        diagnostic('warn', 'relay.backpressure', { target: target.ws, bufferedBytes: target.ws.bufferedAmount }, conn.ws);
+        diagnostic('warn', 'relay.backpressure', {
+          target: target.ws, bufferedBytes: target.ws.bufferedAmount, bufferedLimitBytes: maxControlBufferedBytes,
+          ...(this.relayMeter?.diagnosticCounters() ?? {}),
+        }, conn.ws);
         return;
       }
     }
@@ -1604,15 +1620,21 @@ export class PeerWsHub {
         })) return;
       }
       this.recordMonthlyQuotaDrop(conn.networkId);
-      diagnostic('warn', 'relay.quota_exceeded', { target: target.ws }, conn.ws);
+      diagnostic('warn', 'relay.quota_exceeded', {
+        target: target.ws, ...(this.relayMeter?.diagnosticCounters() ?? {}),
+      }, conn.ws);
       return;
     }
     if (traffic.kind !== 'ok') {
-      diagnostic('warn', traffic.kind === 'rate' ? 'relay.rate_limited' : traffic.kind === 'quota' ? 'relay.quota_exceeded' : 'relay.meter_unavailable', { target: target.ws }, conn.ws);
+      diagnostic('warn', traffic.kind === 'rate' ? 'relay.rate_limited' : traffic.kind === 'quota' ? 'relay.quota_exceeded' : 'relay.meter_unavailable', {
+        target: target.ws, ...(this.relayMeter?.diagnosticCounters() ?? {}),
+      }, conn.ws);
       return;
     }
     target.ws.send(buf, { binary: true }, err => {
-      if (err) diagnostic('warn', 'relay.send_failed', { target: target.ws }, conn.ws);
+      if (err) diagnostic('warn', 'relay.send_failed', {
+        target: target.ws, ...(this.relayMeter?.diagnosticCounters() ?? {}),
+      }, conn.ws);
     });
     if (traffic.usedMeter) {
       return;
@@ -1868,10 +1890,21 @@ export class PeerWsHub {
       });
     if (changed) {
       for (const peerId of new Set([...conn.pathReports.keys(), ...next.keys()])) {
-        const path = next.get(peerId)?.path;
+        const previous = conn.pathReports.get(peerId);
+        const report = next.get(peerId);
+        const path = report?.path;
         const target = online?.get(peerId)?.ws;
-        if (path !== conn.pathReports.get(peerId)?.path) diagnostic('info', 'relay.path_changed',
-          { path: path ?? 'removed', ...(target ? { target } : {}) }, conn.ws);
+        if (path !== previous?.path) {
+          diagnostic('info', 'relay.path_changed', {
+            path: path ?? 'removed',
+            previousPath: previous?.path ?? 'none',
+            ...(target
+              ? { target }
+              : { targetNodeId: peerId, targetNetworkId: conn.networkId, targetRole: 'primary' }),
+            ...(report !== undefined && report.rttMs !== null ? { rttMs: report.rttMs } : {}),
+            ...(previous !== undefined && previous.rttMs !== null ? { previousRttMs: previous.rttMs } : {}),
+          }, conn.ws);
+        }
       }
     }
     conn.pathReports = next;
@@ -2757,6 +2790,28 @@ export class PeerWsHub {
 
   diagnosticTiming(): { pingIntervalMs: number; pongTimeoutMs: number; graceMs: number } {
     return { pingIntervalMs: this.pingIntervalMs, pongTimeoutMs: this.pongTimeoutMs, graceMs: this.reconnectGraceMs };
+  }
+
+  /** Bounded live-state counters for event-loop and health diagnostics; no identifiers or payloads. */
+  diagnosticResources(): DiagnosticResourceFields {
+    let onlinePeers = 0;
+    for (const net of this.conns.values()) onlinePeers += net.size;
+    let pendingRelayBytes = 0;
+    for (const bytes of this.pendingRelayBytesByOwner.values()) pendingRelayBytes += bytes;
+    return {
+      onlinePeers,
+      routedNetworks: this.conns.size,
+      hangingConnections: this.hanging.size,
+      pausedConnections: this.pausedConns.size,
+      reconnectingPeers: this.reconnecting.size,
+      preAuthConnections: this.preAuthSockets.size,
+      inFlightAuthentications: this.inFlightAuthGlobal,
+      pendingRelayBytes,
+      pendingRelayOwners: this.pendingRelayBytesByOwner.size,
+      pendingNatObservations: this.pendingNat.size,
+      monthlyQuotaDrops: this.getMonthlyQuotaDroppedCount(),
+      ...(this.relayMeter?.diagnosticCounters() ?? {}),
+    };
   }
 
   /** 在线设备数（authorized 连接），供网络视图与管理员用户列表 */

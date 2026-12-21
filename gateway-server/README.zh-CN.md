@@ -4,7 +4,9 @@
 
 ## 连接诊断
 
-主网关和独立中继的 stdout 由服务管理器收集和轮转。筛选 `component=zen-gateway` 的 JSON 记录，时间统一采用 UTC，节点和网络标识只保留哈希摘要。用 `connectionId` 对照插件日志，通过 `previousConnectionId` 追踪连接替换和宽限期内的恢复。转发异常时可查看 `targetConnectionId`。`gateway.suppressed` 汇总限频省略的记录数。握手帧中的可选字段 `diagnosticConnectionId` 是 UUIDv4，仅供日志关联。
+主网关和独立中继的 stdout 由服务管理器收集和轮转。筛选 `component=zen-gateway` 的 JSON 记录，时间统一采用 UTC，节点和网络标识只保留哈希摘要。连接记录带 `role` 和 `connectionId`，认证后另带哈希后的 `nodeId` 与 `networkId`；关联连接另带 `previousConnectionId`/`previousNodeId`/`previousNetworkId`/`previousRole` 与 `targetConnectionId`/`targetNodeId`/`targetNetworkId`/`targetRole`。用 `connectionId` 对照插件日志，通过 `previousConnectionId` 追踪连接替换和宽限期内的恢复，转发异常时可查看 `targetConnectionId`。
+
+`relay.path_changed` 记录新路径 `path`（或 `removed`）与切换前 `previousPath`（或 `none`），并可选带 `rttMs`/`previousRttMs`。`relay.route_unavailable` 标明目标 peer 与 `targetState`（`missing`、`closed`、`expired` 或 `unauthorized`）以及 `targetConnections`；转发失败和背压事件还会附带受限的队列计数，例如 `bufferedBytes`、`bufferedLimitBytes`、`deferredFrames`、`deferredBytes`、`deferredQueues`、`relayLeases`、`relayLeaseLoads`、`relayLeaseWriteFailures`。`gateway.event_loop_lag`（及 debug 级 `gateway.health`）附带活跃资源摘要：按角色划分的连接数、`authenticatedPeers`、`activeNetworks`、`socketBufferedBytes`、`maxSocketBufferedBytes`、`rssBytes`、`heapUsedBytes`、主网关连接池计数（`onlinePeers`、`hangingConnections`、`pausedConnections`、`reconnectingPeers`、`preAuthConnections`、`inFlightAuthentications`）以及中继队列和记账计数。`gateway.suppressed` 汇总限频省略的记录数。握手帧中的可选字段 `diagnosticConnectionId` 是 UUIDv4，仅供日志关联。所有字段都经过白名单投影，不会记录 token、URL 凭据、消息正文、会话内容或原始标识。
 
 启动时可设置 `ZEN_GATEWAY_LOG_LEVEL`，支持 `off`、`error`、`warn`、`info`（默认）、`debug`。使用 `info` 时还可将 `ZEN_GATEWAY_DEBUG_FILE` 设为私有目录中标记文件的绝对路径。用 `touch` 创建或更新标记后，从修改时间起开启 30 分钟心跳和健康详情。网关每秒检查一次，移除标记可提前结束。
 

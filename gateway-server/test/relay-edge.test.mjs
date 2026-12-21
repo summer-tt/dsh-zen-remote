@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { rmSync } from 'node:fs';
 import path from 'node:path';
@@ -13,7 +13,7 @@ import { RelayUsageMeter } from '../dist/peer-hub/relay-usage-meter.js';
 import { createGatewayApiServer } from '../dist/server.js';
 import { SqliteStore } from '../dist/store/sqlite-store.js';
 import { currentUtcYearMonth } from '../dist/store/types.js';
-import { makeTmpDir, TENANT_HASH } from './helpers/fixtures.mjs';
+import { makeTmpDir, TENANT_HASH, waitFor } from './helpers/fixtures.mjs';
 
 const pluginLib = process.env.ZR_TEST_PLUGIN_LIB === undefined
   ? new URL('../../lib/', import.meta.url)
@@ -38,6 +38,10 @@ async function setup(t, name) {
 
 test('relay performs device-key authentication, forwards traffic and settles durable usage', { timeout: 8000 }, async (t) => {
   const { dir, store, owner, network } = await setup(t, 'edge-forward');
+  const rows = [];
+  t.mock.method(console, 'log', line => {
+    if (typeof line === 'string' && line.startsWith('{')) rows.push(JSON.parse(line));
+  });
   const dataRequested = Promise.withResolvers();
   const dataGranted = Promise.withResolvers();
   const reserve = store.reserveRelayLease.bind(store);
@@ -110,6 +114,38 @@ test('relay performs device-key authentication, forwards traffic and settles dur
   assert.equal(txReady.type, 'ready');
   assert.equal(txReady.diagnosticConnectionId, ids.get(tx));
   assert.notEqual(ids.get(tx), ids.get(rx));
+  const unknown = Buffer.alloc(64);
+  unknown.writeUInt16BE(0x5a52, 0);
+  unknown[2] = 1;
+  unknown[3] = 3;
+  unknown.write(a.nodeId, 4, 'hex');
+  unknown.write('deadbeef', 8, 'hex');
+  tx.send(unknown);
+  await waitFor(() => rows.some(row => row.event === 'relay.route_unavailable'), 'edge route unavailable');
+  const miss = rows.find(row => row.event === 'relay.route_unavailable');
+  const hashed = (value) => createHash('sha256').update(value).digest('hex').slice(0, 16);
+  assert.equal(miss.role, 'edge');
+  assert.equal(miss.connectionId, txReady.diagnosticConnectionId);
+  assert.equal(miss.nodeId, hashed(a.nodeId));
+  assert.equal(miss.networkId, hashed(network.id));
+  assert.equal(miss.targetNodeId, hashed('deadbeef'));
+  assert.equal(miss.targetNetworkId, hashed(network.id));
+  assert.equal(miss.targetRole, 'edge');
+  assert.equal(miss.targetState, 'missing');
+  assert.equal(miss.targetConnections, 0);
+  assert.equal(miss.deferredFrames, 0);
+  assert.equal(miss.deferredBytes, 0);
+  assert.equal(miss.deferredQueues, 0);
+  assert.ok(!JSON.stringify(rows).includes(network.id));
+  assert.ok(!JSON.stringify(rows).includes(a.nodeId));
+  assert.ok(!JSON.stringify(rows).includes(b.nodeId));
+  const resources = edge.diagnosticResources();
+  assert.equal(resources.relaySockets, 2);
+  assert.equal(resources.relayReceiverNetworks, 1);
+  assert.equal(resources.relayReceiverSockets, 1);
+  assert.equal(resources.pendingRelayAuth, 0);
+  assert.equal(resources.deferredFrames, 0);
+  assert.equal(resources.deferredBytes, 0);
   const frame = Buffer.alloc(64);
   frame.writeUInt16BE(0x5a52);
   frame[2] = 1;
@@ -179,6 +215,42 @@ test('usage journal replays a committed batch whose acknowledgement was lost', {
   assert.deepEqual(await store.getRelayLedgerTotals(owner.id, currentUtcYearMonth()), {
     dataBytes: 125, controlBytes: 44, reservedBytes: 0,
   });
+});
+
+test('relay usage meter exposes deferred queue and lease counters for diagnostics', async () => {
+  const release = Promise.withResolvers();
+  const meter = new RelayUsageMeter(':memory:', 'edge-a', {
+    reserve: async (input) => {
+      await release.promise;
+      return { ...input, bytes: input.bytes, expiresAt: Date.now() + 30_000 };
+    },
+    settle: async (batch) => batch,
+  });
+  try {
+    meter.prepareNetwork('network', false);
+    const initial = meter.diagnosticCounters();
+    assert.equal(initial.relayLeaseLoads, 1);
+    let resumed = 0;
+    assert.equal(meter.deferFrame('network', 100, false, () => { resumed += 1; }), true);
+    assert.equal(meter.deferFrame('network', 50, false, () => { resumed += 1; }), true);
+    const queued = meter.diagnosticCounters();
+    assert.equal(queued.deferredFrames, 2);
+    assert.equal(queued.deferredBytes, 150);
+    assert.equal(queued.deferredQueues, 1);
+    assert.equal(queued.relayLeases, 0);
+    release.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const settled = meter.diagnosticCounters();
+    assert.equal(settled.deferredFrames, 0);
+    assert.equal(settled.deferredBytes, 0);
+    assert.equal(settled.deferredQueues, 0);
+    assert.equal(settled.relayLeaseLoads, 0);
+    assert.equal(settled.relayLeases, 1);
+    assert.equal(settled.relayLeaseWriteFailures, 0);
+    assert.equal(resumed, 2);
+  } finally {
+    await meter.close();
+  }
 });
 
 for (const scenario of [

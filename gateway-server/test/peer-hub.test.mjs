@@ -610,8 +610,14 @@ test('control reconnect preserves authenticated runtime only within grace; pause
   await wsSilence(wsB);
   const same = await reconnect(runtimeA);
   assert.notEqual(same.welcome.diagnosticConnectionId, welcomeA.diagnosticConnectionId);
-  assert.ok(rows.some(row => row.event === 'peer.reconnect_grace_recovered' &&
-    row.connectionId === same.welcome.diagnosticConnectionId && row.previousConnectionId === welcomeA.diagnosticConnectionId));
+  const recovered = rows.find(row => row.event === 'peer.reconnect_grace_recovered' &&
+    row.connectionId === same.welcome.diagnosticConnectionId && row.previousConnectionId === welcomeA.diagnosticConnectionId);
+  assert.ok(recovered);
+  assert.match(recovered.nodeId, /^[0-9a-f]{16}$/);
+  assert.equal(recovered.previousNodeId, recovered.nodeId);
+  assert.equal(recovered.previousNetworkId, recovered.networkId);
+  assert.equal(recovered.role, 'primary');
+  assert.equal(recovered.previousRole, 'primary');
   assert.equal(same.welcome.continuityId, welcomeA.continuityId);
   assert.notEqual(same.welcome.connSeq, welcomeA.connSeq);
   assert.equal((await wsJson(wsB)).type, 'peer-joined');
@@ -654,6 +660,105 @@ test('control reconnect preserves authenticated runtime only within grace; pause
   assert.deepEqual(await wsJson(legacy.wsB, { timeoutMs: 500 }), {
     type: 'peer-left', nodeId: legacy.a.nodeId, reason: 'offline',
   });
+});
+
+test('diagnostic rows correlate peer identity, path transitions and unavailable route target', async (t) => {
+  const rows = diagnostics(t);
+  const gw = await startGateway();
+  try {
+    const { net, a, b, wsA, wsB } = await setupPair(gw);
+    const hashed = (value) => crypto.createHash('sha256').update(value).digest('hex').slice(0, 16);
+    wsSendJson(wsA, { type: 'path-report', peers: [{ peerNodeId: b.nodeId, path: 'relay', rttMs: 25 }] });
+    await waitFor(() => rows.filter((row) => row.event === 'relay.path_changed').length >= 1, 'path relay');
+    wsSendJson(wsA, { type: 'path-report', peers: [{ peerNodeId: b.nodeId, path: 'p2p', rttMs: 10 }] });
+    await waitFor(() => rows.filter((row) => row.event === 'relay.path_changed').length >= 2, 'path p2p');
+    wsSendJson(wsA, { type: 'path-report', peers: [] });
+    await waitFor(() => rows.filter((row) => row.event === 'relay.path_changed').length >= 3, 'path removed');
+    const changes = rows.filter((row) => row.event === 'relay.path_changed');
+    const [first, second, third] = changes;
+    assert.equal(first.path, 'relay');
+    assert.equal(first.previousPath, 'none');
+    assert.equal(first.rttMs, 25);
+    assert.equal(first.role, 'primary');
+    assert.equal(first.nodeId, hashed(a.nodeId));
+    assert.equal(first.networkId, hashed(net.id));
+    assert.equal(first.targetNodeId, hashed(b.nodeId));
+    assert.equal(first.targetNetworkId, hashed(net.id));
+    assert.equal(first.targetRole, 'primary');
+    assert.match(first.targetConnectionId, /^[a-f0-9-]{36}$/);
+    assert.equal(second.path, 'p2p');
+    assert.equal(second.previousPath, 'relay');
+    assert.equal(second.rttMs, 10);
+    assert.equal(second.previousRttMs, 25);
+    assert.equal(third.path, 'removed');
+    assert.equal(third.previousPath, 'p2p');
+    assert.equal(third.previousRttMs, 10);
+    assert.equal(third.rttMs, undefined);
+    assert.equal(third.targetNodeId, hashed(b.nodeId));
+
+    wsA.send(frame({ src: a.nodeId, dst: 'deadbeef', type: 3, totalBytes: 64 }));
+    await waitFor(() => rows.some((row) => row.event === 'relay.route_unavailable'), 'route unavailable');
+    const miss = rows.find((row) => row.event === 'relay.route_unavailable');
+    assert.equal(miss.role, 'primary');
+    assert.equal(miss.connectionId, first.connectionId);
+    assert.equal(miss.nodeId, hashed(a.nodeId));
+    assert.equal(miss.networkId, hashed(net.id));
+    assert.equal(miss.targetNodeId, hashed('deadbeef'));
+    assert.equal(miss.targetNetworkId, hashed(net.id));
+    assert.equal(miss.targetRole, 'primary');
+    assert.equal(miss.targetState, 'missing');
+    assert.equal(miss.targetConnections, 0);
+    assert.ok(!JSON.stringify(rows).includes(net.id));
+    assert.ok(!JSON.stringify(rows).includes(a.nodeId));
+    assert.ok(!JSON.stringify(rows).includes(b.nodeId));
+
+    const resources = gw.hub.diagnosticResources();
+    assert.equal(resources.onlinePeers, 2);
+    assert.equal(resources.routedNetworks, 1);
+    assert.equal(resources.hangingConnections, 0);
+    assert.equal(resources.pausedConnections, 0);
+    assert.equal(resources.reconnectingPeers, 0);
+    assert.equal(resources.preAuthConnections, 0);
+    assert.equal(resources.inFlightAuthentications, 0);
+    assert.equal(resources.pendingRelayBytes, 0);
+    assert.equal(resources.pendingRelayOwners, 0);
+    assert.equal(resources.pendingNatObservations, 0);
+    assert.equal(resources.monthlyQuotaDrops, 0);
+    wsA.close();
+    wsB.close();
+  } finally {
+    await gw.close();
+  }
+});
+
+test('relay backpressure diagnostics include target identity and buffered limit', async (t) => {
+  const rows = diagnostics(t);
+  const gw = await startGateway({ maxTargetBufferedBytes: 128 });
+  try {
+    const { net, a, b, wsA, wsB, welcomeB } = await setupPair(gw);
+    const hashed = (value) => crypto.createHash('sha256').update(value).digest('hex').slice(0, 16);
+    const targetConn = gw.hub.conns.get(net.id).get(b.nodeId);
+    Object.defineProperty(targetConn.ws, 'bufferedAmount', { configurable: true, get: () => 512 });
+    wsA.send(frame({ src: a.nodeId, dst: b.nodeId, type: 3, totalBytes: 64 }));
+    await waitFor(() => rows.some((row) => row.event === 'relay.backpressure'), 'backpressure');
+    const bp = rows.find((row) => row.event === 'relay.backpressure');
+    assert.equal(bp.bufferedBytes, 512);
+    assert.equal(bp.bufferedLimitBytes, 128);
+    assert.equal(bp.role, 'primary');
+    assert.equal(bp.nodeId, hashed(a.nodeId));
+    assert.equal(bp.networkId, hashed(net.id));
+    assert.equal(bp.targetNodeId, hashed(b.nodeId));
+    assert.equal(bp.targetNetworkId, hashed(net.id));
+    assert.equal(bp.targetRole, 'primary');
+    assert.equal(bp.targetConnectionId, welcomeB.diagnosticConnectionId);
+    assert.ok(!JSON.stringify(rows).includes(net.id));
+    assert.ok(!JSON.stringify(rows).includes(a.nodeId));
+    assert.ok(!JSON.stringify(rows).includes(b.nodeId));
+    wsA.close();
+    wsB.close();
+  } finally {
+    await gw.close();
+  }
 });
 
 describe('PeerRateLimiter（令牌桶 + 滑窗）', () => {

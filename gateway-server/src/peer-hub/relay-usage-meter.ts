@@ -42,6 +42,7 @@ export class RelayUsageMeter {
   #consecutiveFailures = 0;
   #lastError: string | null = null;
   #deferredBytes = 0;
+  #deferredFrames = 0;
 
   constructor(
     path: string,
@@ -133,6 +134,25 @@ export class RelayUsageMeter {
     };
   }
 
+  /** O(1) queue and lease counters for diagnostics; contains no identifiers or payloads. */
+  diagnosticCounters(): {
+    deferredFrames: number;
+    deferredBytes: number;
+    deferredQueues: number;
+    relayLeases: number;
+    relayLeaseLoads: number;
+    relayLeaseWriteFailures: number;
+  } {
+    return {
+      deferredFrames: this.#deferredFrames,
+      deferredBytes: this.#deferredBytes,
+      deferredQueues: this.#deferred.size,
+      relayLeases: this.#leases.size,
+      relayLeaseLoads: this.#loading.size,
+      relayLeaseWriteFailures: this.#consecutiveFailures,
+    };
+  }
+
   deferFrame(networkId: string, bytes: number, isData: boolean, retry: () => void): boolean {
     const key = slot(networkId, isData);
     const loading = this.#loading.get(key);
@@ -145,6 +165,7 @@ export class RelayUsageMeter {
         this.#deferred.delete(key);
         clearTimeout(waiting.timer);
         this.#deferredBytes -= waiting.bytes;
+        this.#deferredFrames = Math.max(0, this.#deferredFrames - waiting.retry.length);
         if (ready && !this.#stop && this.#leases.has(key)) {
           for (const resume of waiting.retry) resume();
         }
@@ -159,6 +180,7 @@ export class RelayUsageMeter {
     queue.bytes += bytes;
     queue.retry.push(retry);
     this.#deferredBytes += bytes;
+    this.#deferredFrames += 1;
     return true;
   }
 

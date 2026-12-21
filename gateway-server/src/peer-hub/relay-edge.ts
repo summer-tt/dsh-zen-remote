@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { authenticated, closing, diagnostic, trackSocket } from '../diagnostics.js';
+import type { DiagnosticResourceFields } from '../diagnostics.js';
 import type { KeyObject } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
@@ -168,22 +169,49 @@ export async function startRelayEdge(options: RelayEdgeOptions) {
     conn.lastActivity = now();
     const choices = receivers.get(scopeKey(conn.claims.networkId, header.dstNodeId));
     let dst: EdgeSocket | undefined;
-    for (const candidate of choices?.values() ?? []) {
-      if (candidate.ws.readyState !== WebSocket.OPEN || candidate.expiresAt <= now() || !allowed(candidate.claims)) continue;
-      if (dst === undefined || candidate.claims.generation > dst.claims.generation) dst = candidate;
+    let candidate: EdgeSocket | undefined;
+    let targetState: 'missing' | 'closed' | 'expired' | 'unauthorized' = 'missing';
+    for (const option of choices?.values() ?? []) {
+      candidate ??= option;
+      if (option.ws.readyState !== WebSocket.OPEN) {
+        targetState = 'closed';
+        continue;
+      }
+      if (option.expiresAt <= now()) {
+        targetState = 'expired';
+        continue;
+      }
+      if (!allowed(option.claims)) {
+        targetState = 'unauthorized';
+        continue;
+      }
+      if (dst === undefined || option.claims.generation > dst.claims.generation) dst = option;
     }
     if (dst === undefined) {
       if (conn.lastActivity - (conn.misses.get(header.dstNodeId) ?? -Infinity) >= 400) {
         if (conn.misses.size >= 64) conn.misses.clear();
         conn.misses.set(header.dstNodeId, conn.lastActivity);
-        diagnostic('warn', 'relay.route_unavailable', {}, conn.ws);
+        const targetConnections = choices?.size ?? 0;
+        diagnostic('warn', 'relay.route_unavailable', {
+          ...(candidate !== undefined ? { target: candidate.ws } : {}),
+          targetNodeId: header.dstNodeId,
+          targetNetworkId: conn.claims.networkId,
+          targetRole: 'edge',
+          targetState: targetConnections === 0 ? 'missing' : targetState,
+          targetConnections,
+          ...meter.diagnosticCounters(),
+        }, conn.ws);
         json(conn.ws, { type: 'relay-miss', nodeId: header.dstNodeId });
       }
       return;
     }
     if (expected !== undefined && dst !== expected) return;
     if (dst.ws.bufferedAmount > (isData ? MAX_BUFFERED : MAX_BUFFERED * 2)) {
-      diagnostic('warn', 'relay.backpressure', { target: dst.ws, bufferedBytes: dst.ws.bufferedAmount }, conn.ws);
+      diagnostic('warn', 'relay.backpressure', {
+        target: dst.ws, bufferedBytes: dst.ws.bufferedAmount,
+        bufferedLimitBytes: isData ? MAX_BUFFERED : MAX_BUFFERED * 2,
+        ...meter.diagnosticCounters(),
+      }, conn.ws);
       return;
     }
     const rate = rates[conn.claims.networkId] ?? 0;
@@ -194,21 +222,29 @@ export async function startRelayEdge(options: RelayEdgeOptions) {
         const target = dst;
         if (expected === undefined && meter.deferFrame(conn.claims.networkId, frame.length, isData,
           () => forward(conn, frame, target))) return;
-        diagnostic('warn', 'relay.quota_exceeded', { target: dst.ws }, conn.ws);
+        diagnostic('warn', 'relay.quota_exceeded', {
+          target: dst.ws, ...meter.diagnosticCounters(),
+        }, conn.ws);
         return;
       }
       if (isData ? !limiter.tryRelay(scope, frame.length, rate, true)
         : !limiter.tryRelayControl(scope, frame.length, 64 * 1024)) {
-        diagnostic('warn', 'relay.rate_limited', { target: dst.ws }, conn.ws);
+        diagnostic('warn', 'relay.rate_limited', {
+          target: dst.ws, ...meter.diagnosticCounters(),
+        }, conn.ws);
         return;
       }
       charge();
       const target = dst.ws;
       target.send(frame, { binary: true }, err => {
-        if (err) diagnostic('warn', 'relay.send_failed', { target }, conn.ws);
+        if (err) diagnostic('warn', 'relay.send_failed', {
+          target, ...meter.diagnosticCounters(),
+        }, conn.ws);
       });
     } catch {
-      diagnostic('warn', 'relay.send_failed', { target: dst.ws }, conn.ws);
+      diagnostic('warn', 'relay.send_failed', {
+        target: dst.ws, ...meter.diagnosticCounters(),
+      }, conn.ws);
       options.onError?.('relay forwarding or usage journal failed');
     }
   };
@@ -318,6 +354,18 @@ export async function startRelayEdge(options: RelayEdgeOptions) {
   return {
     server,
     refresh,
+    /** Bounded live-state counters for event-loop and health diagnostics; no identifiers or payloads. */
+    diagnosticResources(): DiagnosticResourceFields {
+      let relayReceiverSockets = 0;
+      for (const local of receivers.values()) relayReceiverSockets += local.size;
+      return {
+        relaySockets: sockets.size,
+        relayReceiverNetworks: receivers.size,
+        relayReceiverSockets,
+        pendingRelayAuth: pending,
+        ...meter.diagnosticCounters(),
+      };
+    },
     async drain(): Promise<void> {
       draining = true;
       await heartbeat;
