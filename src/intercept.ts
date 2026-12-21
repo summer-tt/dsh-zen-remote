@@ -6263,8 +6263,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         if (emitted || identity === undefined || attempt >= 3 || !(error instanceof RelayError)
           || error.status !== 429 || error.code !== 'too-many-streams') throw error
         const stillAdmitted = (): boolean => installed && client.state === 'online'
-          && relayIdentityOf(client)?.serverId === serverId && client.historyAdmissionIdentity === identity
-          && (pool === undefined || pool.getByServerId(serverId)?.client === client)
+          && client.historyAdmissionIdentity === identity
+          && (pool === undefined
+            ? relayIdentityOf(client)?.serverId === serverId
+            : pool.getByServerId(serverId)?.client === client)
         if (!stillAdmitted()) throw error
         const changed = new AbortController()
         const unsubscribe = client.subscribe(() => { if (!stillAdmitted()) changed.abort() })

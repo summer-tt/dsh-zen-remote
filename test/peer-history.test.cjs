@@ -13,6 +13,7 @@ const { createRelayHandler } = require('../lib/relay-server.js')
 const { createRelayPool } = require('../lib/relay-pool.js')
 const { createShareStore } = require('../lib/share-store.js')
 const { installIntercept } = require('../lib/intercept.js')
+const { RelayError } = require('../lib/relay-client.js')
 const { toVirtual } = require('../lib/virtual-id.js')
 const { SECRET, FOLLOW_ARGS, makeEventsGate, makeLocalGate, LocalEventsGateway, collectFrames, waitFor, fakeClock } = require('./helpers/relay-e2e-harness.cjs')
 
@@ -275,6 +276,38 @@ test('virtual peer publishes an owner-bound v4 route, verifies follow/page and r
   assert.equal(await desktopRead(), undefined)
   assert.equal(env.reads.length, 4)
   assert.equal((await page({ ...request, historyRouteEpoch: fresh.routeEpoch })).value.historyVersion, version)
+})
+
+test('virtual peer retries history admission when nodeId differs from relay handshake serverId', async t => {
+  const clock = fakeClock()
+  const env = await peerHistory(t, { clock })
+  assert.notEqual(env.nodeId, env.info.serverId)
+  const browser = await env.openBrowser()
+  const route = await browser.next()
+  const openStream = env.client.openStream.bind(env.client)
+  let firstAttempt = true
+  let openAttempts = 0
+  env.client.openStream = (namespace, method, ...args) => {
+    openAttempts++
+    if (firstAttempt && namespace === 'session' && method === 'follow') {
+      firstAttempt = false
+      throw new RelayError('too-many-streams', 'busy', 429)
+    }
+    return openStream(namespace, method, ...args)
+  }
+  const stream = await browser.follow({ verifiedHistoryWindow: true, historyRouteEpoch: route.routeEpoch })
+  const iterator = stream[Symbol.asyncIterator]()
+  const opening = iterator.next()
+  await waitFor(() => clock.pending === 1)
+  assert.equal(openAttempts, 1)
+  assert.equal(clock.pending, 1)
+  clock.advance(250)
+  const first = await opening
+  assert.equal(first.done, false)
+  assert.equal(first.value.header.id, browser.address.sessionId)
+  assert.equal(openAttempts, 2)
+  assert.equal(env.reads.filter(read => read.method === 'follow').length, 1)
+  await iterator.return()
 })
 
 async function desktopReader(env) {

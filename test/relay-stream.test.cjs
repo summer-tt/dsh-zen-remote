@@ -263,6 +263,18 @@ function openStream(server, body, headers = AUTH) {
   })
 }
 
+function startPendingStream(server, body, headers = AUTH) {
+  const req = http.request({
+    host: '127.0.0.1', port: server.port, method: 'POST',
+    path: '/_dsh/zen-remote/relay/v1/stream',
+    headers: { ...headers, 'content-type': 'application/json', connection: 'close' },
+    agent: false,
+  }, (res) => { res.resume() })
+  req.on('error', () => {})
+  req.end(JSON.stringify(body))
+  return req
+}
+
 /** Poll until the predicate holds; times out loud, never silently. */
 async function waitFor(predicate, ms = 2000) {
   const start = performance.now()
@@ -758,6 +770,36 @@ test('stream: job/follow with a foreign job is 403 forbidden, an owned job strea
     await open.done
     assert.deepEqual(open.lines[0], { type: 'frame', frame: { type: 'opened', job: JOB('job-owned', 'session-a'), from: 0 } })
     assert.equal(open.lines[open.lines.length - 1].type, 'end')
+  } finally { await server.stop() }
+})
+
+test('stream: closing job/follow during ownership probe aborts the probe before admission', async () => {
+  let probeGate
+  const parts = makeParts('job-follow-probe-cancel', {
+    shared: ['session-a'], maxStreamsPerDevice: () => 1,
+    overrides: {
+      stream: (call, gate) => {
+        if (call.namespace === 'job' && call.method === 'list') probeGate = gate
+      },
+    },
+  })
+  const server = await startServer(parts.handler)
+  try {
+    const request = startPendingStream(server, {
+      namespace: 'job', method: 'follow', args: { request: { sessionId: 'session-a', jobId: 'job-owned' } },
+    })
+    await waitFor(() => probeGate !== undefined)
+    const regular = await openStream(server, {
+      namespace: 'session', method: 'follow', args: { request: { address: { kind: 'session', sessionId: 'session-a' } } },
+    })
+    assert.equal(regular.status, 200, 'the ownership probe does not consume a stream ticket')
+    request.destroy()
+    await waitFor(() => probeGate.aborted)
+    assert.equal(parts.streams.some((entry) => entry.call.namespace === 'job' && entry.call.method === 'follow'), false)
+    const follow = parts.streams.find((entry) => entry.call.namespace === 'session' && entry.call.method === 'follow')
+    assert.ok(follow)
+    follow.finish()
+    await regular.done
   } finally { await server.stop() }
 })
 
