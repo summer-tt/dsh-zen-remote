@@ -999,7 +999,10 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
           // Release the frozen request so the visible images become removable,
           // matching the recovery message returned to the user.
           releasePending()
-          return { ok: false as const, message: imagesUnavailable }
+          if (existing?.imageIds !== undefined) return { ok: false as const, message: zh
+            ? '所选 Host 不支持首条消息附图。请先检查会话列表。若上次未创建会话，可移除图片后重新发送。'
+            : 'This Host cannot send images in the first message. Check the session list first. If no session was created, remove the images and send again.' }
+          return { ok: false as const, message: words.imagesUnavailable }
         }
       }
       return { ok: false as const, message: code }

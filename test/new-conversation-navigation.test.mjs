@@ -597,11 +597,14 @@ test('releases a frozen image retry after the Host rejects image support', async
     imageSupport: true,
   })
   await tick()
+  assert.equal(b.view.getSnapshot().pendingImages, true)
+  b.actions.onRemoveImage(b.generation(), imageId)
   assert.equal(b.view.getSnapshot().images.length, 1)
   const retry = b.resume()
   b.reject('draft-images-unsupported')
   const retryResult = await retry
   assert.equal(retryResult.ok, false)
+  assert.match(retryResult.message, /Check the session list first.*remove the images/)
   assert.equal(b.storage.has(PENDING), false)
   assert.equal(b.view.getSnapshot().pendingImages, false)
   assert.equal(b.view.getSnapshot().images.length, 1)
