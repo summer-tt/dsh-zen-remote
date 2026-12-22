@@ -15,6 +15,44 @@ const CREATE = '/_dsh/zen-remote/new-conversation'
 const RECENT = 'dsh.zen.newConversation.recentTargets'
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
+function memoryIndexedDb(entries = []) {
+  const values = new Map(entries)
+  return {
+    open() {
+      const request = {}
+      queueMicrotask(() => {
+        const db = {
+          transaction() {
+            const tx = { oncomplete: undefined, onabort: undefined }
+            const complete = (result) => {
+              const operation = { result }
+              queueMicrotask(() => tx.oncomplete?.())
+              return operation
+            }
+            tx.objectStore = () => ({
+              get: key => complete(values.get(key)),
+              put: (value, key) => { values.set(key, value); return complete(value) },
+              delete: key => { values.delete(key); return complete(undefined) },
+            })
+            return tx
+          },
+          close() {},
+        }
+        request.result = db
+        request.onsuccess?.()
+      })
+      return request
+    },
+  }
+}
+
+class TestFileReader {
+  result = 'data:image/png;base64,AA=='
+  onload
+  onerror
+  readAsDataURL() { queueMicrotask(() => this.onload?.()) }
+}
+
 function observable(initial) {
   let value = initial
   const listeners = new Set()
@@ -37,12 +75,14 @@ async function bench(t, {
   legacy = false, permissionOptions = [], defaultPreset, noWorkspace = false, oldHost = false, secondary = false,
   nativeDesktopUi = false, desktop = true, preference, legacyLastHost = HOST, hostsGate, skipOpen = false,
   remoteWorkspaces = async () => [], localInput, remote, catalogRequests = [], locale,
+  pendingSubmission, pendingFiles = [], imageSupport = false,
 } = {}) {
   const posts = []
   const lookups = []
   const opens = []
   const starts = []
   const storage = new Map()
+  if (pendingSubmission !== undefined) storage.set(PENDING, JSON.stringify(pendingSubmission))
   const registrations = new Map()
   const effects = []
   const timers = new Map()
@@ -118,9 +158,14 @@ async function bench(t, {
     setTimeout: timeout,
     clearTimeout: clear,
   }
+  const browserUrl = class extends URL {}
+  browserUrl.createObjectURL = file => `blob:${file.name}`
+  browserUrl.revokeObjectURL = () => {}
   const response = value => ({ json: async () => ({ ok: true, value }) })
   runInNewContext(wiring, {
-    AbortController, AbortSignal, crypto, URL, setTimeout: timeout, clearTimeout: clear,
+    AbortController, AbortSignal, crypto, URL: browserUrl, setTimeout: timeout, clearTimeout: clear,
+    FileReader: TestFileReader,
+    indexedDB: memoryIndexedDb(pendingFiles),
     window: browser,
     document: { documentElement: { lang: 'en' }, createElement: () => ({ dataset: {}, remove() {} }), head: { appendChild() {} } },
     localStorage: {
@@ -129,7 +174,13 @@ async function bench(t, {
       removeItem: key => storage.delete(key),
     },
     async fetch(url, init) {
-      if (url.endsWith('/session-hosts')) { await hostsGate; return response([HOST, OTHER].map(hostId => ({ hostId, displayName: hostId, state: 'online', supportsCreateDraft: true }))) }
+      if (url.endsWith('/session-hosts')) {
+        await hostsGate
+        return response([HOST, OTHER].map(hostId => ({
+          hostId, displayName: hostId, state: 'online', supportsCreateDraft: true,
+          ...(imageSupport ? { supportsCreateDraftImages: true } : {}),
+        })))
+      }
       if (url === CREATE && init === undefined) return response({ lastHost: legacyLastHost })
       const body = JSON.parse(init.body)
       if (url === CREATE) {
@@ -530,6 +581,32 @@ test('an uncertain create failure still retains the frozen submission identity',
   assert.equal(b.posts[1].request.creationRequestId, frozen.creationRequestId)
   assert.equal(b.posts[1].request.requestId, frozen.requestId)
   assert.equal(b.refreshes(), 0)
+})
+
+test('releases a frozen image retry after the Host rejects image support', async t => {
+  const imageId = 'pending-image'
+  const file = new File(['image'], 'clipboard.png', { type: 'image/png' })
+  const pending = {
+    workspaceId: WORKSPACE, text: 'first message', model: MODEL,
+    clientTimeZone: 'Asia/Singapore', creationRequestId: 'create-pending', requestId: 'request-pending',
+    imageIds: [imageId],
+  }
+  const b = await bench(t, {
+    pendingSubmission: pending,
+    pendingFiles: [['create-pending', [{ id: imageId, name: file.name, mediaType: file.type, file }]]],
+    imageSupport: true,
+  })
+  await tick()
+  assert.equal(b.view.getSnapshot().images.length, 1)
+  const retry = b.resume()
+  b.reject('draft-images-unsupported')
+  const retryResult = await retry
+  assert.equal(retryResult.ok, false)
+  assert.equal(b.storage.has(PENDING), false)
+  assert.equal(b.view.getSnapshot().pendingImages, false)
+  assert.equal(b.view.getSnapshot().images.length, 1)
+  b.actions.onRemoveImage(b.generation(), imageId)
+  assert.equal(b.view.getSnapshot().images.length, 0)
 })
 
 // The desktop generic opener resumes an unsent draft before falling back to

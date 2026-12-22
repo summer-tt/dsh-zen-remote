@@ -994,7 +994,13 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
             ? '所选 Host 当前不支持随首条消息应用模型控件。'
             : 'This Host cannot apply model controls with the first message.' }
         }
-        if (code === 'draft-images-unsupported') return { ok: false as const, message: imagesUnavailable }
+        if (code === 'draft-images-unsupported') {
+          // A retry can reach this branch after the Host loses image support.
+          // Release the frozen request so the visible images become removable,
+          // matching the recovery message returned to the user.
+          releasePending()
+          return { ok: false as const, message: imagesUnavailable }
+        }
       }
       return { ok: false as const, message: code }
     } finally {
