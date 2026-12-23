@@ -596,7 +596,7 @@ test('Mobile Settings (DSH 0.2.2+): applies safe-area insets without squeezing w
   assert.match(overlaySrc, /if \(dialog\.querySelector\(':scope > \[class\$="_navTitle"\]'\) !== null\) return/)
 })
 
-test('MobileHome: inline Zen badge resolution, cached harvested chips hydration, and workspace filter persistence', () => {
+test('MobileHome: badge, cached chips, workspace selection and session list', async (t) => {
   const lsData = new Map()
   const mockStorage = {
     getItem: (k) => (lsData.has(k) ? lsData.get(k) : null),
@@ -615,6 +615,13 @@ test('MobileHome: inline Zen badge resolution, cached harvested chips hydration,
   }
   const effects = []
   let chipState = []
+  let renderedRowKeys
+  const jsx = (type, props, key) => {
+    if (props['data-mobile-nav'] === 'home-list') {
+      renderedRowKeys = [props.children].flat(2).filter((row) => row?.key != null).map((row) => row.key)
+    }
+    return { type, props, key }
+  }
   const stubs = {
     react: {
       useEffect(fn) { effects.push(fn) },
@@ -632,8 +639,8 @@ test('MobileHome: inline Zen badge resolution, cached harvested chips hydration,
       useSyncExternalStore(_sub, getSnap) { return getSnap() },
     },
     'react/jsx-runtime': {
-      jsx: (type, props) => ({ type, props }),
-      jsxs: (type, props) => ({ type, props }),
+      jsx,
+      jsxs: jsx,
       Fragment: Symbol('Fragment'),
     },
     '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
@@ -647,6 +654,8 @@ test('MobileHome: inline Zen badge resolution, cached harvested chips hydration,
     )
     let mods
     new Function('window', patched)({
+      location: { origin: 'https://example.com' },
+      matchMedia: (q) => ({ matches: q === '(max-width: 767px)' }),
       __ModuleLoader__: {
         load(reg) {
           mods = reg.factory((id) => stubs[id] ?? {})
@@ -686,6 +695,31 @@ test('MobileHome: inline Zen badge resolution, cached harvested chips hydration,
     assert.equal(mods.nav.readSavedWorkspace(), 'all')
     assert.equal(mods.nav.readSavedWorkspaceTitle(), undefined)
 
+    const renderHome = (sessions, phase = 'ready') => {
+      renderedRowKeys = undefined
+      mods.home.MobileHome({
+        useSessions: (sel) => sel({ phase, ids: Object.keys(sessions), byId: sessions }),
+        useWorkspaces: (sel) => sel({ phase, items: [], archivedSessionIds: [] }),
+        useStore: (sel) => sel({ view: 'home', workspace: 'all' }),
+        actions: { show() {}, filter() {} },
+        openSession() {}, startSession() {}, downloadSessionLog() {}, archiveSession: async () => {},
+        t: (key) => key,
+      })
+      return renderedRowKeys
+    }
+    await t.test('hide side and subagent sessions but keep regular forks and rewinds', () => {
+      const row = (id, updatedAt, extra = {}) => ({
+        id, displayTitle: id, title: id, running: false, blank: false, updatedAt, ...extra,
+      })
+      assert.deepEqual(renderHome({
+        side: row('side', 5, { origin: 'side', parentId: 'main', running: true }),
+        agent: row('agent', 4, { origin: 'subagent', parentId: 'main' }),
+        fork: row('fork', 3, { parentId: 'main' }),
+        rewind: row('rewind', 2, { origin: 'rewind', parentId: 'main' }),
+        main: row('main', 1, { title: 'Side conversation (23)', displayTitle: 'Side conversation (23)' }),
+      }), ['fork', 'rewind', 'main'])
+    })
+
     // 4. SWR session-list cache persists up to MAX_CACHED_SESSION_ROWS and filters by workspace
     const oversized = Array.from({ length: 95 }, (_, idx) => ({
       id: `s-${idx}`,
@@ -695,19 +729,31 @@ test('MobileHome: inline Zen badge resolution, cached harvested chips hydration,
       ...(idx === 0 ? { dot: 'done', statusText: 'Done' } : {}),
     }))
     mods.cache.writeCachedSessionRows(oversized)
+    const storedCache = JSON.parse(mockStorage.getItem(mods.cache.SESSION_LIST_CACHE_KEY))
+    assert.equal(storedCache.version, 2, 'cache payload must use the versioned envelope')
+    assert.equal(storedCache.rows.length, mods.cache.MAX_CACHED_SESSION_ROWS)
     const cachedSessions = mods.cache.readCachedSessionRows()
     assert.equal(cachedSessions.length, mods.cache.MAX_CACHED_SESSION_ROWS)
     assert.equal(cachedSessions[0].dot, 'done')
     assert.equal(cachedSessions[0].statusText, 'Done')
     assert.equal(mods.cache.filterCachedSessionRows(cachedSessions, 'ws-even').length, 40)
-    mockStorage.setItem(mods.cache.SESSION_LIST_CACHE_KEY, JSON.stringify([
+    for (const cache of [
+      [{ id: 'legacy', displayTitle: 'Legacy row', updatedAt: 99, workspaceIds: ['ws-1'] }],
+      { version: 1, rows: [{ id: 'old-version', displayTitle: 'Old version', updatedAt: 99, workspaceIds: ['ws-1'] }] },
+    ]) {
+      mockStorage.setItem(mods.cache.SESSION_LIST_CACHE_KEY, JSON.stringify(cache))
+      assert.deepEqual(mods.cache.readCachedSessionRows(), [])
+      assert.deepEqual(renderHome({}, 'pending'), [], 'old cached rows must not appear during startup')
+    }
+    mockStorage.setItem(mods.cache.SESSION_LIST_CACHE_KEY, JSON.stringify({ version: 2, rows: [
       { id: 'ok', displayTitle: 'Valid', updatedAt: 123, workspaceIds: ['ws-1', 99] },
       { id: '', displayTitle: 'Bad id', updatedAt: 1, workspaceIds: [] },
       { bad: true },
-    ]))
+    ] }))
     const sanitized = mods.cache.readCachedSessionRows()
     assert.equal(sanitized.length, 1)
     assert.deepEqual(sanitized[0].workspaceIds, ['ws-1'])
+    assert.deepEqual(renderHome({}, 'pending'), ['ok'], 'restore valid rows from the new cache')
 
     // 5. Catalog readiness requires authoritative phase === 'ready' for both stores
     assert.equal(mods.cache.isLiveCatalogReady({

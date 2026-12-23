@@ -44,8 +44,9 @@ export interface MobileSessionRow {
   parentId?: SessionId
   // dsh 0.2.3-alpha.4 widened the durable origin vocabulary to 'subagent' | 'side',
   // and 0.3.0-alpha.1 adds 'rewind' (forked continuation of a retracted turn).
-  // The only consumer read is the subagent filter in MobileHome, which compares
-  // against 'subagent' either way, so widening the mirror type is safe on every channel.
+  // MobileHome's phone list excludes 'subagent' and 'side' by this field while
+  // keeping fork children (parentId only, no origin) and 'rewind' rows, so the
+  // full vocabulary must stay mirrored on every channel.
   origin?: 'subagent' | 'side' | 'rewind'
   running: boolean
   completed?: boolean

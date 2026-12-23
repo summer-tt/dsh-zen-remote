@@ -484,11 +484,12 @@ export function MobileHome({
         return row === undefined ? [] : [row]
       })
       // Blank sessions are the New Session placeholders the official sidebar
-      // hides too; subagents belong to their parent's session view, excluded
-      // by their durable origin. Fork children also carry parentId but no
-      // origin — they must stay listed, so parentage is never a filter here
-      // (issue #9: forked branches were invisible on the phone).
-      .filter((row) => !row.blank && row.origin !== 'subagent')
+      // hides too; subagents and side sessions belong to their parent's
+      // session view, excluded by their durable origin. Fork children carry
+      // parentId without an origin and rewind rows carry origin 'rewind' —
+      // both must stay listed, so this exclusion never inspects title or
+      // parentId (issue #9: forked branches were invisible on the phone).
+      .filter((row) => !row.blank && row.origin !== 'subagent' && row.origin !== 'side')
       .filter((row) => !archived.has(row.id))
       // A session that never completed a single turn is not established yet —
       // creating one from the FAB and backing out leaves these behind, and

@@ -4,6 +4,7 @@ import type { WorkspaceFilter } from './nav-store.ts'
 
 export const SESSION_LIST_CACHE_KEY = 'dsh-mobile-nav.session-list'
 export const MAX_CACHED_SESSION_ROWS = 80
+const SESSION_LIST_CACHE_VERSION = 2
 
 export type CatalogPhase = 'pending' | 'ready' | undefined
 
@@ -41,9 +42,13 @@ export function readCachedSessionRows(): CachedSessionRow[] {
     const raw = localStorage.getItem(SESSION_LIST_CACHE_KEY)
     if (raw === null || raw === '') return []
     const parsed: unknown = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return []
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return []
+    const envelope = parsed as { version?: unknown, rows?: unknown }
+    // Version 2 rows were filtered by origin before writing; legacy plain
+    // arrays carry no origin data and cannot exclude side/subagent rows.
+    if (envelope.version !== SESSION_LIST_CACHE_VERSION || !Array.isArray(envelope.rows)) return []
     const out: CachedSessionRow[] = []
-    for (const item of parsed) {
+    for (const item of envelope.rows) {
       if (out.length >= MAX_CACHED_SESSION_ROWS) break
       if (typeof item !== 'object' || item === null) continue
       const rec = item as Record<string, unknown>
@@ -73,14 +78,17 @@ export function readCachedSessionRows(): CachedSessionRow[] {
 export function writeCachedSessionRows(rows: readonly CachedSessionRow[]): void {
   if (typeof localStorage === 'undefined') return
   try {
-    const payload = rows.slice(0, MAX_CACHED_SESSION_ROWS).map((row) => ({
-      id: row.id,
-      displayTitle: row.displayTitle,
-      updatedAt: row.updatedAt,
-      workspaceIds: row.workspaceIds,
-      ...(row.statusText !== undefined ? { statusText: row.statusText } : {}),
-      ...(row.dot !== undefined ? { dot: row.dot } : {}),
-    }))
+    const payload = {
+      version: SESSION_LIST_CACHE_VERSION,
+      rows: rows.slice(0, MAX_CACHED_SESSION_ROWS).map((row) => ({
+        id: row.id,
+        displayTitle: row.displayTitle,
+        updatedAt: row.updatedAt,
+        workspaceIds: row.workspaceIds,
+        ...(row.statusText !== undefined ? { statusText: row.statusText } : {}),
+        ...(row.dot !== undefined ? { dot: row.dot } : {}),
+      })),
+    }
     localStorage.setItem(SESSION_LIST_CACHE_KEY, JSON.stringify(payload))
   } catch {
     // Storage may be disabled in private browsing or restricted embeds.
