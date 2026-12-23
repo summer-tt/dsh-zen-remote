@@ -1,17 +1,31 @@
 //
 
-/** The composer input card's bottom control row (the only `_row` that is a direct card child — the ContextMeter panel also has `_row` descendants). */
-const ROW = '[data-slot="conversation.composer.bar"] [class$="_card"] > [class$="_row"]'
+/** Core rc.4 wraps the draft inside the card. Keep :has() out of ROW because the menu rules use it inside body:has(). */
+const CARD_ROW = '[class$="_card"] [class$="_row"]'
+const ROW = `[data-slot="conversation.composer.bar"] ${CARD_ROW}`
+const HAS_TOOLS = ':has(> [class$="_tools"])'
 /** The composer's outer column: `_card` on top, 0.1.7's `_dock` (ContextMeter + stats slot) below it. */
 const ROOT = '[data-slot="conversation.composer.bar"] > [class$="_root"]'
+const DOCK = '[class$="_dock"]'
+const METER = `${DOCK} > span[class$="_root"]`
+const TRIGGER = 'button[class$="_trigger"]'
+const RING = `${METER}:has(${TRIGGER})`
+/** :where() keeps the separate Stop button's auto margin more specific than the ring's margin reset. */
+const RING_ROW = `${ROOT}:where(:has(> ${METER} ${TRIGGER})) > ${CARD_ROW}`
+const VOICE = `${ROOT}:has([class$="_activityExpanded"])`
 /** Trailing flex wrapper; active voice recording appends `_trailingActive`, so match with or without a trailing token. */
 const TRAILING = ':is([class$="_trailing"], [class*="_trailing "])'
 const RING_W = '30px'
-const PRIMARY_ACTION = '[data-composer-primary-action]'
+/** In rc.2 only the primary action carries aria-busy, even when idle. */
+const PRIMARY_ACTION = ':is([data-composer-primary-action], button[class$="_primary"][aria-busy])'
 const SEPARATE_STOP = `button[class$="_primary"]:not(${PRIMARY_ACTION})`
-const DUAL_ACTIONS = `${TRAILING}:has(> ${SEPARATE_STOP} ~ ${PRIMARY_ACTION})`
+const ACTION_PAIR = `${SEPARATE_STOP} ~ ${PRIMARY_ACTION}`
+const DUAL_ACTIONS = `${TRAILING}:has(> ${ACTION_PAIR})`
+const VISIBLE_TOOLS = '[class$="_tools"]:not([hidden])'
+const CROWDED_ROW = `${ROW}:has(> ${VISIBLE_TOOLS}):has([data-slot="conversation.input.plan"] button, > ${TRAILING} > ${ACTION_PAIR})`
 /** DSH 0.1.7's wrapper around input.right + input.model inside `_trailing`. */
-const STD = `${ROW} > ${TRAILING} > [class$="_standardControls"]`
+const STD_IN_ROW = `${TRAILING} > [class$="_standardControls"]`
+const STD = `${ROW} > ${STD_IN_ROW}`
 /**
  * The model seat's content, whichever plugin owns it: officially ModelSelect's
  * `_root`, but a third party can replace the whole `conversation.input.model`
@@ -26,7 +40,8 @@ const STD = `${ROW} > ${TRAILING} > [class$="_standardControls"]`
  * from losing. The :not() also keeps this plugin's own nodes from ever
  * reading as the model seat, should one ever be mounted there.
  */
-const MODEL = `${STD} > [data-slot="conversation.input.model"] > *:not([data-mobile-nav])`
+const MODEL_IN_ROW = `${STD_IN_ROW} > [data-slot="conversation.input.model"] > *:not([data-mobile-nav])`
+const MODEL = `${ROW} > ${MODEL_IN_ROW}`
 const PERM = `${ROW} > [class$="_tools"] > [class$="_modes"]`
 /**
  * ModelSelect's popup, wherever the host renders it: inline under the pill
@@ -75,16 +90,15 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      display:contents dissolves them into \`_row\`, so the six leaf controls
      become siblings in one flex line and \`order\` alone drives the layout:
      [attach · + · permission · model] …elastic gap… [context ring · send]. */
-  ${ROW} {
+  ${ROW}${HAS_TOOLS} {
     justify-content: flex-start !important;
     gap: 5px !important;
     padding: 2px 8px 8px !important;
-    /* One line, always: the model pill is the only shrinkable item (its
-       label ellipsizes), so wrapping would only ever push the send button
-       to a second row (real-device report, 2026-08-25). */
+    /* Keep send beside the ring. On crowded narrow screens the entire tools
+       group gets its own line below the 420px breakpoint. */
     flex-wrap: nowrap !important;
   }
-  ${ROW} > [class$="_tools"]:not([hidden]),
+  ${ROW} > ${VISIBLE_TOOLS},
   ${ROW} > ${TRAILING},
   ${STD}:not([hidden]) {
     display: contents !important;
@@ -169,45 +183,38 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     display: flex !important;
     align-items: center !important;
   }
-  /* ContextMeter. 0.1.7 moved it out of the row into ROOT's \`_dock\`, a
-     line UNDER the card — on the phone that dropped the ring to the very
-     bottom of the screen (user report, 2026-09-28). Lifted back beside send
-     without moving any official node: ROOT becomes a one-cell grid and the
-     dock shares the card's cell, pinned to the card's bottom-right corner,
-     over a placeholder the row reserves in front of send (row::before at
-     order 6, below). Anchoring to the card — not to ROOT's bottom edge —
-     matters: ROOT's bottom padding follows the safe-area inset, so an
-     absolute \`bottom\` offset measured in the emulator sat low on a real
-     iPhone (user screenshot, 2026-09-29). Vertical: the row's 8px bottom
-     pad, 34px tall = the send button's box. Horizontal: row pad 8 + send 34
-     + gap 5. The percentage is dropped on the phone (user call): ring only. */
-  ${ROOT}:has(> [class$="_dock"] button) {
-    display: grid !important;
-    grid-template-columns: minmax(0, 1fr) !important;
-    justify-items: center !important;
-  }
-  ${ROOT}:has(> [class$="_dock"] button) > [class$="_card"] {
-    grid-area: 1 / 1 !important;
-  }
-  ${ROOT} > [class$="_dock"] {
-    grid-area: 1 / 1 !important;
-    align-self: end !important;
-    justify-self: end !important;
+  /* Keep plugin controls in Core's centered flex row below the card. Its
+     top edge stays at the card bottom even when controls wrap or disappear. */
+  ${ROOT} > ${DOCK} {
     position: relative !important;
-    z-index: 1;
-    height: 34px !important;
-    margin: 0 47px 8px 0 !important;
-    padding: 0 !important;
-    gap: 0 !important;
+    width: 100% !important;
+    max-width: var(--dsh-composer-card-max-width, 100%) !important;
+    min-height: 0 !important;
+    padding-top: 0 !important;
+    flex-wrap: wrap !important;
+    gap: 12px !important;
   }
-  ${ROOT} > [class$="_dock"] button[class$="_trigger"] {
+/* ContextMeter sits beside the plugin slot in the dock. Align it with
+     send using the row padding (8px), button width (32px) and gap (5px). */
+  ${ROOT} > ${RING} {
+    position: absolute !important;
+    bottom: calc(100% + 8px) !important;
+    right: 45px !important;
+    width: ${RING_W} !important;
+    height: 32px !important;
+    z-index: 1;
+  }
+  ${ROOT}:not(:has(${TRAILING} > button[class$="_primary"])) > ${RING} {
+    right: 8px !important;
+  }
+  ${ROOT} > ${METER} ${TRIGGER} {
     padding: 8px !important;
     gap: 0 !important;
   }
-  ${ROOT} > [class$="_dock"] button[class$="_trigger"] > span {
+  ${ROOT} > ${METER} ${TRIGGER} > span {
     display: none !important;
   }
-  ${ROOT}:has(> [class$="_dock"] button) > [class$="_card"] > [class$="_row"]::before {
+  ${RING_ROW}${HAS_TOOLS}::before {
     content: '';
     order: 6;
     flex: 0 0 ${RING_W};
@@ -228,23 +235,19 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   ${ROW} > ${TRAILING} > [class$="_primary"] {
     margin-left: auto !important;
   }
-  ${ROOT}:has(> [class$="_dock"] button) > [class$="_card"] > [class$="_row"] > ${TRAILING} > [class$="_primary"] {
+  ${RING_ROW} > ${TRAILING} > [class$="_primary"],
+  ${VOICE} > ${CARD_ROW} > ${TRAILING} > [class$="_primary"] {
     margin-left: 0 !important;
   }
   /* Expanded voice activity replaces the toolbar row; hide the lifted ring
      and its spacer so the waveform stretches cleanly up to the primary button. */
-  ${ROOT}:has([class$="_activityExpanded"]) > [class$="_dock"] {
+  ${VOICE} > ${RING},
+  ${VOICE} > ${CARD_ROW}${HAS_TOOLS}::before {
     display: none !important;
-  }
-  ${ROOT}:has([class$="_activityExpanded"]) > [class$="_card"] > [class$="_row"]::before {
-    display: none !important;
-  }
-  ${ROOT}:has([class$="_activityExpanded"]) > [class$="_card"] > [class$="_row"] > ${TRAILING} > [class$="_primary"] {
-    margin-left: 0 !important;
   }
 /* With separate Stop and primary buttons, keep the ring's order-6 seat
      between them. Move the elastic gap ahead of Stop to keep the three grouped. */
-  ${ROW}:has(> ${TRAILING} > ${SEPARATE_STOP} ~ ${PRIMARY_ACTION})::before {
+  ${ROW}${HAS_TOOLS}:has(> ${TRAILING} > ${ACTION_PAIR})::before {
     margin-left: 0;
   }
   ${ROW} > ${DUAL_ACTIONS} > ${SEPARATE_STOP} {
@@ -253,6 +256,20 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   }
   ${ROW} > ${DUAL_ACTIONS} > ${PRIMARY_ACTION} {
     margin-left: 0 !important;
+  }
+
+  @media (max-width: 420px) {
+    ${CROWDED_ROW} {
+      flex-wrap: wrap !important;
+    }
+    ${CROWDED_ROW} > ${VISIBLE_TOOLS} {
+      display: flex !important;
+      flex: 0 0 100% !important;
+      gap: 5px !important;
+    }
+    ${CROWDED_ROW} > ${MODEL_IN_ROW} {
+      flex: 1 1 52px !important;
+    }
   }
 
   /* --- 3. permission as icon-only pill; model as name+effort pill ---
@@ -910,11 +927,10 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     transform: scale(.9);
   }
 
-  /* --- 8. the official stats strip leaves the composer ---
-     Its data moves into the session info card (S4). The row is the composer
-     dock's own \`_root\` entry; the slot itself stays live for later entries. */
-  [data-slot="conversation.composer.dock"] > [class$="_root"],
-  [data-slot="conversation.composer.dock"] > [data-slot-item] > [class$="_root"],
+  /* --- 8. show official stats in the session info card only (S4) ---
+     Other dock plugins can also use a CSS module class ending in _root. */
+  [data-slot="conversation.composer.dock"] > [data-composer-stats],
+  [data-slot="conversation.composer.dock"] > [data-slot-item] > [data-composer-stats],
   [data-slot="conversation.composer.dock"] > [data-composer-stat],
   [data-slot="conversation.composer.dock"] > [data-slot-item] > [data-composer-stat] {
     display: none !important;

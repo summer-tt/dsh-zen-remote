@@ -8,7 +8,7 @@ const loadEffect = () => import('../src/client/effects/permission-sheet.ts?' + M
 const loadComposerCss = () => import('../src/client/styles/composer.css.ts')
 
 const ROOT = join(__dirname, '..')
-const ROW = '[data-slot="conversation.composer.bar"] [class$="_card"] > [class$="_row"]'
+const ROW = '[data-slot="conversation.composer.bar"] [class$="_card"] [class$="_row"]'
 const TRAILING = ':is([class$="_trailing"], [class*="_trailing "])'
 const STD = `${ROW} > ${TRAILING} > [class$="_standardControls"]`
 const MODEL = `${STD} > [data-slot="conversation.input.model"] > *:not([data-mobile-nav])`
