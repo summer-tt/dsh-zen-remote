@@ -1,6 +1,6 @@
 {
   "name": "dsh-zen-remote",
-  "version": "3.1.2+8.4",
+  "version": "3.1.2+9.0",
   "x-fork": {
     "upstream": "KyoMio/dsh-zen-remote",
     "upstreamVersion": "3.1.2",
@@ -109,6 +109,7 @@
   },
   "packageManager": "pnpm@11.7.0",
   "dependencies": {
+    "pinyin-pro": "3.29.5",
     "web-push": "^3.6.7"
   },
   "peerDependencies": {

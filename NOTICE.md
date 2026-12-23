@@ -25,6 +25,15 @@
 - Copyright (c) 2026 Bernardxu123
 - Partial use in: core HTTP and WebSocket proxy forwarding and helper routines inherited into `lib/lan-gate-server.cjs` via `dsh-mobile-pwa`.
 
+## Bundled Third-Party Dependencies
+
+### `pinyin-pro`
+
+- Repository: https://github.com/zh-lx/pinyin-pro
+- License: MIT
+- Copyright (c) 2022-present zh-lx
+- Bundled in: `lib/client.js` (new-conversation draft Session title pinyin matching; source `src/client/new-conversation/pinyin-match.ts`)
+
 ---
 
 ## MIT License Permission Notice

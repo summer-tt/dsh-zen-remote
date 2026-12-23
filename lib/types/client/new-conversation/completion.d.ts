@@ -5,6 +5,8 @@ export interface DraftCompletionSession {
     readonly label: string;
     readonly cwd?: string;
     readonly updatedAt?: number;
+    /** Only a durable title enables pinyin; cwd and id display fallbacks stay literal. */
+    readonly titled?: boolean;
 }
 export interface DraftFileCandidate {
     readonly path: string;
@@ -82,6 +84,10 @@ export declare function replaceDraftCompletion(text: string, token: DraftComplet
     text: string;
     caret: number;
 };
-/** Keep workspace and Host priority when limiting the matching rows. */
-export declare function matchDraftCompletionSessions(sessions: readonly DraftCompletionSession[], query: string): readonly DraftCompletionSession[];
+/**
+ * Keep workspace and Host priority, then rank literal matches, full-pinyin
+ * prefixes, full-pinyin contains and initials within each group. Equal tiers
+ * keep the input time order; the 50-row limit applies after matching.
+ */
+export declare function matchDraftCompletionSessions(sessions: readonly DraftCompletionSession[], query: string, hostId?: string): readonly DraftCompletionSession[];
 //# sourceMappingURL=completion.d.ts.map
