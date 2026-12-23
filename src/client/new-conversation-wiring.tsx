@@ -53,7 +53,7 @@ const modeNames: Record<string, readonly [string, string]> = {
   minimal: ['极简模式', 'Minimal mode'], cordis: ['创造模式', 'Creator mode'],
 }
 interface Catalog { default: ModelSelection | null; groups: readonly { id: string; name: string; models: readonly { id: string; name?: string }[] }[]; routableProviders?: readonly string[] }
-interface ControlsRequest { key: string; controller: AbortController; value?: DraftModelControls }
+interface ControlsRequest { key: string; controller: AbortController; value: DraftModelControls | undefined }
 interface PermissionCatalogRequest {
   generation: number
   controller: AbortController
@@ -297,7 +297,18 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     return { key, requestKey: JSON.stringify([key, workspaceId]), hostId, workspaceId, address: { provider, model: name, agentPreset, workspaceId } }
   }
 
-  function loadModelControls(force = false): void {
+  function reconcileControlSelection(controls: DraftModelControls | undefined): void {
+    if (controlsSelection === undefined) return
+    const { speed, contextWindow } = controlsSelection.value
+    const keepSpeed = speed !== undefined && controls?.speed?.options.includes(speed)
+    const keepWindow = contextWindow !== undefined && controls?.contextWindow?.options.includes(contextWindow)
+    if ((speed === undefined || keepSpeed) && (contextWindow === undefined || keepWindow)) return
+    // Drop withdrawn options from the editable draft only. Retries use the frozen request.
+    const value = parseDraftControlSelection({ speed: keepSpeed ? speed : undefined, contextWindow: keepWindow ? contextWindow : undefined })
+    controlsSelection = value === undefined ? undefined : { ...controlsSelection, value }
+  }
+
+  function loadModelControls(mode: 'ensure' | 'refresh' | 'invalidate' = 'ensure'): void {
     const current = controlsTarget()
     if (controlsSelection !== undefined) {
       if (current?.key !== controlsSelection.key || (controlsSelection.workspaceId !== undefined &&
@@ -309,20 +320,26 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     }
     const active = current !== undefined && isOpen() && picker !== undefined &&
       (current.hostId === 'local' || hosts.some(host => host.hostId === current.hostId && host.state === 'online'))
-    if (active && !force && controlsRequest?.key === current.requestKey) return
-    controlsRequest?.controller.abort()
+    const previous = controlsRequest
+    if (active && mode === 'ensure' && previous?.key === current.requestKey) return
+    previous?.controller.abort()
     controlsRequest = undefined
     if (!active) return
     const controller = new AbortController()
-    const request: ControlsRequest = { key: current.requestKey, controller }
+    // Opening the picker refreshes the catalog. Keep the last controls on screen
+    // only for that same target, never after the Host rejected a submission.
+    const value = mode === 'refresh' && previous?.key === current.requestKey ? previous.value : undefined
+    const request: ControlsRequest = { key: current.requestKey, controller, value }
     controlsRequest = request
-    void call<unknown>(CREATE, { hostId: current.hostId, modelControls: current.address }, controller.signal).then(result => {
-      if (disposed || controlsRequest !== request) return
-      const value = parseDraftModelControls(result)
-      if (value === undefined) return
-      request.value = value
-      publish()
-    }).catch(() => { /* Older Hosts and missing capabilities leave native model selection available. */ })
+    void call<unknown>(CREATE, { hostId: current.hostId, modelControls: current.address }, controller.signal)
+      .then(parseDraftModelControls, () => undefined)
+      .then(next => {
+        if (disposed || controlsRequest !== request) return
+        reconcileControlSelection(next)
+        if (next === request.value) return
+        request.value = next
+        publish()
+      })
   }
 
   function invalidateFileCandidates(): void {
@@ -614,7 +631,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       catalog = hostId !== 'local' ? result.value : { ...result.value, groups: result.value.groups.filter(group => fromVirtual(group.id) === undefined) }
       if (selection !== null && !matches(catalog, selection)) selection = null
       catalogError = undefined
-      loadModelControls(true)
+      loadModelControls('refresh')
     } catch (error) {
       if (disposed || request !== catalogRequest) return
       catalog = null
@@ -980,19 +997,19 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
               : 'A session cited in the previous submission is no longer shared. Share it again on the selected Host before retrying.')
           return { ok: false as const, message }
         }
-        if (code === 'draft-model-controls-rejected' && existing === null) {
-          if (controlsSelection === stagedControls) controlsSelection = undefined
-          loadModelControls(true)
+        if (code === 'draft-model-controls-unsupported' || (code === 'draft-model-controls-rejected' && existing === null)) {
+          if (isCurrent() && controls !== undefined && controlsTarget()?.requestKey === controls.requestKey &&
+            frozen.model?.provider === controls.address.provider && frozen.model.model === controls.address.model &&
+            frozen.agentPreset === controls.address.agentPreset) {
+            if (existing === null && controlsSelection === stagedControls) controlsSelection = undefined
+            loadModelControls('invalidate')
+          }
+          if (code === 'draft-model-controls-unsupported') return { ok: false as const, message: zh
+            ? '所选 Host 当前不支持随首条消息应用模型控件。'
+            : 'This Host cannot apply model controls with the first message.' }
           return { ok: false as const, message: zh
             ? '所选 Host 的模型控件已变更，请重新选择窗口和速度后发送。'
             : 'Model controls changed on this Host. Review the window and speed settings, then send again.' }
-        }
-        if (code === 'draft-model-controls-unsupported') {
-          if (existing === null && controlsSelection === stagedControls) controlsSelection = undefined
-          loadModelControls(true)
-          return { ok: false as const, message: zh
-            ? '所选 Host 当前不支持随首条消息应用模型控件。'
-            : 'This Host cannot apply model controls with the first message.' }
         }
         if (code === 'draft-images-unsupported') {
           // A retry can reach this branch after the Host loses image support.

@@ -75,7 +75,7 @@ async function bench(t, {
   legacy = false, permissionOptions = [], defaultPreset, noWorkspace = false, oldHost = false, secondary = false,
   nativeDesktopUi = false, desktop = true, preference, legacyLastHost = HOST, hostsGate, skipOpen = false,
   remoteWorkspaces = async () => [], localInput, remote, catalogRequests = [], locale,
-  pendingSubmission, pendingFiles = [], imageSupport = false,
+  pendingSubmission, pendingFiles = [], imageSupport = false, controlRequests,
 } = {}) {
   const posts = []
   const lookups = []
@@ -141,7 +141,11 @@ async function bench(t, {
     },
     effect(register) { effects.push(register()) },
     provide() { return () => {} },
-    inject() {},
+    inject(names, setup) {
+      if (controlRequests && names.includes('t3ModelPicker')) {
+        setup({ effect: ctx.effect, get: () => ({ DraftPicker: () => null }) })
+      }
+    },
     get: name => name === 'remote' ? remote : name === 'uiWorkspace' ? workspace : name === 'uiSession' ? { current: { value: mainSession === undefined ? undefined : { key: mainSession } } } : undefined,
   }
   let timerId = 0
@@ -184,6 +188,11 @@ async function bench(t, {
       if (url === CREATE && init === undefined) return response({ lastHost: legacyLastHost })
       const body = JSON.parse(init.body)
       if (url === CREATE) {
+        if (body.modelControls && controlRequests) {
+          const reply = Promise.withResolvers()
+          controlRequests.push({ body, signal: init.signal, reply })
+          return response(await reply.promise)
+        }
         if (body.permissionCatalog) {
           if (oldHost) return { json: async () => ({ ok: false, error: { code: 'draft-permissions-unsupported' } }) }
           return response({ options: body.hostId === HOST && body.permissionCatalog.workspaceId === WORKSPACE ? permissionOptions : [], ...(body.hostId === HOST && defaultPreset !== undefined ? { defaultPreset } : {}) })
@@ -196,6 +205,7 @@ async function bench(t, {
         posts.push(body)
         return { json: () => receipt.promise }
       }
+      if (body.operation === 'getFavorites') return response({ favorites: [] })
       if (body.operation === 'workspaces') return response(await remoteWorkspaces(body.hostId, init.signal))
       if (body.operation === 'modelCatalog') { catalogRequests.push(body.hostId); return response(catalog) }
       if (body.operation === 'agentPresets') return response({ presets: [] })
@@ -252,6 +262,177 @@ async function bench(t, {
     timerCount: () => timers.size,
   }
 }
+
+const fullControls = {
+  speed: { options: ['standard', 'fast'], value: 'standard' },
+  contextWindow: { options: [272000, 500000, 872000], value: 272000 },
+  efforts: ['low', 'high'],
+}
+
+test('opening the draft picker keeps the controls and the selected window throughout catalog refresh', async t => {
+  const controlRequests = []
+  const { view, actions, target } = await bench(t, { controlRequests })
+  const picker = () => view.getSnapshot().modelPicker.props
+  controlRequests.at(-1).reply.resolve(fullControls)
+  await tick()
+  picker().onSelectModelControl('contextWindow', 500000)
+  const current = picker()
+  const snapshots = []
+  const stop = view.subscribe(() => snapshots.push(picker()))
+  current.onReload()
+  await tick()
+  const superseded = controlRequests.at(-1)
+  picker().onReload()
+  await tick()
+  const refresh = controlRequests.at(-1)
+  assert.notEqual(refresh, superseded)
+  assert.ok(superseded.signal.aborted)
+  superseded.reply.reject(new Error('old request failed'))
+  await tick()
+  assert.ok(snapshots.length > 0)
+  for (const snapshot of snapshots) {
+    assert.deepEqual(snapshot.modelControls, current.modelControls)
+    assert.equal(snapshot.modelControlSelection.contextWindow, 500000)
+    assert.equal(typeof snapshot.onSelectModelControl, 'function')
+  }
+  stop()
+  picker().onSelectModelControl('speed', 'fast')
+  refresh.reply.resolve(fullControls)
+  await tick()
+  assert.equal(picker().modelControlSelection.speed, 'fast')
+  assert.equal(picker().modelControlSelection.contextWindow, 500000)
+
+  picker().onReload()
+  await tick()
+  const stale = controlRequests.at(-1)
+  actions.onSelectWorkspace('another', target())
+  assert.ok(stale.signal.aborted)
+  stale.reply.resolve(fullControls)
+  await tick()
+  assert.equal(picker().modelControls, undefined)
+  assert.equal(picker().onSelectModelControl, undefined)
+  controlRequests.at(-1).reply.resolve({ efforts: ['low'] })
+  await tick()
+  assert.equal(picker().modelControls.speed, undefined)
+  assert.equal(picker().modelControlSelection, undefined)
+})
+
+test('a local catalog changing its default model does not reuse the previous controls', async t => {
+  const controlRequests = []
+  let model = MODEL
+  const remote = { models: { async catalog() {
+    return { ok: true, value: { default: model, groups: [{ id: model.provider, models: [{ id: model.model }] }] } }
+  } } }
+  const b = await bench(t, { controlRequests, remote })
+  b.actions.onSelectHost('local')
+  await tick()
+  const picker = () => b.view.getSnapshot().modelPicker.props
+  assert.equal(controlRequests.at(-1).body.hostId, 'local')
+  controlRequests.at(-1).reply.resolve(fullControls)
+  await tick()
+  picker().onReload()
+  await tick()
+  assert.equal(picker().modelControls.speed.value, 'standard')
+  model = { ...MODEL, model: 'another' }
+  picker().onReload()
+  await tick()
+  assert.equal(picker().selection.model, 'another')
+  assert.equal(picker().modelControls, undefined)
+})
+
+test('draft controls are withdrawn on capability removal, malformed replies, failed reads and submission rejection', async t => {
+  const controlRequests = []
+  const b = await bench(t, { controlRequests })
+  const picker = () => b.view.getSnapshot().modelPicker.props
+  for (const result of [{ efforts: ['low'] }, {}, { speed: 'fast' }, new Error('offline')]) {
+    controlRequests.at(-1).reply.resolve(fullControls)
+    await tick()
+    const previous = picker()
+    previous.onReload()
+    await tick()
+    const { reply } = controlRequests.at(-1)
+    if (result instanceof Error) reply.reject(result)
+    else reply.resolve(result)
+    await tick()
+    assert.equal(picker().modelControls?.speed, undefined)
+    assert.equal(picker().modelControls?.contextWindow, undefined)
+    assert.equal(picker().modelControls?.efforts?.[0], result.efforts?.[0])
+    if (result.speed || result instanceof Error) assert.equal(picker().onSelectModelControl, undefined)
+    previous.onSelectModelControl('speed', 'fast')
+    picker().onReload()
+    await tick()
+  }
+  controlRequests.at(-1).reply.resolve(fullControls)
+  await tick()
+  assert.equal(picker().modelControlSelection, undefined)
+  picker().onSelectModelControl('speed', 'fast')
+  const submitted = b.submit()
+  b.reject('draft-model-controls-rejected')
+  assert.equal((await submitted).ok, false)
+  assert.equal(picker().modelControls, undefined)
+})
+
+test('an edit made during refresh is submitted only if the refreshed options still allow it', async t => {
+  for (const next of [{ speed: fullControls.speed }, { ...fullControls, contextWindow: { value: 272000, options: [272000] } }, null]) {
+    const controlRequests = []
+    const b = await bench(t, { controlRequests })
+    const picker = () => b.view.getSnapshot().modelPicker.props
+    controlRequests.at(-1).reply.resolve(fullControls)
+    await tick()
+    picker().onReload()
+    await tick()
+    picker().onSelectModelControl('speed', 'fast')
+    picker().onSelectModelControl('contextWindow', 500000)
+    assert.equal(picker().modelControlSelection.contextWindow, 500000)
+    if (next === null) controlRequests.at(-1).reply.reject(new Error('offline'))
+    else controlRequests.at(-1).reply.resolve(next)
+    await tick()
+    const submitted = b.submit()
+    b.reject('offline')
+    await submitted
+    assert.deepEqual(b.posts[0].request.modelControls, next === null ? undefined : { speed: 'fast' })
+  }
+})
+
+test('a window chosen before the first workspace survives only when that workspace confirms it', async t => {
+  for (const supported of [true, false]) {
+    const controlRequests = []
+    const b = await bench(t, { noWorkspace: true, controlRequests })
+    const picker = () => b.view.getSnapshot().modelPicker.props
+    controlRequests.at(-1).reply.resolve(fullControls)
+    await tick()
+    picker().onReload()
+    await tick()
+    picker().onSelectModelControl('contextWindow', 500000)
+    b.actions.onSelectWorkspace(WORKSPACE)
+    const { reply } = controlRequests.at(-1)
+    if (supported) reply.resolve(fullControls)
+    else reply.reject(new Error('offline'))
+    await tick()
+    const submitted = b.submit()
+    b.reject('offline')
+    await submitted
+    assert.deepEqual(b.posts[0].request.modelControls, supported ? { contextWindow: 500000 } : undefined)
+  }
+})
+
+test('a late controls rejection does not invalidate the next workspace picker', async t => {
+  const controlRequests = []
+  const b = await bench(t, { controlRequests })
+  const picker = () => b.view.getSnapshot().modelPicker.props
+  controlRequests.at(-1).reply.resolve(fullControls)
+  await tick()
+  picker().onSelectModelControl('speed', 'fast')
+  const submitted = b.submit()
+  b.actions.onSelectWorkspace('another', b.target())
+  const latest = controlRequests.at(-1)
+  latest.reply.resolve(fullControls)
+  await tick()
+  b.reject('draft-model-controls-rejected')
+  await submitted
+  assert.equal(latest.signal.aborted, false)
+  assert.equal(picker().modelControls.speed.value, 'standard')
+})
 
 test('desktop draft can select a workspace when its merged inventory has no rows for that Host', async t => {
   const delayed = Promise.withResolvers()
