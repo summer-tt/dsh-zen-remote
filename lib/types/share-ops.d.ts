@@ -19,13 +19,20 @@
  *   `session/fork`'s `meta` in dsh-api-session-controller and
  *   `validateSessionHeader` in dsh-session.
  */
+import type { SessionLogOffset } from '@deepseek-ai/dsh-session';
+import type { ObservableSession, ParentIndex } from './activity.js';
 import type { ShareStore } from './share-store.js';
-/** The slice of a live agent the busy restore reads. Declared structurally
- * so this module never imports DSH types and the tests can feed plain
- * objects — the same discipline as activity.ts's ObservableSession. */
+/** Live status restores busy flags. Hosts with range reads can also repair idle clocks. */
 export interface AgentStatusLike {
     id?: unknown;
     status?: unknown;
+    session?: ObservableSession & {
+        seq?: SessionLogOffset;
+        readEvents?(from: SessionLogOffset, end: SessionLogOffset): Promise<readonly {
+            type: string;
+            time: number;
+        }[]>;
+    };
 }
 /** The slice of a DSH session header the share decision reads. Field names
  * per `validateSessionHeader`: `id` (matches the session id), `origin`
@@ -82,6 +89,9 @@ export declare function isFirstTurnStart(session: {
  * plugin startup).
  */
 export declare function restoreBusy(store: ShareStore, listAgents: () => readonly AgentStatusLike[]): void;
+/** Subscribe to live events first. Restore parent links and busy flags synchronously,
+ * then recover clocks from the last event of each accessible live Session. */
+export declare function restoreLiveActivity(store: ShareStore, parents: ParentIndex, listAgents: () => readonly AgentStatusLike[], warn: (error: unknown) => void): () => void;
 export interface DeferredRewindTracker {
     acquire(sourceSessionId: string): () => void;
     has(sourceSessionId: string): boolean;

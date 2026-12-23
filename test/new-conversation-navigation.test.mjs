@@ -76,6 +76,7 @@ async function bench(t, {
   nativeDesktopUi = false, desktop = true, preference, legacyLastHost = HOST, hostsGate, skipOpen = false,
   remoteWorkspaces = async () => [], localInput, remote, catalogRequests = [], locale,
   pendingSubmission, pendingFiles = [], imageSupport = false, controlRequests,
+  lang = 'en',
 } = {}) {
   const posts = []
   const lookups = []
@@ -171,7 +172,7 @@ async function bench(t, {
     FileReader: TestFileReader,
     indexedDB: memoryIndexedDb(pendingFiles),
     window: browser,
-    document: { documentElement: { lang: 'en' }, createElement: () => ({ dataset: {}, remove() {} }), head: { appendChild() {} } },
+    document: { documentElement: { lang }, createElement: () => ({ dataset: {}, remove() {} }), head: { appendChild() {} } },
     localStorage: {
       getItem: key => storage.get(key) ?? null,
       setItem: (key, value) => storage.set(key, value),
@@ -764,6 +765,54 @@ test('an uncertain create failure still retains the frozen submission identity',
   assert.equal(b.posts[1].request.requestId, frozen.requestId)
   assert.equal(b.refreshes(), 0)
 })
+
+test('a Host Core without first-prompt admission releases pending and keeps the draft for retry', async t => {
+  for (const [lang, message] of [['en', /Upgrade DSH Core/], ['zh', /升级该 Host 的 DSH Core/]]) {
+    const b = await bench(t, { lang })
+    const submit = b.submit()
+    b.reject('first-prompt-unsupported')
+    const result = await submit
+    assert.equal(result.ok, false)
+    assert.match(result.message, message)
+    assert.equal(b.storage.has(PENDING), false)
+    assert.equal(b.storage.has(DRAFT), true)
+    assert.equal((await b.resume()).ok, false)
+    assert.equal(b.posts.length, 1)
+    const again = b.submit()
+    const retried = await again
+    assert.equal(retried.ok, false)
+    assert.equal(b.posts.length, 2)
+    assert.notEqual(b.posts[1].request.creationRequestId, b.posts[0].request.creationRequestId)
+    assert.equal(b.storage.has(DRAFT), true)
+  }
+})
+
+for (const [code, en, zh] of [
+  ['draft-model-controls-invalid', /model controls changed/i, /模型设置已变更/],
+  ['draft-model-controls-unavailable', /could not confirm.*model controls/i, /无法确认.*模型设置/],
+]) {
+  test(`${code} keeps the frozen submission for a same-ID retry`, async t => {
+    for (const [lang, message] of [['en', en], ['zh', zh]]) {
+      const b = await bench(t, { lang })
+      const submit = b.submit()
+      b.reject(code)
+      const result = await submit
+      assert.equal(result.ok, false)
+      assert.match(result.message, message)
+      assert.equal(b.storage.has(PENDING), true)
+      assert.equal(b.storage.has(DRAFT), true)
+      const frozen = JSON.parse(b.storage.get(PENDING))
+      const retry = b.resume()
+      const second = await retry
+      assert.equal(second.ok, false)
+      assert.equal(b.posts.length, 2)
+      assert.deepEqual(b.posts[1].request, b.posts[0].request)
+      assert.equal(b.posts[1].request.creationRequestId, frozen.creationRequestId)
+      assert.equal(b.posts[1].request.requestId, frozen.requestId)
+      assert.equal(b.storage.has(PENDING), true)
+    }
+  })
+}
 
 test('releases a frozen image retry after the Host rejects image support', async t => {
   const imageId = 'pending-image'

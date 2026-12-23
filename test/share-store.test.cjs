@@ -13,6 +13,7 @@ const assert = require('node:assert')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { randomUUID } = require('node:crypto')
 const { pathToFileURL } = require('node:url')
 
 const MODULE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'share-store.js')).href
@@ -271,6 +272,26 @@ test('state and timing survive a restart; busy does not', (t) => {
   assert.equal(second.isShared('b'), true, 'b still has 5s of budget left')
 })
 
+test('overlapping plugin instances preserve grants and cannot revive a revoked conversation', (t) => {
+  const clock = makeClock(T0)
+  const options = { file: tempFile(t), idleHours: 48, now: clock.now }
+  const old = createShareStore(options)
+  const next = createShareStore(options)
+  assert.equal(old.shareNewConversation('created'), true)
+  next.share('other')
+  assert.equal(next.confirmConversationShare('created'), true)
+  assert.equal(next.isShared('created'), true)
+  assert.equal(next.unshare('created', 'client'), true)
+  clock.advance(61_000)
+  old.touch('created')
+  old.share('unrelated')
+  assert.equal(old.confirmConversationShare('created'), false)
+  assert.equal(old.isShared('created'), false)
+  assert.equal(old.shareNewConversation('created'), false)
+  assert.equal(next.confirmConversationShare('missing'), false)
+  assert.deepEqual(createShareStore(options).list().map(row => row.sessionId), ['other', 'unrelated'])
+})
+
 test('a corrupt file is quarantined as .corrupt-<time> and starts empty', (t) => {
   const clock = makeClock(T0)
   const file = tempFile(t)
@@ -425,4 +446,52 @@ test('invalid session ids are rejected by every method', (t) => {
   }
   assert.deepEqual(store.list(), [], 'nothing leaked into the table')
   assert.deepEqual(events, [], 'no events for hostile ids')
+})
+
+test('a manually revoked managed conversation stays revoked across a reload while a live share remains confirmable', (t) => {
+  const clock = makeClock(T0)
+  const file = tempFile(t)
+  const options = { file, idleHours: 48, now: clock.now }
+  const managedId = `zen-conversation-${randomUUID()}`
+  const store = createShareStore(options)
+  assert.equal(store.share(managedId), true, 'manual share succeeds')
+  assert.equal(store.unshare(managedId, 'manual'), true, 'manual unshare succeeds')
+  const reloaded = createShareStore(options)
+  assert.equal(reloaded.isShared(managedId), false, 'the revoked conversation is not shared after reload')
+  assert.equal(reloaded.shareNewConversation(managedId), false, 'shareNewConversation must not revive the revoked share')
+  assert.equal(reloaded.isShared(managedId), false, 'the failed confirmation leaves the conversation unshared')
+  assert.deepEqual(reloaded.list(), [])
+  assert.equal(reloaded.share(managedId), true, 'an explicit manual re-share remains possible')
+
+  const liveId = `zen-conversation-${randomUUID()}`
+  assert.equal(store.share(liveId), true)
+  const live = createShareStore(options)
+  assert.equal(live.shareNewConversation(liveId), true, 'an unrevoked live share can still be confirmed')
+  assert.equal(live.isShared(liveId), true)
+})
+
+test('a sibling instance observes a manual unshare without confirmation, including inherited child sessions', async (t) => {
+  const clock = makeClock(T0)
+  const file = tempFile(t)
+  const options = { file, idleHours: 48, now: clock.now }
+  const managedId = `zen-conversation-${randomUUID()}`
+  const seed = createShareStore(options)
+  assert.equal(seed.share(managedId), true)
+  assert.equal(seed.share('other-session'), true)
+  const a = createShareStore(options)
+  const { createShareStore: createSiblingStore } = await import(`${MODULE_URL}?generation=b`)
+  const b = createSiblingStore(options)
+  const events = recorder(b)
+  const parentOf = id => (id === 'child-session' ? managedId : undefined)
+  assert.equal(a.isAccessible(managedId, parentOf), true)
+  assert.equal(b.isAccessible(managedId, parentOf), true)
+  assert.equal(b.isAccessible('child-session', parentOf), true)
+  assert.equal(a.isAccessible('other-session', parentOf), true)
+  assert.equal(a.unshare(managedId, 'manual'), true)
+  assert.equal(a.isAccessible(managedId, parentOf), false)
+  assert.equal(a.isAccessible('child-session', parentOf), false)
+  assert.equal(b.isAccessible(managedId, parentOf), false, 'stale sibling memory must not serve the revoked grant')
+  assert.equal(b.isAccessible('child-session', parentOf), false, 'inherited access follows the revoked parent')
+  assert.equal(b.isAccessible('other-session', parentOf), true, 'unrelated shares stay reachable')
+  assert.deepEqual(events, [{ type: 'unshared', sessionId: managedId, reason: 'manual' }])
 })

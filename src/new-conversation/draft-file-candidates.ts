@@ -88,7 +88,7 @@ export function draftFileCandidateRows(input: unknown, query = ''): readonly Dra
   return rows
 }
 
-/** Resolve the public search exports from the launched DSH, as for model selection. */
+/** Resolve the public search exports from the launched DSH. */
 async function loadWorkspaceFileSearch(entrypoint: string | undefined): Promise<{ makeSearch(root: string): FileSearch; excludedDirectories: readonly string[] }> {
   try {
     if (!entrypoint) throw new Error('DSH entry point is unavailable')

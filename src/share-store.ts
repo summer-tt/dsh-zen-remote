@@ -1,5 +1,6 @@
 import { readFileSync, renameSync } from 'node:fs'
-import { basename } from 'node:path'
+import { basename, resolve } from 'node:path'
+import { isManagedConversation } from './new-conversation/journal.js'
 import { isVirtual } from './virtual-id.js'
 import { ensureSharesMigrated, readStateFile, STATE_FILE_NAME, writeStateFile } from './state-store.js'
 import { isPlainObject } from './plain-object.js'
@@ -39,6 +40,8 @@ export interface ShareStore {
   share(sessionId: string): boolean
   /** Persist an initial share once, including a marker that survives revocation. */
   shareNewConversation(sessionId: string): boolean
+  /** Confirm a previous receipt against disk without granting access again. */
+  confirmConversationShare(sessionId: string): boolean
   /** Remove a session from the table. True when it was actually removed. */
   unshare(sessionId: string, reason: UnshareReason): boolean
   /** Whether the session itself is in the table (inheritance NOT applied). */
@@ -48,6 +51,8 @@ export interface ShareStore {
   isAccessible(sessionId: string, parentOf: (id: string) => string | undefined): boolean
   /** Announce activity. No-op for sessions not in the table. */
   touch(sessionId: string): void
+  /** Advance shared clocks to the last observed event time after a reload. */
+  restoreActivity(times: ReadonlyMap<string, number>): void
   /** Announce running/waiting state. No-op for sessions not in the table.
    * busy true→false restarts the idle clock from now. */
   setBusy(sessionId: string, busy: boolean): void
@@ -64,6 +69,8 @@ export interface ShareStore {
   /** Observe share/unshare events. Listener errors are swallowed. Returns
    * an unsubscribe function. */
   subscribe(listener: (event: ShareEvent) => void): () => void
+  /** Stop observing revocations from overlapping plugin instances. */
+  dispose(): void
 }
 
 const FILE_VERSION = 1
@@ -79,6 +86,30 @@ const MAX_ID_LENGTH = 200
 const MAX_ANCESTOR_DEPTH = 16
 
 const ACTIVITY_FLUSH_INTERVAL_MS = 60_000
+
+// A module reload can leave the previous relay serving streams until its disposer runs.
+// Keep only weak references across module copies, and notify on committed revocations.
+interface RevocationTarget {
+  file: string
+  revoke(sessionId: string, reason: UnshareReason): (() => void) | undefined
+}
+const revocationKey = Symbol.for('dsh-zen-remote.shareRevocations.v1')
+const host = globalThis as typeof globalThis & { [revocationKey]?: Set<WeakRef<RevocationTarget>> }
+const revocationTargets = host[revocationKey] ??= new Set<WeakRef<RevocationTarget>>()
+
+function notifyRevocation(source: RevocationTarget, sessionId: string, reason: UnshareReason): void {
+  // Invalidate every table before a listener can re-enter another relay.
+  const notify: (() => void)[] = []
+  for (const ref of revocationTargets) {
+    const target = ref.deref()
+    if (!target) revocationTargets.delete(ref)
+    else if (target.file === source.file) {
+      const emit = target.revoke(sessionId, reason)
+      if (emit) notify.push(emit)
+    }
+  }
+  for (const emit of notify) emit()
+}
 
 interface PersistedRow {
   sharedAt: number
@@ -170,13 +201,42 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
     }
   }
 
-  function persist(): void {
-    const fileSessions: Record<string, PersistedRow> = Object.create(null)
-    for (const [id, row] of sessions) {
-      fileSessions[id] = { sharedAt: row.sharedAt, lastActivityAt: row.lastActivityAt }
-    }
+  const target: RevocationTarget = {
+    file: resolve(file),
+    revoke(sessionId, reason) {
+      if (!sessions.delete(sessionId)) return undefined
+      activityFlushedAt.delete(sessionId)
+      return () => emit({ type: 'unshared', sessionId, reason })
+    },
+  }
+  const registration = new WeakRef(target)
+  revocationTargets.add(registration)
+
+  function persist(change?: { share: string } | { unshare: string }): void {
     try {
-      writeStateFile(file, (current) => ({ ...current, version: FILE_VERSION, sessions: fileSessions }))
+      writeStateFile(file, current => {
+        // During reload two instances can hold different snapshots. Only an
+        // explicit share or unshare may change membership on disk.
+        const rows: Record<string, PersistedRow> = Object.assign(Object.create(null), current.sessions)
+        if (change && 'unshare' in change) {
+          delete rows[change.unshare]
+          // A manual share can precede Zen's first automatic confirmation.
+          // Publish the tombstone in the same atomic write as the removal.
+          const markers = current.conversationShares ?? []
+          if (isManagedConversation(change.unshare) && !markers.includes(change.unshare)) {
+            current = { ...current, conversationShares: [...markers, change.unshare] }
+          }
+        }
+        for (const [id, row] of sessions) {
+          const previous = rows[id]
+          if (previous === undefined && change && 'share' in change && change.share === id) {
+            rows[id] = { sharedAt: row.sharedAt, lastActivityAt: row.lastActivityAt }
+          } else if (previous?.sharedAt === row.sharedAt && previous.lastActivityAt < row.lastActivityAt) {
+            rows[id] = { sharedAt: row.sharedAt, lastActivityAt: row.lastActivityAt }
+          }
+        }
+        return { ...current, sessions: rows }
+      })
       lastWriteError = undefined
     } catch (error) {
       lastWriteError = error
@@ -190,64 +250,62 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
     persist()
   }
 
-  const store: ShareStore = {
-    shareNewConversation(sessionId) {
-      if (!isValidId(sessionId) || isVirtual(sessionId)) return false
-      const t = now()
-      let persisted: PersistedRow | undefined
-      writeStateFile(file, current => {
-        const markers = current.conversationShares ?? []
-        const existing = Object.hasOwn(current.sessions ?? {}, sessionId) ? current.sessions?.[sessionId] : undefined
-        if (markers.includes(sessionId)) {
-          if (existing !== undefined && sessions.has(sessionId)) persisted = existing
-          return current
-        }
-        persisted = existing ?? { sharedAt: t, lastActivityAt: t }
-        return {
-          ...current,
-          sessions: { ...current.sessions, [sessionId]: persisted },
-          conversationShares: [...markers, sessionId],
-        }
-      })
-      if (persisted === undefined) return false
-      if (!sessions.has(sessionId)) {
-        sessions.set(sessionId, { ...persisted, busy: false })
-        activityFlushedAt.set(sessionId, t)
-        emit({ type: 'shared', sessionId })
+  function confirmShare(sessionId: string, allowInitial: boolean): boolean {
+    if (!revocationTargets.has(registration) || !isValidId(sessionId) || isVirtual(sessionId)) return false
+    const t = now()
+    let persisted: PersistedRow | undefined
+    writeStateFile(file, current => {
+      const markers = current.conversationShares ?? []
+      const existing = Object.hasOwn(current.sessions ?? {}, sessionId) ? current.sessions?.[sessionId] : undefined
+      if (existing !== undefined && (!isPlainObject(existing) || !isFiniteNumber(existing.sharedAt) || !isFiniteNumber(existing.lastActivityAt))) return current
+      if (!allowInitial || markers.includes(sessionId)) {
+        persisted = existing
+        return current
       }
-      return true
-    },
+      persisted = existing ?? { sharedAt: t, lastActivityAt: t }
+      return {
+        ...current,
+        sessions: { ...current.sessions, [sessionId]: persisted },
+        conversationShares: [...markers, sessionId],
+      }
+    })
+    if (persisted === undefined) {
+      notifyRevocation(target, sessionId, 'manual')
+      return false
+    }
+    if (!sessions.has(sessionId)) {
+      sessions.set(sessionId, { ...persisted, busy: false })
+      activityFlushedAt.set(sessionId, t)
+      emit({ type: 'shared', sessionId })
+    }
+    return true
+  }
+
+  const store: ShareStore = {
+    shareNewConversation: id => confirmShare(id, true),
+    confirmConversationShare: id => confirmShare(id, false),
     share(sessionId) {
-      if (isVirtual(sessionId)) return false
-      if (!isValidId(sessionId)) return false
+      if (!revocationTargets.has(registration) || !isValidId(sessionId) || isVirtual(sessionId)) return false
       const t = now()
       const existing = sessions.get(sessionId)
       if (existing !== undefined) {
         existing.lastActivityAt = t
         activityFlushedAt.set(sessionId, t)
-        persist()
+        persist({ share: sessionId })
         return false
       }
       sessions.set(sessionId, { sharedAt: t, lastActivityAt: t, busy: false })
       activityFlushedAt.set(sessionId, t)
-      persist()
+      persist({ share: sessionId })
       emit({ type: 'shared', sessionId })
       return true
     },
 
     unshare(sessionId, reason) {
       if (!isValidId(sessionId) || !sessions.has(sessionId)) return false
-      const previous = sessions.get(sessionId)!
-      const previousFlush = activityFlushedAt.get(sessionId)
-      sessions.delete(sessionId)
-      activityFlushedAt.delete(sessionId)
-      persist()
-      if (lastWriteError !== undefined) {
-        sessions.set(sessionId, previous)
-        if (previousFlush !== undefined) activityFlushedAt.set(sessionId, previousFlush)
-        return false
-      }
-      emit({ type: 'unshared', sessionId, reason })
+      persist({ unshare: sessionId })
+      if (lastWriteError !== undefined) return false
+      notifyRevocation(target, sessionId, reason)
       return true
     },
 
@@ -282,6 +340,19 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
       const t = now()
       row.lastActivityAt = t
       flushActivity(sessionId, t)
+    },
+
+    restoreActivity(times) {
+      const t = now()
+      let changed = false
+      for (const [id, time] of times) {
+        const row = sessions.get(id)
+        if (!row || !isFiniteNumber(time) || time <= row.lastActivityAt || time > t) continue
+        row.lastActivityAt = time
+        activityFlushedAt.set(id, t)
+        changed = true
+      }
+      if (changed) persist()
     },
 
     setBusy(sessionId, busy) {
@@ -333,10 +404,18 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
     },
 
     subscribe(listener) {
+      if (!revocationTargets.has(registration)) return () => {}
       listeners.add(listener)
       return () => {
         listeners.delete(listener)
       }
+    },
+
+    dispose() {
+      revocationTargets.delete(registration)
+      listeners.clear()
+      sessions.clear()
+      activityFlushedAt.clear()
     },
   }
 

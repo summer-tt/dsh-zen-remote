@@ -5,28 +5,16 @@ import { responseJson, sameOriginPost } from './http.js'
 import { RelayError } from './relay-client.js'
 import type { RelayPool } from './relay-pool.js'
 import { fromVirtual } from './virtual-id.js'
+import { ADDRESS_KEYS, MAGPIE_CONTROLS_MAX_REPLY_BYTES, type MagpieControlsRequest } from './new-conversation/magpie.js'
 
-export const MAGPIE_CONTROLS_PATH = '/api/magpie-session-controls'
+export { MAGPIE_CONTROLS_PATH, MAGPIE_CONTROLS_MAX_REPLY_BYTES, magpieControlsFetchRequest, type MagpieControlsRequest } from './new-conversation/magpie.js'
 export const MAGPIE_CONTROLS_METHOD = 'magpieControls'
 export const REMOTE_MODEL_CONTROLS_ROUTE = '/_dsh/zen-remote/model-controls'
 const MAX_BODY_BYTES = 4096
-export const MAGPIE_CONTROLS_MAX_REPLY_BYTES = 32 * 1024
 
-const ADDRESS_KEYS = ['sessionId', 'provider', 'model'] as const
 const validId = (value: unknown): value is string => typeof value === 'string' && value.length <= 512
   && value.trim() === value && value !== '' && !/[\p{Cc}]/u.test(value)
 const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
-
-interface MagpieControlsInput extends Record<string, unknown> {
-  sessionId: string
-  provider: string
-  model: string
-}
-
-export interface MagpieControlsRequest {
-  method: 'GET' | 'POST'
-  input: MagpieControlsInput
-}
 
 function validChange(key: string, value: unknown): boolean {
   switch (key) {
@@ -56,15 +44,6 @@ export function parseMagpieControlsRequest(raw: unknown): MagpieControlsRequest 
     if (Object.keys(extra).length !== 2 || (field !== 'speed' && field !== 'contextWindow') || !validChange(field, value)) return undefined
   }
   return { method, input: { sessionId, provider, model, ...extra } }
-}
-
-export function magpieControlsFetchRequest(request: MagpieControlsRequest, signal: AbortSignal): Request {
-  const url = new URL(MAGPIE_CONTROLS_PATH, 'http://relay.local')
-  if (request.method === 'GET') {
-    for (const key of ADDRESS_KEYS) url.searchParams.set(key, request.input[key])
-    return new Request(url, { signal })
-  }
-  return new Request(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request.input), signal })
 }
 
 async function readInput(req: IncomingMessage, url: URL): Promise<unknown> {

@@ -87,7 +87,7 @@ const rejectedBeforeCreation = new Set([
   'bad-request', 'body-too-large', 'origin-rejected', 'remote-mismatch', 'remote-unsupported',
   'references-require-session', 'draft-reference-not-shared', 'workspace-not-found', 'model-unavailable', 'draft-images-unsupported',
   'draft-model-controls-rejected', 'draft-model-controls-unsupported', 'preset-unavailable',
-  'draft-permissions-unsupported',
+  'draft-permissions-unsupported', 'first-prompt-unsupported',
 ])
 
 async function call<T>(url: string, input?: unknown, signal?: AbortSignal): Promise<T> {
@@ -974,6 +974,9 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
           return { ok: false as const, message }
         }
         if (existing === null && rejectedBeforeCreation.has(code)) releasePending()
+        if (code === 'first-prompt-unsupported') return { ok: false as const, message: zh
+          ? '所选 Host 的 DSH Core 不支持提交首条消息。请升级该 Host 的 DSH Core 后重试。'
+          : 'This Host cannot accept the first message. Upgrade DSH Core on the selected Host and retry.' }
         if (code === 'draft-permission-denied' || code === 'draft-permissions-unsupported') {
           const rejected = existing === null && code === 'draft-permissions-unsupported'
           if (isCurrent()) {
@@ -1011,6 +1014,12 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
             ? '所选 Host 的模型控件已变更，请重新选择窗口和速度后发送。'
             : 'Model controls changed on this Host. Review the window and speed settings, then send again.' }
         }
+        if (code === 'draft-model-controls-invalid') return { ok: false as const, message: zh
+          ? '会话的模型设置已变更。请在所选 Host 恢复上次提交的窗口和速度后重试。'
+          : 'The session’s model controls changed. Restore the previous window and speed on this Host and retry.' }
+        if (code === 'draft-model-controls-unavailable') return { ok: false as const, message: zh
+          ? '所选 Host 无法确认会话的模型设置。请检查 Magpie 是否可用后重试。'
+          : 'This Host could not confirm the session’s model controls. Check that Magpie is available and retry.' }
         if (code === 'draft-images-unsupported') {
           // A retry can reach this branch after the Host loses image support.
           // Release the frozen request so the visible images become removable,
