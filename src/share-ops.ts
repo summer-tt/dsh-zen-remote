@@ -21,14 +21,18 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks'
+import type { SessionLogOffset } from '@deepseek-ai/dsh-session'
+import type { ObservableSession, ParentIndex } from './activity.js'
 import type { ShareStore } from './share-store.js'
 
-/** The slice of a live agent the busy restore reads. Declared structurally
- * so this module never imports DSH types and the tests can feed plain
- * objects — the same discipline as activity.ts's ObservableSession. */
+/** Live status restores busy flags. Hosts with range reads can also repair idle clocks. */
 export interface AgentStatusLike {
   id?: unknown
   status?: unknown
+  session?: ObservableSession & {
+    seq?: SessionLogOffset
+    readEvents?(from: SessionLogOffset, end: SessionLogOffset): Promise<readonly { type: string; time: number }[]>
+  }
 }
 
 /** The slice of a DSH session header the share decision reads. Field names
@@ -137,6 +141,43 @@ export function restoreBusy(store: ShareStore, listAgents: () => readonly AgentS
   for (const entry of store.list()) {
     if (running.has(entry.sessionId)) store.setBusy(entry.sessionId, true)
   }
+}
+
+/** Subscribe to live events first. Restore parent links and busy flags synchronously,
+ * then recover clocks from the last event of each accessible live Session. */
+export function restoreLiveActivity(
+  store: ShareStore,
+  parents: ParentIndex,
+  listAgents: () => readonly AgentStatusLike[],
+  warn: (error: unknown) => void,
+): () => void {
+  let active = true
+  const restore = async () => {
+    const agents = listAgents()
+    restoreBusy(store, () => agents)
+    for (const agent of agents) parents.observe(agent?.session)
+    const times = new Map<string, number>()
+    await Promise.all(agents.map(async agent => {
+      const session = agent?.session
+      const id = session?.id
+      const end = session?.seq
+      if (typeof id !== 'string' || !session?.readEvents || !end || !store.isAccessible(id, parents.parentOf)) return
+      try {
+        const [event] = await session.readEvents((end - 1) as SessionLogOffset, end)
+        if (!active || !event || event.type === 'session/end-seed') return
+        let current: string | undefined = id
+        for (let depth = 0; current && depth <= 16; depth++) {
+          if (store.isShared(current)) times.set(current, Math.max(times.get(current) ?? 0, event.time))
+          current = parents.parentOf(current)
+        }
+      } catch (error) {
+        if (active) warn(error)
+      }
+    }))
+    if (active) store.restoreActivity(times)
+  }
+  void restore().catch(error => { if (active) warn(error) })
+  return () => { active = false }
 }
 
 export interface DeferredRewindTracker {

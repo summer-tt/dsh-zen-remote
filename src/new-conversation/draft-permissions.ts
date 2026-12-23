@@ -47,6 +47,28 @@ interface HostPresets {
   set(session: unknown, preset: string): void
 }
 
+/** On a blank Session only the missing selection or the single default pinned by
+ * agent/created may be initialized. A later edit, even back to the default, wins. */
+async function preparePermission(session: unknown, service: HostPresets, preset: string, defaultPreset: string | undefined) {
+  const log = session as { seq: number; readEvents(): Promise<readonly { type: string; data: { preset?: string } }[]> }
+  const end = log.seq
+  const events = await log.readEvents()
+  const changes = events.filter(event => ['permission/preset', 'sandbox/mode', 'approval/policy'].includes(event.type))
+  const pinned = defaultPreset !== undefined && changes.length === 3 && changes[0].type === 'permission/preset'
+    && changes[0].data.preset === defaultPreset && changes[1].type === 'sandbox/mode' && changes[2].type === 'approval/policy'
+  return (phase: 'publish' | 'prompt') => {
+    if (changes.length !== 0 && service.current(session) === preset) return
+    const fresh = phase === 'publish' && changes.length === 0
+    if (log.seq !== end || (!fresh && !(pinned && service.current(session) === defaultPreset))) {
+      throw new NewConversationError(409, 'draft-permission-changed', 'The reserved session permission changed before the first message')
+    }
+    service.set(session, preset)
+    if (service.current(session) !== preset) {
+      throw new NewConversationError(409, 'draft-permission-changed', 'The Host did not apply the requested permission')
+    }
+  }
+}
+
 function isFullAccess(spec: ReturnType<HostPresets['resolve']>): boolean {
   return spec.sandbox === 'danger-full-access' && spec.approval === 'never'
 }
@@ -74,7 +96,7 @@ export function createDraftPermissionPolicy(getPresets: () => unknown, hasWorksp
       const spec = result.service.resolve(preset)
       return {
         fullAccess: isFullAccess(spec),
-        apply(session: unknown) { result.service.set(session, preset) },
+        prepare(session: unknown) { return preparePermission(session, result.service, preset, result.defaultPreset) },
         matches(session: unknown) { return result.service.current(session) === preset },
       }
     },

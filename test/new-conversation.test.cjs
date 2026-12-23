@@ -28,7 +28,7 @@ const screenshot = {
   data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWOQlJQEAACaAEy6nTjCAAAAAElFTkSuQmCC',
 }
 
-async function fixture(t, { agentCtx = {}, journalSubdir = '' } = {}) {
+async function fixture(t, { journalSubdir = '' } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'zr-conversation-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const journalDirectory = join(directory, journalSubdir)
@@ -36,83 +36,138 @@ async function fixture(t, { agentCtx = {}, journalSubdir = '' } = {}) {
   const log = []
   const stored = new Map()
   const live = new Map()
+  const admitted = []
+  const prompts = []
+  const chains = new Map()
+  const modelControlsValues = {
+    speed: { options: ['standard', 'fast'], value: 'fast' },
+    contextWindow: { options: [272000, 500000], value: 500000 },
+  }
   const currentModel = { provider: 'other', model: 'default' }
   const workspace = {
     path: directory,
     sessionIds: [],
     attachSession: async (id) => { workspace.sessionIds.push(id); log.push(['attach', id]) },
   }
+  function remoteError(code, details, cause) {
+    return Object.assign(new Error(code), {
+      isDSHRemoteError: true,
+      code,
+      ...(details === undefined ? {} : { details }),
+      ...(cause === undefined ? {} : { cause }),
+    })
+  }
+
+  function sessionFor(input) {
+    let model = input.initialModelSelection
+    const session = {
+      header: {
+        id: input.sessionId,
+        cwd: workspace.path,
+        ...(input.agentPreset === undefined ? {} : { agentPreset: input.agentPreset }),
+      },
+      events: [{ type: 'model/selection', data: model }],
+      get seq() { return session.events.length },
+      async readEvents() { return session.events },
+      model: {
+        current: () => model,
+        select(value) {
+          model = value
+          session.events.push({ type: 'model/selection', data: value })
+        },
+      },
+    }
+    return session
+  }
+  function inOrder(id, operation) {
+    const prior = chains.get(id) ?? Promise.resolve()
+    const result = prior.then(operation)
+    const settled = result.then(() => undefined, () => undefined)
+    chains.set(id, settled)
+    settled.then(() => { if (chains.get(id) === settled) chains.delete(id) })
+    return result
+  }
+  async function admitFirstPrompt(input, hooks = {}) {
+    return inOrder(input.sessionId, async () => {
+      admitted.push(input)
+      log.push(['admit', input])
+      await hooks.authorize?.()
+      if (prompts.some(prompt => prompt.sessionId === input.sessionId && prompt.requestId === input.prompt.requestId)) {
+        if (!workspace.sessionIds.includes(input.sessionId)) throw remoteError('session/reuse-conflict')
+        await hooks.authorize?.()
+        log.push(['replayed', input.sessionId])
+        return { sessionId: input.sessionId, accepted: true, replayed: true }
+      }
+      let session = stored.get(input.sessionId)
+      if (session !== undefined && (session.header.cwd !== workspace.path || session.header.agentPreset !== input.agentPreset)) {
+        throw remoteError('session/reuse-conflict')
+      }
+      if (session === undefined) session = sessionFor(input)
+      if (!live.has(input.sessionId)) {
+        await hooks.beforePublish?.(session)
+        stored.set(input.sessionId, session)
+        live.set(input.sessionId, session)
+        log.push(['publish', input.sessionId])
+      }
+      await hooks.authorize?.()
+      if (!workspace.sessionIds.includes(input.sessionId)) {
+        try { await workspace.attachSession(input.sessionId) } catch (cause) {
+          throw remoteError('session/workspace-attach-failed', { sessionId: input.sessionId, workspaceId: input.workspaceId }, cause)
+        }
+      }
+      await hooks.authorize?.()
+      await hooks.beforePrompt?.(session)
+      await hooks.authorize?.()
+      const prompt = {
+        sessionId: input.sessionId, requestId: input.prompt.requestId, content: input.prompt.content,
+        ...(input.prompt.clientTimeZone === undefined ? {} : { clientTimeZone: input.prompt.clientTimeZone }),
+      }
+      prompts.push(prompt)
+      session.events.push({ type: 'agent/inbox/spliced', data: { inserted: [{ source: { kind: 'user', rpcId: input.prompt.requestId } }] } })
+      log.push(['prompt', input.initialModelSelection, prompt])
+      return { sessionId: input.sessionId, accepted: true, replayed: false }
+    })
+  }
+  const connectionService = {
+    createSharedFetchHandler(channel) {
+      assert.equal(channel, '/api')
+      return {
+        fetch: async (request) => {
+          const url = new URL(request.url)
+          assert.equal(request.method, 'GET')
+          assert.equal(url.pathname, '/api/magpie-session-controls')
+          assert.ok(url.searchParams.get('sessionId'))
+          assert.equal(url.searchParams.get('provider'), selection.provider)
+          assert.equal(url.searchParams.get('model'), selection.model)
+          return Response.json({ ok: true, value: modelControlsValues })
+        },
+      }
+    },
+  }
   const services = {
     workspaceRegistry: { get: (id) => (id === request.workspaceId ? workspace : undefined), archivedSessionIds: [] },
-    agents: {
-      get: (id) => live.get(id),
-      create: async (options) => {
-        const { sessionId: id } = options
-        assert.equal(stored.has(id), false)
-        const journal = await readdir(journalDirectory)
-        assert.ok(journal.some(file => file.endsWith('.json')))
-        const state = { header: { id, ...options.meta }, events: [] }
-        stored.set(id, state)
-        log.push(['create', id])
-        return publish(state, options)
-      },
-      resume: async (options) => {
-        log.push(['resume', options.resumeSessionId])
-        return publish(stored.get(options.resumeSessionId), options)
-      },
-    },
+    fs: { resolve: async (path) => path, processPath: (target) => target },
     llm: {
       listModels: async (provider) => (provider === selection.provider ? [{ id: selection.model }] : []),
       resolveCallConfig: async (model) => assert.deepEqual(model, selection),
     },
     sessionPersistence: { stat: async (id) => stored.get(id) },
-    sessions: { flush: async (session) => { log.push(['flush', session.header.id]); return true } },
-    sessionQuery: {
-      observeSession: async (id) => ({
-        events: stored.get(id).events,
-        [Symbol.dispose]: () => { log.push(['observation disposed', id]) },
-      }),
-    },
-    agentPresets: {
-      resolve: async (id) => ({ id: id ?? 'default-preset' }),
-      mount: async (_ctx, id) => { log.push(['mount', id]) },
-    },
+    agentPresets: { resolve: async (id) => ({ id: id ?? 'default-preset' }) },
     agentDefaultModel: { currentSelection: () => currentModel, saveSelection: () => assert.fail('updated Host default') },
-    sessionController: {
-      prompt: async (prompt) => {
-        const agent = live.get(prompt.sessionId)
-        log.push(['prompt', agent.model.current(), prompt])
-        const source = { kind: 'user', rpcId: prompt.requestId }
-        agent.session.events.push({ type: 'agent/inbox/spliced', data: { inserted: [{ source }] } })
-        return { accepted: true }
-      },
-    },
-  }
-  async function publish(session, options) {
-    let model = session.events.findLast(event => event.type === 'model/selection')?.data ?? options.agentOptions
-    const agent = { id: session.header.id, session, model: {
-      current: () => model,
-      select: (value) => {
-        assert.equal(live.has(agent.id), false)
-        model = value
-        session.events.push({ type: 'model/selection', data: value })
-        log.push(['select', model])
-      },
-    } }
-    await options.setup(agentCtx, agent)
-    live.set(agent.id, agent)
-    log.push(['publish', agent.id])
-    return { agent }
+    sessionController: { admitFirstPrompt },
+    connection: connectionService,
   }
   const newHost = () => new NewConversationHost({
     get: (key) => services[key], journalDirectory,
-    installModelSelection: () => { log.push(['install notice']) },
   })
-  return { directory, log, stored, live, currentModel, workspace, services, newHost }
+  return {
+    directory, journalDirectory, log, stored, live, admitted, prompts, currentModel, workspace, services, newHost, remoteError,
+    modelControlsValues, connectionService,
+  }
 }
 
 test('draft controls describe defaults without a Session and initialize explicit values before the first prompt', async (t) => {
-  const { newHost, log, services, live } = await fixture(t)
+  const { newHost, log, services, live, admitted } = await fixture(t)
   const selected = { contextWindow: 500000, speed: 'fast' }
   const defaults = { contextWindow: { options: [272000, 500000], value: 272000 }, speed: { options: ['standard', 'fast'], value: 'standard' } }
   const applied = new Map()
@@ -130,25 +185,24 @@ test('draft controls describe defaults without a Session and initialize explicit
   assert.deepEqual(await host.describeModelControls({ ...address, workspaceId: request.workspaceId }), defaults)
   await assert.rejects(host.describeModelControls({ ...address, workspaceId: 'missing' }), { code: 'workspace-not-found' })
   assert.deepEqual(log, [])
-  const prompt = services.sessionController.prompt
-  services.sessionController.prompt = async (input, signal) => {
-    assert.deepEqual(applied.get(input.sessionId), selected)
-    assert.deepEqual(live.get(input.sessionId).model.current(), selection)
-    return prompt(input, signal)
-  }
   const payload = { ...request, agentPreset: 'chosen', modelControls: selected }
   const first = await host.submit('owner', payload)
+  const id = first.sessionId
   assert.deepEqual(await newHost().submit('owner', { ...payload, modelControls: { speed: 'fast', contextWindow: 500000 } }), first)
   await assert.rejects(newHost().submit('owner', { ...payload, modelControls: { speed: 'standard' } }), { code: 'creation-conflict' })
   const names = log.map(([name]) => name)
   assert.equal(names.filter(name => name === 'initialize controls').length, 1)
   assert.equal(names.filter(name => name === 'prompt').length, 1)
-  assert.ok(names.indexOf('mount') < names.indexOf('initialize controls'))
+  assert.deepEqual(applied.get(id), selected)
+  assert.deepEqual(live.get(id).model.current(), selection)
+  assert.deepEqual(admitted.map(input => input.initialModelSelection), [selection])
+  assert.ok(names.indexOf('validate controls') < names.indexOf('initialize controls'))
   assert.ok(names.indexOf('initialize controls') < names.indexOf('publish'))
+  assert.ok(names.indexOf('publish') < names.indexOf('prompt'))
 })
 
-test('a failed controls seed resumes the reservation before sending the first prompt', async (t) => {
-  const { newHost, log, services } = await fixture(t)
+test('a failed controls seed keeps the reservation and retries before publishing or prompting', async (t) => {
+  const { newHost, log, services, admitted } = await fixture(t)
   let writes = 0
   services.magpieDraftModelControls = {
     describe() { return {} }, validate() {},
@@ -156,9 +210,10 @@ test('a failed controls seed resumes the reservation before sending the first pr
   }
   const payload = { ...request, modelControls: { speed: 'fast' } }
   await assert.rejects(newHost().submit('owner', payload), /write failed/)
-  assert.equal(log.some(([name]) => name === 'prompt' || name === 'attach'), false)
+  assert.equal(log.some(([name]) => name === 'prompt' || name === 'attach' || name === 'publish'), false)
   const { sessionId } = await newHost().submit('owner', payload)
-  assert.deepEqual(log.filter(([name]) => name === 'create' || name === 'resume'), [['create', sessionId], ['resume', sessionId]])
+  assert.equal(admitted.length, 2)
+  assert.deepEqual(log.filter(([name]) => name === 'publish'), [['publish', sessionId]])
   assert.equal(log.filter(([name]) => name === 'prompt').length, 1)
   assert.equal(writes, 2)
 })
@@ -176,35 +231,11 @@ test('invalid draft settings and older Magpie installs cannot enqueue a prompt w
   await assert.rejects(newHost().submit('owner', payload), { code: 'draft-model-controls-rejected' })
   assert.deepEqual(await readdir(directory), [])
   assert.deepEqual(log, [])
-  assert.ok((await newHost().submit('owner', request)).sessionId)
-})
-
-test('loads the public model-selection listener from the launched DSH package and matches the live registry', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'zr-agent-package-'))
-  t.after(() => rm(root, { recursive: true, force: true }))
-  const directory = join(root, 'node_modules', '@deepseek-ai', 'dsh-agent')
-  await mkdir(directory, { recursive: true })
-  const entrypoint = join(root, 'dsh.mjs')
-  const modulePath = join(directory, 'index.mjs')
-  await writeFile(entrypoint, '')
-  await writeFile(join(directory, 'package.json'), JSON.stringify({ main: './index.mjs' }))
-  await writeFile(modulePath, `
-    export default class AgentRegistry {}
-    export class AgentModel {}
-    export function installModelSelection(ctx) { ctx.installed = true }
-  `)
-  const { loadHostModelSelection } = await import('../lib/new-conversation/model-selection.js')
-  const { default: AgentRegistry } = await import(pathToFileURL(modulePath).href)
-  const ctx = {}
-  const install = await loadHostModelSelection(new AgentRegistry(), entrypoint)
-  install(ctx)
-  assert.equal(ctx.installed, true)
-  await assert.rejects(loadHostModelSelection({}, entrypoint), /active DSH Agent registry/)
-  await assert.rejects(loadHostModelSelection(new AgentRegistry(), ''), /entry point is unavailable/)
+  assert.match((await newHost().submit('owner', request)).sessionId, /^zen-conversation-/u)
 })
 
 test('an explicit permission is validated and applied before the first prompt, including retries', async (t) => {
-  const { services, newHost, log } = await fixture(t)
+  const { services, newHost, log, live, admitted } = await fixture(t)
   const { createDraftPermissionPolicy } = require('../lib/new-conversation/draft-permissions.js')
   const presets = new WeakMap()
   const alias = 'custom-full'
@@ -231,23 +262,38 @@ test('an explicit permission is validated and applied before the first prompt, i
   assert.deepEqual(await policy.catalog('device-2', request.workspaceId), catalog)
   await assert.rejects(policy.catalog('device-1', 'other-workspace'), { code: 'workspace-not-found' })
   await assert.rejects(policy.resolve('', request.workspaceId, mode), { code: 'forbidden' })
-  const prompt = services.sessionController.prompt
-  services.sessionController.prompt = req => {
-    assert.equal(hostPresets.current(services.agents.get(req.sessionId).session), mode)
-    return prompt(req)
-  }
+  const admit = services.sessionController.admitFirstPrompt
+  const reviewed = []
+  services.sessionController.admitFirstPrompt = (input, hooks) => admit(input, {
+    authorize: () => hooks.authorize(),
+    beforePublish: async session => {
+      await hooks.beforePublish(session)
+      assert.equal(hostPresets.current(session), mode)
+      reviewed.push('beforePublish')
+    },
+    beforePrompt: async session => {
+      assert.equal(hostPresets.current(session), mode)
+      await hooks.beforePrompt(session)
+      assert.equal(hostPresets.current(session), mode)
+      reviewed.push('beforePrompt')
+    },
+  })
   const result = await host.submit('device-1', input, opts)
+  assert.equal(result.sessionId, admitted[0].sessionId)
+  assert.deepEqual(reviewed, ['beforePublish', 'beforePrompt'])
+  assert.equal(hostPresets.current(live.get(result.sessionId)), mode)
   assert.deepEqual(await host.submit('device-1', input, opts), result)
+  assert.deepEqual(reviewed, ['beforePublish', 'beforePrompt'])
   assert.ok(log.findIndex(([op]) => op === 'permission') < log.findIndex(([op]) => op === 'publish'))
+  assert.ok(log.findIndex(([op]) => op === 'permission') < log.findIndex(([op]) => op === 'prompt'))
   assert.equal(log.filter(([op]) => op === 'prompt').length, 1)
   assert.equal(log.filter(([op]) => op === 'permission').length, 1)
   await assert.rejects(host.submit('device-1', request, opts), { code: 'creation-conflict' })
-  services.sessionController.prompt = req => {
-    assert.equal(hostPresets.current(services.agents.get(req.sessionId).session), 'danger-full-access')
-    return prompt(req)
-  }
-  await host.submit('device-1', { ...request, creationRequestId: 'legacy' }, opts)
+  services.sessionController.admitFirstPrompt = admit
+  const legacy = await host.submit('device-1', { ...request, creationRequestId: 'legacy' }, opts)
+  assert.equal(hostPresets.current(live.get(legacy.sessionId)), 'danger-full-access')
   assert.equal(log.filter(([op]) => op === 'permission').length, 1)
+  assert.equal(log.filter(([op]) => op === 'prompt').length, 2)
 })
 
 test('validates wire fields, including non-empty text and no caller-selected Session ID', async () => {
@@ -272,127 +318,956 @@ test('validates draft images without accepting caller-supplied attachment refere
   }
 })
 
-test('a model that rejects images is detected before creating a Session', async (t) => {
-  const { services, stored, newHost } = await fixture(t)
+test('a model that rejects images is detected before reserving a Session', async (t) => {
+  const { services, stored, admitted, newHost } = await fixture(t)
   services.llm.resolveModelInfo = async () => ({ inputModalities: ['text'] })
   await assert.rejects(newHost().submit('owner', { ...request, images: [screenshot] }), { code: 'draft-model-no-images' })
   assert.equal(stored.size, 0)
+  assert.equal(admitted.length, 0)
   await newHost().submit('owner', request)
   assert.equal(stored.size, 1)
 })
 
-test('records Session-local selection and preset before publication, admits once, and shares only after flushing', async (t) => {
-  const { directory, log, stored, currentModel, newHost } = await fixture(t)
+test('submits only through Host-only admission with the reserved identity, model, preset, and prompt, then shares after acceptance', async (t) => {
+  const { directory, log, stored, live, admitted, currentModel, workspace, newHost, services } = await fixture(t)
+  for (const unavailable of ['agents', 'sessions', 'sessionQuery']) assert.equal(services[unavailable], undefined)
   const host = newHost()
   const options = { confirmShare: (sessionId, state) => { log.push(['share', sessionId, state]) } }
-  const payload = { ...request, agentPreset: 'custom' }
+  const payload = { ...request, agentPreset: 'custom', clientTimeZone: 'Asia/Shanghai' }
   const [first, duplicate] = await Promise.all([host.submit('device-1', payload, options), host.submit('device-1', payload, options)])
   assert.deepEqual(first, duplicate)
   const id = first.sessionId
   assert.equal(host.isManaged(id), true)
   assert.equal(stored.get(id).header.agentPreset, 'custom')
-  assert.deepEqual(log.map(event => event[0]), ['create', 'install notice', 'mount', 'select', 'flush', 'publish', 'attach', 'prompt', 'flush', 'share', 'share'])
-  assert.deepEqual(log.find(event => event[0] === 'prompt'), ['prompt', selection,
-    { sessionId: id, requestId: request.requestId, mode: 'queue', content: [{ type: 'text', text: request.text }] }])
+  assert.equal(stored.get(id).header.cwd, directory)
+  assert.deepEqual(admitted.map(({ sessionId, workspaceId, agentPreset, initialModelSelection, prompt }) => ({
+    sessionId, workspaceId, agentPreset, initialModelSelection, prompt,
+  })), [{
+    sessionId: id, workspaceId: request.workspaceId, agentPreset: 'custom', initialModelSelection: selection,
+    prompt: { requestId: request.requestId, content: [{ type: 'text', text: request.text }], clientTimeZone: 'Asia/Shanghai' },
+  }])
+  assert.deepEqual(log.map(event => event[0]), ['admit', 'publish', 'attach', 'prompt', 'share', 'share'])
+  assert.deepEqual(log.find(event => event[0] === 'prompt'), ['prompt', selection, {
+    sessionId: id, requestId: request.requestId, content: [{ type: 'text', text: request.text }], clientTimeZone: 'Asia/Shanghai',
+  }])
   assert.deepEqual(log.slice(-2), [['share', id, 'initial'], ['share', id, 'confirmed']])
   assert.deepEqual(currentModel, { provider: 'other', model: 'default' })
+  assert.deepEqual(live.get(id).model.current(), selection)
+  assert.deepEqual(workspace.sessionIds, [id])
   const journalFile = (await readdir(directory)).find(file => file.endsWith('.json'))
   assert.ok(journalFile)
   const manifest = await readFile(join(directory, journalFile), 'utf8')
-  assert.ok(!manifest.includes(request.text) && !manifest.includes('device-1'))
+  assert.ok(!manifest.includes(request.text) && !manifest.includes('device-1') && !manifest.includes('Asia/Shanghai'))
   await assert.rejects(host.submit('device-1', { ...payload, text: 'different' }), { code: 'creation-conflict' })
-  assert.notEqual((await host.submit('device-2', payload)).sessionId, id)
+  const other = await host.submit('device-2', payload)
+  assert.notEqual(other.sessionId, id)
+  assert.equal(admitted.length, 2)
 })
 
-test('rejects unauthorized or unavailable input before writing a Session', async (t) => {
-  const { directory, stored, newHost } = await fixture(t)
+test('rejects unauthorized or unavailable input before reserving a Session', async (t) => {
+  const { directory, stored, admitted, newHost, services } = await fixture(t)
   const host = newHost()
   await assert.rejects(host.submit('device-1', request, { authorize: () => { throw new Error('no longer authorized') } }), /no longer authorized/)
   await assert.rejects(host.submit('device-1', { ...request, workspaceId: 'missing' }), { code: 'workspace-not-found' })
   await assert.rejects(host.submit('device-1', { ...request, model: { ...selection, model: 'missing' } }), { code: 'model-unavailable' })
+  const resolveCallConfig = services.llm.resolveCallConfig
+  services.llm.resolveCallConfig = async () => { throw new Error('adapter refused the model') }
+  await assert.rejects(host.submit('device-1', { ...request, creationRequestId: 'bad-config' }), { code: 'model-unavailable' })
+  services.llm.resolveCallConfig = resolveCallConfig
+  services.agentPresets.resolve = async () => { throw new Error('missing preset') }
+  await assert.rejects(host.submit('device-1', { ...request, creationRequestId: 'bad-preset', agentPreset: 'gone' }), { code: 'preset-unavailable' })
+  services.agentPresets.resolve = async () => ({ id: 'broken-preset', broken: 'missing files' })
+  await assert.rejects(host.submit('device-1', { ...request, creationRequestId: 'broken-preset', agentPreset: 'broken' }), { code: 'preset-unavailable' })
   assert.equal(stored.size, 0)
+  assert.equal(admitted.length, 0)
   assert.deepEqual(await readdir(directory), [])
 })
 
-test('resumes the same reservation after a partial create and attachment failure', async (t) => {
-  const { log, live, stored, workspace, services, newHost } = await fixture(t)
-  const flush = services.sessions.flush
-  services.sessions.flush = async () => { throw new Error('selection flush failed') }
-  await assert.rejects(newHost().submit('device-1', request), /selection flush failed/)
-  const [id] = stored.keys()
-  stored.get(id).events.length = 0
-  services.sessions.flush = flush
+test('resumes the same reservation after a partial publish and attachment failure without a duplicate prompt', async (t) => {
+  const { directory, log, live, stored, admitted, prompts, workspace, services, newHost } = await fixture(t)
+  let beforePublish = 0
+  let beforePrompt = 0
+  const admit = services.sessionController.admitFirstPrompt
+  services.sessionController.admitFirstPrompt = (input, hooks) => admit(input, {
+    authorize: hooks.authorize,
+    beforePublish: async session => { beforePublish++; await hooks.beforePublish(session) },
+    beforePrompt: async session => { beforePrompt++; await hooks.beforePrompt(session) },
+  })
   const attach = workspace.attachSession
   workspace.attachSession = async () => { throw new Error('attach failed') }
-  await assert.rejects(newHost().submit('device-1', request), /attach failed/)
+  const host = newHost()
+  await assert.rejects(host.submit('device-1', request), { status: 503, code: 'persistence-unavailable' })
+  const [id] = stored.keys()
+  assert.equal(live.has(id), true)
+  assert.deepEqual(workspace.sessionIds, [])
+  assert.deepEqual([beforePublish, beforePrompt, prompts.length], [1, 0, 0])
+  const files = await readdir(directory)
+  assert.ok(files.some(file => file.endsWith('.json')))
+  assert.equal(files.some(file => file.endsWith('.prompt')), false)
   workspace.attachSession = attach
-  live.clear()
-  assert.deepEqual(await newHost().submit('device-1', request), { sessionId: id })
+  assert.deepEqual(await host.submit('device-1', request), { sessionId: id })
+  assert.equal(admitted.length, 2)
+  assert.deepEqual([beforePublish, beforePrompt, prompts.length], [1, 1, 1])
+  assert.deepEqual(log.filter(([name]) => name === 'publish'), [['publish', id]])
   assert.equal(stored.size, 1)
-  assert.equal(log.filter(event => event[0] === 'prompt').length, 1)
-  assert.ok(log.filter(event => event[0] === 'resume').every(event => event[1] === id))
   assert.deepEqual(workspace.sessionIds, [id])
 })
 
-test('recovers a durable inbox receipt after losing the prompt response and uses the recorded share state', async (t) => {
-  const { log, stored, live, services, newHost } = await fixture(t)
-  const prompt = services.sessionController.prompt
-  services.sessionController.prompt = async (...args) => {
-    await prompt(...args)
-    throw new Error('Lost response')
+test('recovers a durable Core receipt after losing the response and uses the recorded share state', async (t) => {
+  const { log, stored, live, admitted, prompts, workspace, services, newHost } = await fixture(t)
+  const base = services.sessionController.admitFirstPrompt
+  let calls = 0
+  services.sessionController.admitFirstPrompt = async (input, hooks) => {
+    calls++
+    if (calls === 1) {
+      await base(input, hooks)
+      throw new Error('Lost response')
+    }
+    return base(input, hooks)
   }
-  await assert.rejects(newHost().submit('device-1', request), /Lost response/)
+  const host = newHost()
+  await assert.rejects(host.submit('device-1', request), /Lost response/)
   const [id] = stored.keys()
-  live.clear()
-  services.llm.listModels = async () => []
+  assert.deepEqual([prompts.length, admitted.length], [1, 1])
+  assert.equal(live.has(id), true)
   let shareState
-  await assert.rejects(newHost().submit('device-1', request, { confirmShare: (sessionId, state) => {
+  await assert.rejects(host.submit('device-1', request, { confirmShare: (sessionId, state) => {
     assert.equal(sessionId, id)
     shareState = state
     throw new Error('Unsure whether share landed')
   } }), /Unsure whether share landed/)
   assert.equal(shareState, 'initial')
-  assert.deepEqual(await newHost().submit('device-1', request, { confirmShare: (sessionId, state) => {
+  assert.deepEqual([calls, prompts.length], [2, 1])
+  assert.deepEqual(log.filter(([event]) => event === 'replayed'), [['replayed', id]])
+  assert.deepEqual(await host.submit('device-1', request, { confirmShare: (sessionId, state) => {
     assert.equal(sessionId, id)
     assert.equal(state, 'recovering')
   } }), { sessionId: id })
-  await assert.rejects(newHost().submit('device-1', request, { confirmShare: (_sessionId, state) => {
+  await assert.rejects(host.submit('device-1', request, { confirmShare: (_sessionId, state) => {
     assert.equal(state, 'confirmed')
     throw new Error('Share revoked')
   } }), /Share revoked/)
-  assert.equal(log.filter(event => event[0] === 'prompt').length, 1)
+  assert.equal(calls, 2)
+  assert.equal(prompts.length, 1)
+  assert.deepEqual(workspace.sessionIds, [id])
+  assert.deepEqual(log.filter(event => event[0] === 'prompt').map(([, , prompt]) => prompt), [
+    { sessionId: id, requestId: request.requestId, content: [{ type: 'text', text: request.text }] },
+  ])
 })
 
 test('image-only submission reuses the accepted request ID after a lost response', async (t) => {
-  const { log, stored, services, newHost } = await fixture(t)
+  const { log, stored, admitted, prompts, services, newHost } = await fixture(t)
   const payload = { ...request, text: '', images: [screenshot] }
-  const admit = services.sessionController.prompt
-  services.sessionController.prompt = async (...args) => {
-    await admit(...args)
-    throw new Error('Lost response')
+  const base = services.sessionController.admitFirstPrompt
+  let calls = 0
+  services.sessionController.admitFirstPrompt = async (input, hooks) => {
+    calls++
+    if (calls === 1) {
+      await base(input, hooks)
+      throw new Error('Lost response')
+    }
+    return base(input, hooks)
   }
-  await assert.rejects(newHost().submit('owner', payload), /Lost response/)
+  const host = newHost()
+  await assert.rejects(host.submit('owner', payload), /Lost response/)
   const [sessionId] = stored.keys()
-  assert.deepEqual(await newHost().submit('owner', payload), { sessionId })
+  assert.equal(prompts.length, 1)
+  assert.deepEqual(prompts[0], { sessionId, requestId: request.requestId, content: [screenshot] })
+  assert.deepEqual(await host.submit('owner', payload), { sessionId })
+  assert.equal(calls, 2)
+  assert.equal(prompts.length, 1)
+  assert.deepEqual(log.filter(([event]) => event === 'replayed'), [['replayed', sessionId]])
   assert.deepEqual(log.filter(([event]) => event === 'prompt').map(([, , prompt]) => prompt), [
-    { sessionId, requestId: request.requestId, mode: 'queue', content: [screenshot] },
+    { sessionId, requestId: request.requestId, content: [screenshot] },
   ])
-  await assert.rejects(newHost().submit('owner', { ...payload, images: [{ ...screenshot, data: 'QQ==' }] }), { code: 'creation-conflict' })
+  await assert.rejects(host.submit('owner', { ...payload, images: [{ ...screenshot, data: 'QQ==' }] }), { code: 'creation-conflict' })
+  assert.equal(admitted.length, 2)
+  assert.equal(prompts.length, 1)
 })
 
-test('requires a persistence acknowledgement before sharing or returning', async (t) => {
-  const { services, newHost } = await fixture(t)
-  services.sessions.flush = async () => false
-  await assert.rejects(newHost().submit('device-1', request, { confirmShare: () => assert.fail('shared') }), { code: 'persistence-unavailable' })
+test('requires a Core durability acknowledgement before marking the prompt or sharing', async (t) => {
+  const { directory, stored, admitted, prompts, services, newHost, remoteError } = await fixture(t)
+  const base = services.sessionController.admitFirstPrompt
+  let attempts = 0
+  services.sessionController.admitFirstPrompt = async (input, hooks) => {
+    attempts++
+    await base(input, hooks)
+    if (attempts === 1) throw remoteError('session/prompt-persistence-uncertain', { sessionId: input.sessionId })
+    return { sessionId: input.sessionId, accepted: true, replayed: true }
+  }
+  const host = newHost()
+  const shared = []
+  await assert.rejects(host.submit('device-1', request, { confirmShare: (sessionId, state) => { shared.push([sessionId, state]) } }), {
+    status: 503, code: 'persistence-unavailable',
+  })
+  const [id] = stored.keys()
+  assert.deepEqual([attempts, admitted.length, prompts.length, shared.length], [1, 1, 1, 0])
+  const files = await readdir(directory)
+  assert.equal(files.some(file => file.endsWith('.prompt')), false)
+  assert.deepEqual(await host.submit('device-1', request, { confirmShare: (sessionId, state) => { shared.push([sessionId, state]) } }), { sessionId: id })
+  assert.deepEqual([attempts, prompts.length, shared], [2, 1, [[id, 'initial']]])
+})
+
+test('keeps a Core rejection replayable under the same reservation IDs without duplicating the prompt', async (t) => {
+  const { directory, stored, admitted, prompts, services, newHost, remoteError } = await fixture(t)
+  const base = services.sessionController.admitFirstPrompt
+  let calls = 0
+  services.sessionController.admitFirstPrompt = async (input, hooks) => {
+    calls++
+    if (calls === 1) throw remoteError('session/model-unavailable', { provider: selection.provider, model: selection.model })
+    return base(input, hooks)
+  }
+  const host = newHost()
+  await assert.rejects(host.submit('owner', request), { status: 409, code: 'model-unavailable' })
+  assert.deepEqual([stored.size, prompts.length], [0, 0])
+  const files = await readdir(directory)
+  const reservationFile = files.find(file => file.endsWith('.json'))
+  assert.ok(reservationFile)
+  assert.equal(files.some(file => file.endsWith('.prompt')), false)
+  const result = await host.submit('owner', request)
+  assert.equal(calls, 2)
+  assert.equal(admitted.length, 1)
+  assert.equal(admitted[0].sessionId, result.sessionId)
+  assert.equal(admitted[0].prompt.requestId, request.requestId)
+  assert.equal(JSON.parse(await readFile(join(directory, reservationFile), 'utf8')).sessionId, result.sessionId)
+  assert.equal(prompts.length, 1)
+  assert.equal(stored.size, 1)
+})
+
+test('reports an upgrade requirement when the Host Core has no first-prompt admission', async (t) => {
+  const { directory, stored, admitted, newHost, services } = await fixture(t)
+  services.sessionController = { prompt: () => assert.fail('legacy prompt path must not be used') }
+  await assert.rejects(newHost().submit('owner', request), error => {
+    assert.equal(error.status, 503)
+    assert.equal(error.code, 'first-prompt-unsupported')
+    assert.match(error.message, /admitFirstPrompt/u)
+    return true
+  })
+  delete services.sessionController
+  await assert.rejects(newHost().submit('owner', request), { status: 503, code: 'first-prompt-unsupported' })
+  assert.equal(stored.size, 0)
+  assert.equal(admitted.length, 0)
+  assert.deepEqual(await readdir(directory), [])
+  // An already accepted conversation remains readable without the new Core capability.
+  const { digest } = require('../lib/new-conversation/journal.js')
+  const legacyId = 'zen-conversation-33333333-3333-4333-8333-333333333333'
+  const key = digest(['owner', request.creationRequestId])
+  const fingerprint = digest([request.workspaceId, request.requestId, selection.provider, selection.model,
+    selection.reasoningEffort, request.text, undefined, undefined])
+  await writeFile(join(directory, `${key}.json`), JSON.stringify({ sessionId: legacyId, fingerprint }))
+  await writeFile(join(directory, `${key}.prompt`), '1')
+  stored.set(legacyId, { header: { id: legacyId, cwd: directory }, events: [] })
+  const previous = await readdir(directory)
+  assert.ok(previous.includes(`${key}.json`))
+  services.workspaceRegistry.get = id => id === request.workspaceId
+    ? { path: directory, sessionIds: [legacyId] }
+    : undefined
+  assert.deepEqual(await newHost().submit('owner', request), { sessionId: legacyId })
+})
+
+test('an inactive Host generation refuses admission and share confirmation', async (t) => {
+  const { directory, services, admitted, prompts } = await fixture(t)
+  const { NewConversationHost } = await modulePromise
+  let active = false
+  const host = new NewConversationHost({
+    get: name => services[name], isActive: () => active, journalDirectory: directory,
+  })
+  await assert.rejects(host.submit('owner', request), { status: 503, code: 'host-unavailable' })
+  assert.deepEqual([admitted.length, prompts.length], [0, 0])
+  active = true
+  let confirmations = 0
+  const created = await host.submit('owner', request, { confirmShare: () => { confirmations++ } })
+  assert.equal(confirmations, 1)
+  assert.equal(admitted.length, 1)
+  assert.equal(prompts.length, 1)
+  active = false
+  await assert.rejects(host.submit('owner', request, { confirmShare: () => { confirmations++ } }), {
+    status: 503, code: 'host-unavailable',
+  })
+  assert.equal(confirmations, 1)
+  assert.equal(admitted.length, 1)
+  assert.equal(created.sessionId.length, 53)
+})
+
+test('disposal before publish interrupts admission and a new Host generation finishes the reservation once', async (t) => {
+  const { directory, stored, live, admitted, prompts, workspace, services, newHost } = await fixture(t)
+  const base = services.sessionController.admitFirstPrompt
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  services.sessionController.admitFirstPrompt = (input, hooks) => base(input, {
+    authorize: hooks.authorize,
+    beforePublish: async session => {
+      entered.resolve()
+      await release.promise
+      await hooks.beforePublish(session)
+    },
+    beforePrompt: hooks.beforePrompt,
+  })
+  const host = newHost()
+  const pending = host.submit('device-1', request)
+  await entered.promise
+  host.dispose()
+  release.resolve()
+  await assert.rejects(pending, { status: 503, code: 'host-unavailable' })
+  assert.deepEqual([stored.size, live.size, prompts.length], [0, 0, 0])
+  const files = await readdir(directory)
+  assert.ok(files.some(file => file.endsWith('.json')))
+  assert.equal(files.some(file => file.endsWith('.prompt')), false)
+  await assert.rejects(host.submit('device-1', request), { status: 503, code: 'host-unavailable' })
+  services.sessionController.admitFirstPrompt = base
+  const created = await newHost().submit('device-1', request)
+  assert.equal(admitted.length, 2)
+  assert.equal(prompts.length, 1)
+  assert.equal(stored.size, 1)
+  assert.deepEqual(workspace.sessionIds, [created.sessionId])
+})
+
+test('disposal after publish but before the prompt review lets a new Host generation prompt the same blank Session once', async (t) => {
+  const { directory, stored, live, admitted, prompts, workspace, services, newHost, log } = await fixture(t)
+  const base = services.sessionController.admitFirstPrompt
+  let beforePublish = 0
+  let beforePrompt = 0
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  services.sessionController.admitFirstPrompt = (input, hooks) => base(input, {
+    authorize: hooks.authorize,
+    beforePublish: async session => { beforePublish++; await hooks.beforePublish(session) },
+    beforePrompt: async session => {
+      beforePrompt++
+      if (beforePrompt === 1) {
+        entered.resolve()
+        await release.promise
+      }
+      await hooks.beforePrompt(session)
+    },
+  })
+  const host = newHost()
+  const pending = host.submit('device-1', request)
+  await entered.promise
+  const [id] = stored.keys()
+  assert.equal(live.has(id), true)
+  assert.deepEqual(workspace.sessionIds, [id])
+  host.dispose()
+  release.resolve()
+  await assert.rejects(pending, { status: 503, code: 'host-unavailable' })
+  assert.equal(prompts.length, 0)
+  const files = await readdir(directory)
+  assert.equal(files.some(file => file.endsWith('.prompt')), false)
+  assert.deepEqual(await newHost().submit('device-1', request), { sessionId: id })
+  assert.deepEqual([admitted.length, beforePublish, beforePrompt], [2, 1, 2])
+  assert.equal(prompts.length, 1)
+  assert.equal(log.filter(([event]) => event === 'publish').length, 1)
+})
+
+test('a reloaded Host generation confirms the recorded share state without re-admitting or duplicating the prompt', async (t) => {
+  const { stored, admitted, prompts, services, newHost } = await fixture(t)
+  const host = newHost()
+  const shares = []
+  const first = await host.submit('device-1', request, { confirmShare: (_id, state) => { shares.push(state) } })
+  host.dispose()
+  const second = await newHost().submit('device-1', request, { confirmShare: (_id, state) => { shares.push(state) } })
+  assert.deepEqual(second, first)
+  assert.deepEqual(shares, ['initial', 'confirmed'])
+  assert.equal(admitted.length, 1)
+  assert.equal(prompts.length, 1)
+  assert.equal(stored.size, 1)
+})
+
+for (const stage of ['beforePublish', 'beforePrompt']) {
+  test(`device revocation at ${stage} interrupts admission and a later retry prompts once`, async (t) => {
+    const { directory, stored, admitted, prompts, workspace, services, newHost } = await fixture(t)
+    const base = services.sessionController.admitFirstPrompt
+    let revoked = false
+    let trip = true
+    services.sessionController.admitFirstPrompt = (input, hooks) => base(input, {
+      authorize: () => hooks.authorize(),
+      beforePublish: async session => {
+        if (stage === 'beforePublish' && trip) { trip = false; revoked = true }
+        await hooks.beforePublish(session)
+      },
+      beforePrompt: async session => {
+        if (stage === 'beforePrompt' && trip) { trip = false; revoked = true }
+        await hooks.beforePrompt(session)
+      },
+    })
+    const host = newHost()
+    const authorize = phase => {
+      assert.equal(phase, 'admission')
+      if (revoked) throw new Error('device revoked')
+    }
+    await assert.rejects(host.submit('device-1', request, { authorize }), /device revoked/)
+    if (stage === 'beforePublish') {
+      assert.equal(stored.size, 0)
+      assert.deepEqual(workspace.sessionIds, [])
+    } else {
+      assert.equal(stored.size, 1)
+      assert.equal(workspace.sessionIds.length, 1)
+    }
+    assert.equal(prompts.length, 0)
+    const files = await readdir(directory)
+    assert.ok(files.some(file => file.endsWith('.json')))
+    assert.equal(files.some(file => file.endsWith('.prompt')), false)
+    revoked = false
+    const created = await host.submit('device-1', request, { authorize })
+    assert.equal(admitted.length, 2)
+    assert.equal(prompts.length, 1)
+    assert.equal(stored.size, 1)
+    assert.deepEqual(workspace.sessionIds, [created.sessionId])
+  })
+}
+
+test('re-authorizes sharing after the prompt and recovers an interrupted share as recovering', async (t) => {
+  const { directory, stored, admitted, prompts, newHost } = await fixture(t)
+  const host = newHost()
+  let allowShare = false
+  const states = []
+  const options = {
+    authorize: phase => { if (phase === 'share' && !allowShare) throw new Error('not shared') },
+    confirmShare: (_sessionId, state) => { states.push(state) },
+  }
+  await assert.rejects(host.submit('device-1', request, options), /not shared/)
+  assert.equal(prompts.length, 1)
+  assert.equal(admitted.length, 1)
+  assert.deepEqual(states, [])
+  const files = await readdir(directory)
+  assert.ok(files.some(file => file.endsWith('.sharing')))
+  assert.equal(files.some(file => file.endsWith('.shared')), false)
+  const [id] = stored.keys()
+  allowShare = true
+  assert.deepEqual(await host.submit('device-1', request, options), { sessionId: id })
+  assert.deepEqual(states, ['recovering'])
+  assert.equal(prompts.length, 1)
+  assert.equal(admitted.length, 1)
+})
+
+test('rejects incomplete or mismatched Core receipts without marking the prompt as accepted', async (t) => {
+  for (const receipt of [
+    input => ({ sessionId: input.sessionId, accepted: false, replayed: false }),
+    input => ({ sessionId: 'zen-conversation-00000000-0000-4000-8000-000000000000', accepted: true, replayed: false }),
+    input => ({ sessionId: input.sessionId, accepted: true }),
+    input => ({ sessionId: input.sessionId, accepted: true, replayed: 'false' }),
+  ]) {
+    const { directory, stored, admitted, prompts, services, newHost } = await fixture(t)
+    const base = services.sessionController.admitFirstPrompt
+    services.sessionController.admitFirstPrompt = async input => receipt(input)
+    const host = newHost()
+    await assert.rejects(host.submit('device-1', request), { status: 502, code: 'prompt-unconfirmed' })
+    assert.deepEqual([stored.size, prompts.length], [0, 0])
+    const files = await readdir(directory)
+    assert.equal(files.some(file => file.endsWith('.prompt')), false)
+    services.sessionController.admitFirstPrompt = base
+    const created = await host.submit('device-1', request)
+    assert.equal(admitted.length, 1)
+    assert.equal(admitted[0].sessionId, created.sessionId)
+    assert.equal(prompts.length, 1)
+  }
+})
+
+test('maps Core admission errors to stable draft errors and preserves unknown errors', async (t) => {
+  const cases = [
+    ['session/attachment-invalid', { reason: 'MODEL_DOES_NOT_SUPPORT_IMAGES' }, true, 422, 'draft-model-no-images'],
+    ['session/attachment-invalid', { reason: 'INVALID_IMAGE' }, true, 422, 'draft-image-invalid'],
+    ['session/model-unavailable', undefined, false, 409, 'model-unavailable'],
+    ['workspace/not-found', { workspaceId: 'workspace-1' }, false, 404, 'workspace-not-found'],
+    ['session/not-found', undefined, false, 409, 'session-unavailable'],
+    ['session/agent-busy', undefined, false, 409, 'session-in-use'],
+    ['session/writer-held', undefined, false, 409, 'session-in-use'],
+    ['session/prompt-receipt-not-found', undefined, false, 502, 'prompt-unconfirmed'],
+    ['agent-preset/invalid', undefined, false, 409, 'preset-unavailable'],
+    ['agent-preset/no-default', undefined, false, 409, 'preset-unavailable'],
+    ['agent-preset/not-found', undefined, false, 409, 'preset-unavailable'],
+    ['session/conflict', undefined, false, 409, 'session-conflict'],
+    ['agent-preset/conflict', undefined, false, 409, 'session-conflict'],
+    ['session/reuse-conflict', undefined, false, 409, 'session-conflict'],
+    ['session/workspace-attach-failed', undefined, false, 503, 'persistence-unavailable'],
+    ['session/prompt-persistence-uncertain', undefined, false, 503, 'persistence-unavailable'],
+  ]
+  for (const [code, details, images, status, mapped] of cases) {
+    const { services, newHost, prompts, remoteError } = await fixture(t)
+    services.sessionController.admitFirstPrompt = async () => { throw remoteError(code, details) }
+    await assert.rejects(newHost().submit('owner', images ? { ...request, images: [screenshot] } : request), { status, code: mapped })
+    assert.equal(prompts.length, 0)
+  }
+  const { services, newHost, remoteError } = await fixture(t)
+  services.sessionController.admitFirstPrompt = async () => { throw remoteError('session/attachment-invalid', { reason: 'INVALID_IMAGE' }) }
+  await assert.rejects(newHost().submit('owner', request), error => {
+    assert.equal(error.isDSHRemoteError, true)
+    assert.equal(error.code, 'session/attachment-invalid')
+    return true
+  })
+  services.sessionController.admitFirstPrompt = async () => { throw remoteError('gateway/internal', {}) }
+  await assert.rejects(newHost().submit('owner', { ...request, creationRequestId: 'unknown-remote' }), error => {
+    assert.equal(error.isDSHRemoteError, true)
+    assert.equal(error.code, 'gateway/internal')
+    return true
+  })
+  services.sessionController.admitFirstPrompt = async () => { throw new Error('socket closed') }
+  await assert.rejects(newHost().submit('owner', { ...request, creationRequestId: 'generic' }), /socket closed/)
+})
+
+test('requires Magpie to confirm the explicit session controls before the first prompt', async (t) => {
+  const payload = { ...request, modelControls: { speed: 'fast', contextWindow: 500000 } }
+  const make = async () => {
+    const state = await fixture(t)
+    let initialized = 0
+    state.services.magpieDraftModelControls = {
+      describe() { return {} }, validate() {}, initialize() { initialized++ },
+    }
+    return { ...state, initialized: () => initialized }
+  }
+  const responseWith = (init) => async () => new Response(init.body, init)
+  const unavailable = [
+    ['missing connection', state => { delete state.services.connection }],
+    ['throwing fetch', state => {
+      state.services.connection = { createSharedFetchHandler: () => ({ fetch: async () => { throw new Error('offline') } }) }
+    }],
+    ['non-2xx reply', state => {
+      state.services.connection = { createSharedFetchHandler: () => ({ fetch: async () => new Response('no', { status: 500 }) }) }
+    }],
+    ['ok:false reply', state => {
+      state.services.connection = { createSharedFetchHandler: () => ({ fetch: async () => Response.json({ ok: false, error: { code: 'x' } }) }) }
+    }],
+    ['malformed value', state => {
+      state.services.connection = { createSharedFetchHandler: () => ({ fetch: async () => Response.json({ ok: true, value: { speed: 'fast' } }) }) }
+    }],
+    ['non-JSON content type', state => {
+      state.services.connection = { createSharedFetchHandler: () => ({ fetch: responseWith({
+        headers: { 'content-type': 'text/plain' },
+        body: JSON.stringify({ ok: true, value: { speed: { options: ['standard', 'fast'], value: 'fast' } } }),
+      }) }) }
+    }],
+  ]
+  for (const [name, configure] of unavailable) {
+    const state = await make()
+    configure(state)
+    await assert.rejects(state.newHost().submit('device-1', payload), { status: 503, code: 'draft-model-controls-unavailable' }, name)
+    assert.equal(state.prompts.length, 0, name)
+    assert.equal(state.stored.size, 1, name)
+    assert.equal(state.workspace.sessionIds.length, 1, name)
+    const files = await readdir(state.directory)
+    assert.equal(files.some(file => file.endsWith('.prompt')), false, name)
+  }
+  const recovered = await make()
+  delete recovered.services.connection
+  await assert.rejects(recovered.newHost().submit('device-1', payload), { status: 503, code: 'draft-model-controls-unavailable' })
+  recovered.services.connection = recovered.connectionService
+  const [id] = recovered.stored.keys()
+  assert.deepEqual(await recovered.newHost().submit('device-1', payload), { sessionId: id })
+  assert.deepEqual([recovered.initialized(), recovered.prompts.length], [2, 1])
+
+  for (const [name, value] of [
+    ['changed speed', { speed: { options: ['standard', 'fast'], value: 'standard' }, contextWindow: { options: [272000, 500000], value: 500000 } }],
+    ['missing speed', { contextWindow: { options: [272000, 500000], value: 500000 } }],
+    ['changed context window', { speed: { options: ['standard', 'fast'], value: 'fast' }, contextWindow: { options: [272000, 500000], value: 272000 } }],
+  ]) {
+    const state = await make()
+    let url
+    state.services.connection = {
+      createSharedFetchHandler: () => ({
+        fetch: async request => { url = new URL(request.url); return Response.json({ ok: true, value }) },
+      }),
+    }
+    await assert.rejects(state.newHost().submit('device-1', payload), { status: 409, code: 'draft-model-controls-invalid' }, name)
+    assert.equal(state.prompts.length, 0, name)
+    const [sessionId] = state.stored.keys()
+    assert.equal(url.pathname, '/api/magpie-session-controls', name)
+    assert.deepEqual(Object.fromEntries(url.searchParams), {
+      sessionId, provider: selection.provider, model: selection.model,
+    }, name)
+  }
+})
+
+test('maps Magpie initialization failures without accepting a prompt', async (t) => {
+  const rejected = await fixture(t)
+  rejected.services.magpieDraftModelControls = {
+    describe() { return {} }, validate() {},
+    initialize() { throw Object.assign(new Error('stale choices'), { code: 'draft-model-controls-invalid' }) },
+  }
+  await assert.rejects(rejected.newHost().submit('owner', { ...request, modelControls: { speed: 'fast' } }), {
+    status: 409, code: 'draft-model-controls-invalid',
+  })
+  assert.deepEqual([rejected.stored.size, rejected.prompts.length], [0, 0])
+  const missing = await fixture(t)
+  const base = missing.services.sessionController.admitFirstPrompt
+  missing.services.magpieDraftModelControls = { describe() { return {} }, validate() {}, initialize() {} }
+  missing.services.sessionController.admitFirstPrompt = (input, hooks) => {
+    delete missing.services.magpieDraftModelControls
+    return base(input, hooks)
+  }
+  await assert.rejects(missing.newHost().submit('owner', { ...request, modelControls: { speed: 'fast' } }), {
+    status: 409, code: 'draft-model-controls-unavailable',
+  })
+  assert.deepEqual([missing.stored.size, missing.prompts.length], [0, 0])
+})
+
+test('a published blank retry reinitializes and verifies explicit controls before the first prompt', async (t) => {
+  const { services, newHost, stored, prompts, workspace, log } = await fixture(t)
+  let initializes = 0
+  let fetched = 0
+  services.magpieDraftModelControls = {
+    describe() { return {} }, validate() {},
+    initialize() { initializes++ },
+  }
+  const connection = services.connection
+  services.connection = {
+    createSharedFetchHandler(channel) {
+      const handler = connection.createSharedFetchHandler(channel)
+      return { fetch: async request => { fetched++; return handler.fetch(request) } }
+    },
+  }
+  const attach = workspace.attachSession
+  workspace.attachSession = async () => { throw new Error('attach failed') }
+  const host = newHost()
+  const payload = { ...request, modelControls: { speed: 'fast' } }
+  await assert.rejects(host.submit('device-1', payload), { status: 503, code: 'persistence-unavailable' })
+  assert.deepEqual([initializes, fetched, prompts.length], [1, 0, 0])
+  const [id] = stored.keys()
+  workspace.attachSession = attach
+  assert.deepEqual(await host.submit('device-1', payload), { sessionId: id })
+  assert.deepEqual([initializes, fetched, prompts.length], [2, 1, 1])
+  assert.equal(log.filter(([name]) => name === 'publish').length, 1)
+})
+
+test('reviews explicit permission before enqueue and repairs only an untouched default pin', async (t) => {
+  const requested = 'read-only'
+  const fallback = 'danger-full-access'
+  const scenarios = [
+    ['repair', fallback, 'initial', true],
+    ['non-default', 'workspace-write', 'initial', false],
+    ['edited history', fallback, 'edited', false],
+    ['seq changed', fallback, 'mutated', false],
+  ]
+  for (const [name, pinnedPreset, history, succeeds] of scenarios) {
+    const { services, newHost, prompts, live } = await fixture(t)
+    const { createDraftPermissionPolicy } = require('../lib/new-conversation/draft-permissions.js')
+    const states = new WeakMap()
+    const hostPresets = {
+      catalog: () => ({ defaultPreset: fallback, options: [requested, fallback].map(value => ({ value, name: value })) }),
+      resolve: value => ({ sandbox: value === fallback ? 'danger-full-access' : value, approval: value === fallback ? 'never' : 'ask' }),
+      current: session => states.get(session) ?? requested,
+      set(session, preset) { states.set(session, preset) },
+    }
+    const policy = createDraftPermissionPolicy(() => hostPresets, id => services.workspaceRegistry.get(id) !== undefined)
+    const base = services.sessionController.admitFirstPrompt
+    let first = true
+    services.sessionController.admitFirstPrompt = (input, hooks) => base(input, {
+      authorize: () => hooks.authorize(),
+      beforePublish: hooks.beforePublish,
+      beforePrompt: async session => {
+        if (first) {
+          first = false
+          states.set(session, pinnedPreset)
+          const initial = [
+            { type: 'permission/preset', data: { preset: fallback } },
+            { type: 'sandbox/mode', data: { mode: 'danger-full-access' } },
+            { type: 'approval/policy', data: { policy: 'never' } },
+          ]
+          if (history === 'edited') {
+            session.events = [
+              ...session.events.filter(event => event.type === 'model/selection'),
+              ...initial,
+              { type: 'permission/preset', data: { preset: requested } },
+            ]
+          } else {
+            session.events = [...session.events.filter(event => event.type === 'model/selection'), ...initial]
+          }
+          if (history === 'mutated') {
+            session.readEvents = async () => {
+              const snapshot = [...session.events]
+              session.events.push({ type: 'turn/start', data: {} })
+              return snapshot
+            }
+          }
+        }
+        await hooks.beforePrompt(session)
+      },
+    })
+    const submit = newHost().submit('owner', { ...request, permissionPreset: requested }, {
+      resolvePermission: (workspaceId, preset) => policy.resolve('device-1', workspaceId, preset),
+    })
+    if (succeeds) {
+      const created = await submit
+      assert.equal(prompts.length, 1, name)
+      assert.equal(hostPresets.current(live.get(created.sessionId)), requested, name)
+    } else {
+      await assert.rejects(submit, { status: 409, code: 'draft-permission-changed' }, name)
+      assert.equal(prompts.length, 0, name)
+    }
+  }
+})
+
+test('an attached retry does not overwrite a permission changed after publication', async (t) => {
+  const { services, newHost, prompts, workspace, stored } = await fixture(t)
+  const { createDraftPermissionPolicy } = require('../lib/new-conversation/draft-permissions.js')
+  const requested = 'read-only'
+  const states = new WeakMap()
+  const hostPresets = {
+    catalog: () => ({ options: [requested, 'workspace-write'].map(value => ({ value, name: value })) }),
+    resolve: value => ({ sandbox: value, approval: 'ask' }),
+    current: session => states.get(session) ?? requested,
+    set(session, preset) { states.set(session, preset) },
+  }
+  const policy = createDraftPermissionPolicy(() => hostPresets, id => services.workspaceRegistry.get(id) !== undefined)
+  const base = services.sessionController.admitFirstPrompt
+  let interrupt = true
+  services.sessionController.admitFirstPrompt = (input, hooks) => base(input, {
+    authorize: hooks.authorize,
+    beforePublish: hooks.beforePublish,
+    beforePrompt: async session => {
+      await hooks.beforePrompt(session)
+      if (interrupt) { interrupt = false; throw new Error('interrupted after review') }
+    },
+  })
+  const options = { resolvePermission: (workspaceId, preset) => policy.resolve('device-1', workspaceId, preset) }
+  const host = newHost()
+  await assert.rejects(host.submit('owner', { ...request, permissionPreset: requested }, options), /interrupted after review/)
+  const [id] = stored.keys()
+  assert.deepEqual(workspace.sessionIds, [id])
+  assert.equal(prompts.length, 0)
+  const [session] = [...stored.values()]
+  states.set(session, 'workspace-write')
+  session.events = [
+    ...session.events.filter(event => event.type === 'model/selection'),
+    { type: 'permission/preset', data: { preset: 'workspace-write' } },
+    { type: 'sandbox/mode', data: { mode: 'workspace-write' } },
+    { type: 'approval/policy', data: { policy: 'ask' } },
+  ]
+  await assert.rejects(host.submit('owner', { ...request, permissionPreset: requested }, options), {
+    status: 409, code: 'draft-permission-changed',
+  })
+  assert.equal(prompts.length, 0)
+  assert.equal(hostPresets.current(session), 'workspace-write')
+})
+
+test('an interrupted post-publish retry repairs a unique default pin even after attachment', async (t) => {
+  const { services, newHost, prompts, workspace, stored, live } = await fixture(t)
+  const { createDraftPermissionPolicy } = require('../lib/new-conversation/draft-permissions.js')
+  const requested = 'read-only'
+  const fallback = 'danger-full-access'
+  const states = new WeakMap()
+  const hostPresets = {
+    catalog: () => ({ defaultPreset: fallback, options: [requested, fallback].map(value => ({ value, name: value })) }),
+    resolve: value => ({ sandbox: value === fallback ? 'danger-full-access' : value, approval: value === fallback ? 'never' : 'ask' }),
+    current: session => states.get(session) ?? requested,
+    set(session, preset) { states.set(session, preset) },
+  }
+  const policy = createDraftPermissionPolicy(() => hostPresets, id => services.workspaceRegistry.get(id) !== undefined)
+  const base = services.sessionController.admitFirstPrompt
+  let beforePublish = 0
+  let first = true
+  services.sessionController.admitFirstPrompt = (input, hooks) => base(input, {
+    authorize: hooks.authorize,
+    beforePublish: async session => { beforePublish++; await hooks.beforePublish(session) },
+    beforePrompt: async session => {
+      if (first) {
+        first = false
+        states.set(session, fallback)
+        session.events = [
+          ...session.events.filter(event => event.type === 'model/selection'),
+          { type: 'permission/preset', data: { preset: fallback } },
+          { type: 'sandbox/mode', data: { mode: 'danger-full-access' } },
+          { type: 'approval/policy', data: { policy: 'never' } },
+        ]
+        throw new Error('unloaded before review')
+      }
+      await hooks.beforePrompt(session)
+    },
+  })
+  const options = { resolvePermission: (workspaceId, preset) => policy.resolve('device-1', workspaceId, preset) }
+  const host = newHost()
+  const payload = { ...request, permissionPreset: requested }
+  await assert.rejects(host.submit('owner', payload, options), /unloaded before review/)
+  const [id] = stored.keys()
+  assert.equal(live.has(id), true)
+  assert.deepEqual(workspace.sessionIds, [id])
+  assert.equal(prompts.length, 0)
+  assert.deepEqual(await host.submit('owner', payload, options), { sessionId: id })
+  assert.equal(beforePublish, 1)
+  assert.equal(prompts.length, 1)
+  const [session] = [...live.values()]
+  assert.equal(hostPresets.current(session), requested)
+})
+
+test('cold resume does not overwrite a user-downgraded permission before publish', async (t) => {
+  const { services, newHost, prompts, workspace, stored, live } = await fixture(t)
+  const { createDraftPermissionPolicy } = require('../lib/new-conversation/draft-permissions.js')
+  const full = 'danger-full-access'
+  const downgraded = 'read-only'
+  const states = new WeakMap()
+  const hostPresets = {
+    catalog: () => ({ defaultPreset: full, options: [downgraded, full].map(value => ({ value, name: value })) }),
+    resolve: value => ({ sandbox: value, approval: value === full ? 'never' : 'ask' }),
+    current: session => states.get(session) ?? full,
+    set(session, preset) { states.set(session, preset) },
+  }
+  const policy = createDraftPermissionPolicy(() => hostPresets, id => services.workspaceRegistry.get(id) !== undefined)
+  const base = services.sessionController.admitFirstPrompt
+  let first = true
+  services.sessionController.admitFirstPrompt = (input, hooks) => base(input, {
+    authorize: hooks.authorize,
+    beforePublish: hooks.beforePublish,
+    beforePrompt: async session => {
+      if (first) { first = false; throw new Error('interrupted before review') }
+      await hooks.beforePrompt(session)
+    },
+  })
+  const options = { resolvePermission: (workspaceId, preset) => policy.resolve('device-1', workspaceId, preset) }
+  const host = newHost()
+  const payload = { ...request, permissionPreset: full }
+  await assert.rejects(host.submit('owner', payload, options), /interrupted before review/)
+  const [session] = [...stored.values()]
+  const [id] = stored.keys()
+  assert.equal(live.has(id), true)
+  states.set(session, downgraded)
+  session.events = [
+    ...session.events.filter(event => event.type === 'model/selection'),
+    { type: 'permission/preset', data: { preset: downgraded } },
+    { type: 'sandbox/mode', data: { mode: downgraded } },
+    { type: 'approval/policy', data: { policy: 'ask' } },
+  ]
+  live.clear()
+  await assert.rejects(host.submit('owner', payload, options), { status: 409, code: 'draft-permission-changed' })
+  assert.equal(prompts.length, 0)
+  assert.equal(hostPresets.current(session), downgraded)
+  assert.deepEqual(workspace.sessionIds, [id])
+})
+
+test('reuses a legacy journal reservation and validates persisted sessions on recorded-prompt retries', async (t) => {
+  const { directory, workspace, stored, admitted, prompts, services, newHost } = await fixture(t)
+  const { digest } = require('../lib/new-conversation/journal.js')
+  const scope = 'device-1'
+  const legacy = {
+    workspaceId: request.workspaceId, creationRequestId: 'legacy-create', requestId: 'legacy-prompt',
+    model: selection, text: 'legacy text',
+  }
+  const key = digest([scope, legacy.creationRequestId])
+  const legacySessionId = 'zen-conversation-44444444-4444-4444-8444-444444444444'
+  const fingerprint = digest([legacy.workspaceId, legacy.requestId, selection.provider, selection.model,
+    selection.reasoningEffort, legacy.text, undefined, undefined])
+  await writeFile(join(directory, `${key}.json`), JSON.stringify({ sessionId: legacySessionId, fingerprint }))
+  const host = newHost()
+  await assert.rejects(host.submit(scope, { ...legacy, text: 'different' }), { status: 409, code: 'creation-conflict' })
+  assert.equal(admitted.length, 0)
+  assert.deepEqual(await host.submit(scope, legacy), { sessionId: legacySessionId })
+  assert.equal(admitted.length, 1)
+  assert.equal(admitted[0].sessionId, legacySessionId)
+  assert.equal(admitted[0].agentPreset, undefined)
+  assert.equal(prompts.length, 1)
+  assert.deepEqual(JSON.parse(await readFile(join(directory, `${key}.json`), 'utf8')), { sessionId: legacySessionId, fingerprint })
+  const session = stored.get(legacySessionId)
+  const original = { ...session.header }
+  const restore = () => { session.header = { ...original }; workspace.sessionIds = [legacySessionId]; services.workspaceRegistry.archivedSessionIds = [] }
+  assert.deepEqual(await host.submit(scope, legacy), { sessionId: legacySessionId })
+  assert.equal(admitted.length, 1)
+  const stat = services.sessionPersistence.stat
+  services.sessionPersistence.stat = async () => undefined
+  await assert.rejects(host.submit(scope, legacy), { status: 409, code: 'session-unavailable' })
+  services.sessionPersistence.stat = stat
+  workspace.sessionIds = []
+  await assert.rejects(host.submit(scope, legacy), { status: 409, code: 'session-unavailable' })
+  restore()
+  for (const patch of [
+    { id: 'zen-conversation-55555555-5555-4555-8555-555555555555' },
+    { agentPreset: 'other' },
+    { origin: 'subagent' },
+    { parentSession: 'parent-session' },
+    { isSeeded: true },
+    { cwd: join(directory, 'other') },
+  ]) {
+    session.header = { ...original, ...patch }
+    await assert.rejects(host.submit(scope, legacy), { status: 409, code: 'session-conflict' })
+    restore()
+  }
+  services.workspaceRegistry.archivedSessionIds = [legacySessionId]
+  await assert.rejects(host.submit(scope, legacy), { status: 409, code: 'session-unavailable' })
+  restore()
+  const canonical = join(directory, 'canonical-workspace')
+  const fs = services.fs
+  services.fs = { resolve: async () => canonical, processPath: target => target }
+  workspace.path = join(directory, 'linked-workspace')
+  session.header = { ...original, cwd: canonical }
+  assert.deepEqual(await host.submit(scope, legacy), { sessionId: legacySessionId })
+  services.fs = fs
+  workspace.path = directory
+  restore()
+  assert.equal(admitted.length, 1)
+  assert.equal(prompts.length, 1)
+})
+
+test('concurrent Host instances converge on one reservation and replay the accepted prompt', async (t) => {
+  const { directory, stored, admitted, prompts, services, newHost, log } = await fixture(t)
+  const base = services.sessionController.admitFirstPrompt
+  const both = Promise.withResolvers()
+  let calls = 0
+  services.sessionController.admitFirstPrompt = async (input, hooks) => {
+    if (++calls === 2) both.resolve()
+    await both.promise
+    return base(input, hooks)
+  }
+  const [first, second] = await Promise.all([newHost().submit('device-1', request), newHost().submit('device-1', request)])
+  assert.deepEqual(first, second)
+  assert.equal(calls, 2)
+  assert.equal(admitted.length, 2)
+  assert.equal(admitted[0].sessionId, admitted[1].sessionId)
+  assert.equal(prompts.length, 1)
+  assert.equal(stored.size, 1)
+  assert.deepEqual(log.filter(([event]) => event === 'publish'), [['publish', first.sessionId]])
+  assert.deepEqual(log.filter(([event]) => event === 'replayed'), [['replayed', first.sessionId]])
+  const files = (await readdir(directory)).filter(file => file.endsWith('.json'))
+  assert.equal(files.length, 1)
+  assert.equal(JSON.parse(await readFile(join(directory, files[0]), 'utf8')).sessionId, first.sessionId)
+  assert.deepEqual(await newHost().submit('device-1', request), first)
+  assert.equal(admitted.length, 2)
+  assert.equal(prompts.length, 1)
+})
+
+test('enabling automatic sharing after completion does not restore a manually revoked conversation share', async (t) => {
+  const { createShareStore } = require('../lib/share-store.js')
+  const { NewConversationError } = await modulePromise
+  const { directory, admitted, prompts, newHost } = await fixture(t)
+  const shareFile = join(directory, 'conversation-shares.json')
+  let shares = createShareStore({ file: shareFile, idleHours: 48 })
+  const host = newHost()
+  const confirmShare = (sessionId, state) => {
+    const shared = state === 'confirmed'
+      ? shares.confirmConversationShare(sessionId) : shares.shareNewConversation(sessionId)
+    if (!shared) throw new NewConversationError(409, 'share-unconfirmed', 'The Session share could not be confirmed')
+  }
+
+  // Automatic sharing was disabled when the new conversation completed.
+  const payload = { ...request, creationRequestId: 'manual-revoke', requestId: 'manual-revoke-prompt' }
+  const created = await host.submit('device-1', payload)
+  const id = created.sessionId
+  assert.match(id, /^zen-conversation-[0-9a-f-]{36}$/u)
+  assert.equal(shares.isShared(id), false)
+  assert.equal(shares.share(id), true, 'manual share succeeds')
+  assert.equal(shares.unshare(id, 'manual'), true, 'manual unshare succeeds')
+  shares = createShareStore({ file: shareFile, idleHours: 48 })
+
+  // Automatic sharing is enabled and the same receipt is retried.
+  await assert.rejects(host.submit('device-1', payload, { confirmShare }), { status: 409, code: 'share-unconfirmed' })
+  assert.equal(shares.isShared(id), false)
+  assert.deepEqual(shares.list(), [])
+  await assert.rejects(host.submit('device-1', payload, { confirmShare }), { status: 409, code: 'share-unconfirmed' })
+  assert.equal(shares.isShared(id), false)
+  assert.equal(admitted.length, 1)
+  assert.equal(prompts.length, 1)
+
+  // Control: the same retry confirms a manual share that was not revoked.
+  const livePayload = { ...request, creationRequestId: 'manual-live', requestId: 'manual-live-prompt' }
+  const live = await host.submit('device-1', livePayload)
+  assert.equal(shares.share(live.sessionId), true)
+  shares = createShareStore({ file: shareFile, idleHours: 48 })
+  assert.deepEqual(await host.submit('device-1', livePayload, { confirmShare }), live)
+  assert.equal(shares.isShared(live.sessionId), true)
+  assert.equal(admitted.length, 2)
+  assert.equal(prompts.length, 2)
 })
 
 test('the Cordis plugin resolves live draft services and submits once through its paired Host relay', async t => {
   const { Context } = await import('@deepseek-ai/cordis')
-  const { default: AgentRegistry } = await import('@deepseek-ai/dsh-agent')
   const root = new Context()
-  const { directory, services, workspace, log } = await fixture(t, {
-    agentCtx: root, journalSubdir: 'zen-remote-new-conversations',
-  })
+  const { directory, services, workspace, log } = await fixture(t, { journalSubdir: 'zen-remote-new-conversations' })
   const home = process.env.DSH_HOME
   process.env.DSH_HOME = directory
   t.after(() => {
@@ -405,12 +1280,8 @@ test('the Cordis plugin resolves live draft services and submits once through it
   root.provide('webServer', { register(route) { routes.push(route); return () => {} } })
   root.provide('typertGateway', { invoke() { assert.fail('unexpected gateway forwarding') } })
   root.provide('sessionProjections', { register: async () => ({}) })
-  await root.plugin(AgentRegistry)
-  // Keep the real registry for DSH's model-selection listener, with in-memory agents only.
-  Object.assign(root.agents, services.agents)
-  services.sessionPersistence.list = async () => []
   for (const [name, service] of Object.entries(services)) {
-    if (name !== 'agents') root.provide(name, service)
+    root.provide(name, service)
   }
   let secret
   await root.plugin({ name: 'zen-draft-test', apply(ctx) {
@@ -465,6 +1336,10 @@ test('the Cordis plugin resolves live draft services and submits once through it
   const skills = [{ name: 'example', scope: 'project' }]
   root.provide('sessionSkillCatalog', { previewDraft: async () => ({ skills }) })
   assert.deepEqual(await invoke('draftSkillCandidates', { workspaceId }), { ok: true, value: skills })
+  await root.fiber.dispose()
+  assert.deepEqual(await invoke('createWithFirstMessage', {
+    ...request, creationRequestId: 'after-unload', requestId: 'after-unload',
+  }), { ok: false, error: { code: 'submission-interrupted' } })
 })
 
 test('relay creation authenticates the device, enforces reference access, and preserves revocation across a restart', async (t) => {
@@ -525,7 +1400,9 @@ test('relay creation authenticates the device, enforces reference access, and pr
   store = createShareStore({ file: shareFile, idleHours: 48 })
   host = newHost()
   handler = createHandler()
-  assert.equal((await invoke(payload)).status, 409)
+  assert.deepEqual(await invoke(payload), { status: 409, body: { ok: false, error: { code: 'share-unconfirmed' } } })
+  assert.equal(store.isShared(created.body.value.sessionId), false)
+  assert.deepEqual(await invoke(payload), { status: 409, body: { ok: false, error: { code: 'share-unconfirmed' } } })
   assert.equal(store.isShared(created.body.value.sessionId), false)
   assert.deepEqual(log.filter(([event]) => event === 'prompt').map(([, , prompt]) => prompt.content), [
     [{ type: 'text', text: linked.text }, screenshot],

@@ -18,7 +18,8 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { restoreBusy, onSessionCreated, isBlankSession, isFirstTurnStart, createDeferredRewindTracker } = require('../lib/share-ops.js')
+const { restoreBusy, restoreLiveActivity, onSessionCreated, isBlankSession, isFirstTurnStart, createDeferredRewindTracker } = require('../lib/share-ops.js')
+const { createParentIndex } = require('../lib/activity.js')
 const { createShareStore } = require('../lib/share-store.js')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-share-ops-'))
@@ -76,6 +77,58 @@ test('restoreBusy follows forked/subagent sessions only through the table: a sha
   // through busy).
   restoreBusy(store, () => [{ id: 'child', status: 'running' }])
   assert.equal(store.list()[0].busy, false)
+})
+
+test('reload sees live children immediately and preserves the time of a turn completed in the gap', async () => {
+  const file = path.join(ROOT, `shares-${++fileCounter}.json`)
+  let time = 100
+  const open = () => createShareStore({ file, idleHours: 1, now: () => time })
+  const first = open()
+  for (const id of ['finished', 'active', 'root', 'closed']) first.share(id)
+  time += 3_600_000
+  const store = open()
+  const parents = createParentIndex()
+  const reads = []
+  const roster = ['child', 'finished', 'active', 'root', 'closed', 'private'].map(id => ({
+    id, status: id === 'active' ? 'running' : 'idle',
+    session: {
+      id, seq: 12,
+      header: id === 'child' ? { origin: 'subagent', parentSession: 'root' } : {},
+      async readEvents(from, end) {
+        reads.push([id, from, end])
+        if (id === 'closed') return [{ type: 'session/end-seed', time }]
+        return [{ type: 'turn/end', time: id === 'child' ? time - 10 : time - 20 }]
+      },
+    },
+  }))
+  const errors = []
+  const stop = restoreLiveActivity(store, parents, () => roster, e => errors.push(e))
+  assert.equal(parents.parentOf('child'), 'root')
+  assert.equal(store.remainingMs('active'), Infinity)
+  store.touch('active')
+  await new Promise(setImmediate)
+  stop()
+  assert.deepEqual(errors, [])
+  assert.deepEqual(reads, ['child', 'finished', 'active', 'root', 'closed'].map(id => [id, 11, 12]))
+  assert.equal(store.remainingMs('finished'), 3_600_000 - 20)
+  assert.equal(store.remainingMs('root'), 3_600_000 - 10)
+  assert.deepEqual(store.sweep(), ['closed'])
+  assert.equal(open().remainingMs('active'), 3_600_000)
+  assert.equal(open().remainingMs('finished'), 3_600_000 - 20)
+})
+
+test('a retired activity reader cannot write its late result', async () => {
+  let time = 100
+  const store = createShareStore({ file: path.join(ROOT, `shares-${++fileCounter}.json`), idleHours: 1, now: () => time })
+  store.share('a')
+  time = 300
+  const errors = []
+  const session = { id: 'a', seq: 1, async readEvents() { return [{ type: 'turn/end', time: 200 }] } }
+  const stop = restoreLiveActivity(store, createParentIndex(), () => [{ id: 'a', session }], e => errors.push(e))
+  stop()
+  await new Promise(setImmediate)
+  assert.deepEqual(errors, [])
+  assert.equal(store.list()[0].lastActivityAt, 100)
 })
 
 const noopParent = () => undefined

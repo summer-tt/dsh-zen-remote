@@ -1,5 +1,4 @@
 import { type ResolvedDraftPermission } from './draft-permissions.js';
-import type { Context } from '@deepseek-ai/cordis';
 import { type DraftControlsAddress, type DraftControlSelection, type DraftModelControls } from './model-controls.js';
 import { type DraftImagePart } from '../client-data/draft-images.js';
 export { isManagedConversation } from './journal.js';
@@ -30,7 +29,7 @@ export declare class NewConversationError extends Error {
 export declare function parseNewConversationRequest(input: unknown): NewConversationRequest;
 export type ShareState = 'initial' | 'recovering' | 'confirmed';
 export interface NewConversationOptions {
-    /** Revalidate access to the selected Workspace using the request's authenticated origin. */
+    /** The relay checks its connection and referenced Sessions synchronously before enqueue. */
     readonly authorize?: (phase: 'admission' | 'share') => void | Promise<void>;
     /** Resolve the authenticated caller’s explicit preset using the Host policy. */
     readonly resolvePermission?: (workspaceId: string, preset: string) => Promise<ResolvedDraftPermission>;
@@ -40,14 +39,19 @@ export interface NewConversationOptions {
 export interface NewConversationHostOptions {
     /** Resolve public DSH services from the plugin scope. */
     readonly get: (name: string) => unknown;
+    readonly isActive?: () => boolean;
     readonly journalDirectory: string;
-    readonly installModelSelection?: (ctx: Context) => void;
 }
 /** Own new-conversation submission until DSH has durably accepted its first prompt. */
 export declare class NewConversationHost {
     private readonly submissions;
+    private readonly lifetime;
+    private readonly readSessionControls;
     private readonly services;
     constructor(services: NewConversationHostOptions);
+    /** Revoke this generation's admission and sharing hooks. Core owns accepted prompts. */
+    dispose(): void;
+    private assertActive;
     isManaged(sessionId: unknown): boolean;
     describeModelControls(address: DraftControlsAddress): Promise<DraftModelControls>;
     /** `scope` is supplied by the authenticated server call site, independently of the wire request. */
@@ -55,13 +59,13 @@ export declare class NewConversationHost {
         sessionId: string;
     }>;
     private process;
+    private controller;
     private admit;
-    private observed;
     private validateSession;
     private workspace;
     private validateModel;
-    private flush;
     private draftModelControls;
+    private verifyDraftModelControls;
     private applyDraftModelControls;
     private resolvePreset;
     private presets;

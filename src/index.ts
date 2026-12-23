@@ -23,7 +23,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { homedir, networkInterfaces } from 'node:os'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import type { Context } from '@deepseek-ai/cordis'
+import { FiberState, type Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
@@ -45,7 +45,7 @@ import { ADMIN_ROUTE_PREFIX, admitRejectionCode, createAdminHandler } from './ad
 import type { AdminHandlerOptions, SessionQueryLike } from './admin-routes.js'
 import { CLIENT_ROUTE_PREFIX, createClientHandler } from './client-routes.js'
 import { guardRemoteConnection, responseJson, sameOriginPost } from './http.js'
-import { createDeferredRewindTracker, isBlankSession, isFirstTurnStart, onSessionCreated, restoreBusy } from './share-ops.js'
+import { createDeferredRewindTracker, isBlankSession, isFirstTurnStart, onSessionCreated, restoreBusy, restoreLiveActivity } from './share-ops.js'
 import type { AgentStatusLike, TurnBoundaryLike } from './share-ops.js'
 import type { AdminAdmission } from './admin-routes.js'
 import { startRestartWatcher } from './restart-watcher.js'
@@ -935,6 +935,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   const getHostService = (name: string) => reflectNow()?.get(name)
   const newConversation = new NewConversationHost({
     get: getHostService,
+    // Cordis can wait for dependents before it runs this row's disposers.
+    isActive: () => ctx.fiber?.state === undefined || ctx.fiber.state === FiberState.ACTIVE,
     journalDirectory: join(home, 'zen-remote-new-conversations'),
   })
   const getWorkspaceRegistry = () => getHostService('workspaceRegistry') as ReturnType<Parameters<typeof createDraftFileCandidates>[0]>
@@ -1235,6 +1237,14 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       file: join(home, 'zen-remote-state.json'),
       idleHours: effective.values.idleHours,
     })
+    // The store and its sweeper share one row lifetime. Read volatile idleHours on every sweep.
+    ctx.effect(() => {
+      const stop = startSweeper({ store, getIdleHours: () => resolveConfig(config, readFileConfig(), process.env).values.idleHours })
+      return () => {
+        stop()
+        store.dispose()
+      }
+    }, 'dsh-zen-remote: idle sweeper')
     servingShareCount = () => store.list().length
     // The live relay handler, kept so the admin shares route can read viewer
     // counts through it (T33a2): the handler is the only piece that knows
@@ -1243,7 +1253,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // the old one's disposer runs) — the admin route reads whatever is live
     // at request time and answers 0 viewers when none is mounted.
     const confirmConversationShare = (sessionId: string, state: 'initial' | 'recovering' | 'confirmed'): void => {
-      const shared = state === 'confirmed' ? store.isShared(sessionId) : store.shareNewConversation(sessionId)
+      const shared = state === 'confirmed' ? store.confirmConversationShare(sessionId) : store.shareNewConversation(sessionId)
       if (!shared) throw new NewConversationError(409, 'share-unconfirmed', 'The Session share could not be confirmed')
       const agents = reflectNow()?.get('agents') as { list?: () => readonly AgentStatusLike[] } | undefined
       restoreBusy(store, () => agents?.list?.() ?? [])
@@ -1360,14 +1370,10 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     } catch (error) {
       logWarn('dsh-zen-remote cannot listen on "agent/created": %s', message(error))
     }
-    // Busy restore (T33a): `busy` is never persisted, so right after a row
-    // restart every shared session believes itself idle — including one whose
-    // agent is mid-turn, which would then idle out from under the turn. Once
-    // the agents service exists, re-mark whatever is actually running (the
-    // flags clear again through the tracker's turn/end above).
+    // Recover live activity missed while this plugin was unloaded.
     ctx.inject(['agents'], (agentsCtx) => {
-      const agents = (agentsCtx as Context & { agents: { list(): readonly AgentStatusLike[] } }).agents
-      restoreBusy(store, () => agents.list())
+      agentsCtx.effect(() => restoreLiveActivity(store, parentIndex, () => agentsCtx.agents.list(),
+        error => logWarn('dsh-zen-remote cannot restore live activity: %s', message(error))))
     })
     // Restart repair (2026-10-13): the parent index rebuilds only from LIVE
     // session/event traffic, so after a host restart every already-stored
@@ -1850,16 +1856,6 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         }
       }, 'dsh-zen-remote: wizard routes')
     })
-    // The idle sweeper (T22c): every minute, hand the table the CURRENT
-    // idleHours and let it close sessions quiet past that. idleHours is a
-    // volatile row field, so getIdleHours re-resolves from the SAME row
-    // object apply() received at every tick — never snapshotted (the same
-    // discipline as serverName in the relay route above); an illegal value
-    // falls back inside resolveConfig, and share-store ignores the rest.
-    ctx.effect(
-      () => startSweeper({ store, getIdleHours: () => resolveConfig(config, readFileConfig(), process.env).values.idleHours }),
-      'dsh-zen-remote: idle sweeper',
-    )
     // The relay routes live where the typertGateway service does (0.2.0
     // compositions): a composition without it — 0.1.7, Electron — simply
     // never mounts them, and the relay prefix stays unrouted.
@@ -3164,6 +3160,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     }
     const cliIpc = acquireCliIpcServer(home, delegate)
     return () => {
+      newConversation.dispose()
       telemetryClient.stop()
       watcherCheckNow = undefined
       // Release THIS row's hold (a concurrent reload's new acquire keeps

@@ -1,8 +1,7 @@
 import { isDraftPermissionName, type ResolvedDraftPermission } from './draft-permissions.js'
-import type { Context } from '@deepseek-ai/cordis'
 import { ConversationJournal, digest, isManagedConversation, type Reservation } from './journal.js'
+import { createSessionControlsReader } from './magpie.js'
 import { parseDraftControlSelection, parseDraftModelControls, type DraftControlsAddress, type DraftControlSelection, type DraftModelControls } from './model-controls.js'
-import { loadHostModelSelection } from './model-selection.js'
 import { MAX_DRAFT_IMAGE_BYTES } from '../upload-limits.js'
 import { DRAFT_IMAGE_LIMIT, DRAFT_IMAGE_NAME_LIMIT, isDraftImageMediaType, type DraftImagePart } from '../client-data/draft-images.js'
 
@@ -108,49 +107,42 @@ export function parseNewConversationRequest(input: unknown): NewConversationRequ
 interface Workspace {
   readonly path: string
   readonly sessionIds: readonly string[]
-  attachSession(id: string): Promise<void>
 }
 
 interface SessionHeader {
   readonly id: string
   readonly cwd?: string
   readonly origin?: string
+  readonly parentSession?: string
   readonly isSeeded?: boolean
   readonly agentPreset?: string
 }
 
-interface Agent {
-  readonly id: string
-  readonly session: { readonly header: SessionHeader }
-  readonly model: { current(): ConversationModel | undefined; select(model: ConversationModel): void }
-}
-
-type Setup = (ctx: Context, agent: Agent) => Promise<void>
+type PromptPart = { type: 'text'; text: string } | DraftImagePart
 
 type HostServices = {
   workspaceRegistry: { get(id: string): Workspace | undefined; readonly archivedSessionIds: readonly string[] }
-  agents: {
-    get(id: string): Agent | undefined
-    create(options: { sessionId: string; meta: { cwd: string; agentPreset?: string }; agentOptions: ConversationModel; setup: Setup }): Promise<{ agent: Agent }>
-    resume(options: { resumeSessionId: string; agentOptions: ConversationModel; setup: Setup }): Promise<{ agent: Agent }>
-  }
+  fs: { resolve(path: string): Promise<unknown>; processPath(target: unknown): string }
   sessionPersistence: { stat(id: string): Promise<{ header: SessionHeader } | undefined> }
-  sessions: { flush(session: Agent['session']): Promise<boolean> }
-  sessionQuery: {
-    observeSession(id: string, options: { projectionMode: 'none' }): Promise<{
-      readonly events: readonly { type: string; data: unknown }[]
-      [Symbol.dispose](): void
-    }>
-  }
   sessionController: {
-    prompt(request: { sessionId: string; requestId: string; mode: 'queue'; content: ({ type: 'text'; text: string } | DraftImagePart)[]; clientTimeZone?: string }, signal: AbortSignal): Promise<{ accepted: true }>
+    admitFirstPrompt(request: {
+      sessionId: string
+      workspaceId: string
+      agentPreset?: string
+      initialModelSelection: ConversationModel
+      prompt: { requestId: string; content: PromptPart[]; clientTimeZone?: string }
+    }, hooks: {
+      authorize(): void | Promise<void>
+      beforePublish(session: unknown): Promise<void>
+      beforePrompt(session: unknown): Promise<void>
+    }): Promise<{ sessionId: string; accepted: true; replayed: boolean }>
   }
   llm: {
     listModels(provider: string): Promise<readonly { id: string }[]>
     resolveCallConfig(selection: ConversationModel): Promise<unknown>
     resolveModelInfo?(provider: string, model: string): Promise<{ inputModalities?: readonly string[] }>
   }
-  agentPresets: { resolve(id?: string): Promise<{ id: string; broken?: string }>; mount(ctx: Context, id: string): Promise<unknown> }
+  agentPresets: { resolve(id?: string): Promise<{ id: string; broken?: string }> }
   magpieDraftModelControls: {
     describe(model: ConversationModel): unknown
     validate(input: ConversationModel & { controls: DraftControlSelection }): void
@@ -161,7 +153,7 @@ type HostServices = {
 export type ShareState = 'initial' | 'recovering' | 'confirmed'
 
 export interface NewConversationOptions {
-  /** Revalidate access to the selected Workspace using the request's authenticated origin. */
+  /** The relay checks its connection and referenced Sessions synchronously before enqueue. */
   readonly authorize?: (phase: 'admission' | 'share') => void | Promise<void>
   /** Resolve the authenticated caller’s explicit preset using the Host policy. */
   readonly resolvePermission?: (workspaceId: string, preset: string) => Promise<ResolvedDraftPermission>
@@ -172,31 +164,31 @@ export interface NewConversationOptions {
 export interface NewConversationHostOptions {
   /** Resolve public DSH services from the plugin scope. */
   readonly get: (name: string) => unknown
+  readonly isActive?: () => boolean
   readonly journalDirectory: string
-  readonly installModelSelection?: (ctx: Context) => void
-}
-
-function sameModel(left: ConversationModel | undefined, right: ConversationModel): boolean {
-  return left?.provider === right.provider && left.model === right.model && left.reasoningEffort === right.reasoningEffort
-}
-
-function isModel(value: unknown): value is ConversationModel {
-  return record(value) && typeof value.provider === 'string' && typeof value.model === 'string'
-    && (value.reasoningEffort === undefined || typeof value.reasoningEffort === 'string')
-}
-
-function isPromptSource(value: unknown, requestId: string): boolean {
-  return record(value) && value.kind === 'user' && value.rpcId === requestId
 }
 
 /** Own new-conversation submission until DSH has durably accepted its first prompt. */
 export class NewConversationHost {
   private readonly submissions = new Map<string, Promise<void>>()
-
+  private readonly lifetime = new AbortController()
+  private readonly readSessionControls: ReturnType<typeof createSessionControlsReader>
   private readonly services: NewConversationHostOptions
 
   constructor(services: NewConversationHostOptions) {
     this.services = services
+    this.readSessionControls = createSessionControlsReader(() => services.get('connection'))
+  }
+
+  /** Revoke this generation's admission and sharing hooks. Core owns accepted prompts. */
+  dispose(): void {
+    this.lifetime.abort()
+  }
+
+  private assertActive(): void {
+    if (this.lifetime.signal.aborted || this.services.isActive?.() === false) {
+      throw new NewConversationError(503, 'host-unavailable', 'The new conversation service has stopped')
+    }
   }
 
   isManaged(sessionId: unknown): boolean {
@@ -216,6 +208,7 @@ export class NewConversationHost {
 
   /** `scope` is supplied by the authenticated server call site, independently of the wire request. */
   async submit(scope: string, input: NewConversationRequest, options: NewConversationOptions = {}): Promise<{ sessionId: string }> {
+    this.assertActive()
     const request = parseNewConversationRequest(input)
     if (scope.length === 0) throw new NewConversationError(403, 'forbidden', 'New conversation caller is unavailable')
     const key = digest([scope, request.creationRequestId])
@@ -236,9 +229,14 @@ export class NewConversationHost {
       if (options.resolvePermission === undefined) throw new NewConversationError(403, 'draft-permission-denied', 'Explicit draft permission is unavailable')
       return options.resolvePermission(request.workspaceId, permissionPreset)
     }
-    await options.authorize?.('admission')
+    const authorize = (phase: 'admission' | 'share' = 'admission') => {
+      this.assertActive()
+      return options.authorize?.(phase)
+    }
+    await authorize()
     await resolvePermission?.()
-    const workspace = this.workspace(request.workspaceId)
+    this.assertActive()
+    this.workspace(request.workspaceId)
     const journal = new ConversationJournal(this.services.journalDirectory, key)
     // Preserve the fingerprint of text-only reservations made by earlier versions.
     const fingerprint = digest([request.workspaceId, request.requestId, request.model.provider, request.model.model,
@@ -247,11 +245,12 @@ export class NewConversationHost {
       ...(request.modelControls === undefined ? [] : [{ modelControls: request.modelControls }]),
       ...(request.permissionPreset === undefined ? [] : [{ permissionPreset: request.permissionPreset }])])
     let reservation = await journal.reservation()
-    let validatedModel = false
     if (reservation === undefined) {
+      this.controller()
       await this.validateModel(request.model, request.images !== undefined)
-      validatedModel = true
       const preset = await this.resolvePreset(request.agentPreset)
+      await authorize()
+      this.assertActive()
       if (request.modelControls !== undefined) this.applyDraftModelControls(request.model, request.modelControls)
       reservation = await journal.reserve(fingerprint, preset?.id)
     }
@@ -259,156 +258,149 @@ export class NewConversationHost {
       throw new NewConversationError(409, 'creation-conflict', 'The creation request ID already belongs to different input')
     }
     const { sessionId } = reservation
-    const persistent = this.service('sessionPersistence', ['stat'])
-    const saved = await persistent.stat(sessionId)
     if (await journal.has('prompt')) {
+      const saved = await this.service('sessionPersistence', ['stat']).stat(sessionId)
+      const workspace = this.workspace(request.workspaceId)
       if (saved === undefined || !workspace.sessionIds.includes(sessionId)) {
         throw new NewConversationError(409, 'session-unavailable', 'The accepted session is unavailable in this workspace')
       }
-      this.validateSession(saved.header, workspace, reservation)
+      await this.validateSession(saved.header, workspace, reservation)
     } else {
-      await this.admit(workspace, request, reservation, validatedModel, options.authorize, resolvePermission, saved?.header)
+      await authorize()
+      this.assertActive()
+      await this.admit(request, reservation, authorize, resolvePermission)
+      // The Core receipt includes the persistence acknowledgement, even on replay.
       await journal.mark('prompt')
     }
     if (options.confirmShare !== undefined) {
+      this.assertActive()
       const shareState = await journal.has('shared') ? 'confirmed'
         : await journal.mark('sharing') ? 'initial' : 'recovering'
-      await options.authorize?.('share')
+      const pending = authorize('share')
+      if (pending !== undefined) await pending
+      this.assertActive()
       await options.confirmShare(sessionId, shareState)
       if (shareState !== 'confirmed') await journal.mark('shared')
     }
     return { sessionId }
   }
 
+  private controller(): HostServices['sessionController'] {
+    const controller = this.services.get('sessionController') as HostServices['sessionController'] | undefined
+    if (typeof controller?.admitFirstPrompt !== 'function') {
+      throw new NewConversationError(503, 'first-prompt-unsupported', 'Upgrade the selected Host to a DSH Core with sessionController.admitFirstPrompt')
+    }
+    return controller
+  }
+
   private async admit(
-    workspace: Workspace, request: NewConversationRequest, reservation: Reservation,
-    validatedModel: boolean, authorize: NewConversationOptions['authorize'],
-    resolvePermission: (() => Promise<ResolvedDraftPermission>) | undefined, stored?: SessionHeader,
+    request: NewConversationRequest, reservation: Reservation, authorize: () => void | Promise<void>,
+    resolvePermission: (() => Promise<ResolvedDraftPermission>) | undefined,
   ): Promise<void> {
     const { sessionId, agentPreset } = reservation
-    const agents = this.service('agents', ['get', 'create', 'resume'])
-    const sessions = this.service('sessions', ['flush'])
-    const controller = this.service('sessionController', ['prompt'])
-    let agent = agents.get(sessionId)
-    let facts = { selected: false, accepted: false, started: false }
-    const wasActive = agent !== undefined
-    const existing = agent?.session.header ?? stored
-    if (existing !== undefined) {
-      this.validateSession(existing, workspace, reservation)
-      facts = await this.observed(sessionId, request)
+    const { workspaceId, requestId, model, modelControls, clientTimeZone } = request
+    const content: PromptPart[] = []
+    if (request.text.trim() !== '') content.push({ type: 'text', text: request.text })
+    content.push(...(request.images ?? []))
+    let initialized = false
+    let checkPermission: (() => void) | undefined
+    const checkAdmission = () => {
+      this.assertActive()
+      checkPermission?.()
     }
-    if (facts.started && !facts.accepted) {
-      throw new NewConversationError(409, 'session-in-use', 'The reserved session has already started another turn')
-    }
-    if (!facts.accepted && !validatedModel) await this.validateModel(request.model, request.images !== undefined)
-    const { model } = request
-    if (agent === undefined) {
-      const install = this.services.installModelSelection ?? await loadHostModelSelection(agents).catch(cause => {
-        throw new NewConversationError(503, 'host-unavailable', 'New conversations require the DSH model-selection setup', { cause })
-      })
-      const setup: Setup = async (agentCtx, unpublished) => {
-        if (typeof unpublished.model?.select !== 'function' || typeof unpublished.model.current !== 'function') {
-          throw new NewConversationError(503, 'host-unavailable', 'New conversations require Session-local model selection')
-        }
-        install(agentCtx)
-        if (agentPreset !== undefined) {
-          const presets = this.presets()
-          if (presets === undefined) throw new NewConversationError(409, 'preset-unavailable', 'The reserved Agent preset is unavailable')
-          await presets.mount(agentCtx, agentPreset)
-        }
-        if (!facts.selected) {
-          unpublished.model.select(model)
-          await this.flush(sessions, unpublished)
-        }
-        if (!facts.accepted && resolvePermission !== undefined) {
-          const permission = await resolvePermission()
-          await authorize?.('admission')
-          permission.apply(unpublished.session)
-        }
-        if (!facts.accepted && request.modelControls !== undefined) {
-          if (!sameModel(unpublished.model.current(), model)) {
-            throw new NewConversationError(409, 'model-conflict', 'The reserved session model changed during setup')
+    try {
+      const receipt = await this.controller().admitFirstPrompt({
+        sessionId, workspaceId, ...(agentPreset === undefined ? {} : { agentPreset }),
+        initialModelSelection: model,
+        prompt: { requestId, content, ...(clientTimeZone === undefined ? {} : { clientTimeZone }) },
+      }, {
+        authorize() {
+          // Keep the relay's final revocation check in the same call stack as enqueue.
+          const pending = authorize()
+          if (pending !== undefined) return Promise.resolve(pending).then(checkAdmission)
+          checkAdmission()
+        },
+        beforePublish: async session => {
+          const permission = await resolvePermission?.()
+          const apply = await permission?.prepare(session)
+          await authorize()
+          this.assertActive()
+          apply?.('publish')
+          if (modelControls !== undefined) this.applyDraftModelControls(model, modelControls, sessionId)
+          initialized = true
+        },
+        beforePrompt: async session => {
+          const permission = await resolvePermission?.()
+          await authorize()
+          this.assertActive()
+          if (permission !== undefined) {
+            // Publication may pin a default even when the requested preset initially matched.
+            if (!permission.matches(session)) {
+              const apply = await permission.prepare(session)
+              await authorize()
+              this.assertActive()
+              apply('prompt')
+            }
+            checkPermission = () => {
+              if (!permission.matches(session)) {
+                throw new NewConversationError(409, 'draft-permission-changed', 'The reserved session permission changed before the first message')
+              }
+            }
+            checkPermission()
           }
-          await authorize?.('admission')
-          this.applyDraftModelControls(model, request.modelControls, sessionId)
-        }
+          if (modelControls !== undefined) {
+            if (!initialized) this.applyDraftModelControls(model, modelControls, sessionId)
+            await this.verifyDraftModelControls(model, modelControls, sessionId)
+          }
+        },
+      })
+      if (receipt?.accepted !== true || receipt.sessionId !== sessionId || typeof receipt.replayed !== 'boolean') {
+        throw new NewConversationError(502, 'prompt-unconfirmed', 'The Host did not confirm prompt acceptance')
       }
-      const created = stored === undefined
-        ? await agents.create({
-          sessionId,
-          meta: { cwd: workspace.path, ...(agentPreset === undefined ? {} : { agentPreset }) },
-          agentOptions: model,
-          setup,
-        })
-        : await agents.resume({ resumeSessionId: sessionId, agentOptions: model, setup })
-      agent = created.agent
-    }
-    this.validateSession(agent.session.header, workspace, reservation)
-    if (!facts.accepted && !wasActive && resolvePermission !== undefined) {
-      const permission = await resolvePermission()
-      await authorize?.('admission')
-      // Core pins its configured default on Agent creation when setup's selection
-      // matched the underlying knobs and therefore wrote no override events.
-      if (!permission.matches(agent.session)) permission.apply(agent.session)
-    }
-    if (!workspace.sessionIds.includes(sessionId)) await workspace.attachSession(sessionId)
-    if (!facts.accepted) {
-      const permission = await resolvePermission?.()
-      await authorize?.('admission')
-      if (permission !== undefined && !permission.matches(agent.session)) {
-        throw new NewConversationError(409, 'draft-permission-changed', 'The reserved session permission changed before the first message')
-      }
-      if (!sameModel(agent.model.current(), model)) {
-        throw new NewConversationError(409, 'model-conflict', 'The reserved session model changed before prompt submission')
-      }
-      if (wasActive && request.modelControls !== undefined) {
-        this.applyDraftModelControls(model, request.modelControls, sessionId)
-      }
-      const content: Parameters<typeof controller.prompt>[0]['content'] = []
-      if (request.text.trim() !== '') content.push({ type: 'text', text: request.text })
-      content.push(...(request.images ?? []))
-      try {
-        const accepted = await controller.prompt({
-          sessionId, requestId: request.requestId, mode: 'queue', content,
-          ...(request.clientTimeZone === undefined ? {} : { clientTimeZone: request.clientTimeZone }),
-        }, new AbortController().signal)
-        if (accepted.accepted !== true) throw new NewConversationError(502, 'prompt-unconfirmed', 'The Host did not confirm prompt acceptance')
-      } catch (cause) {
-        if (request.images !== undefined && record(cause) && cause.isDSHRemoteError === true && cause.code === 'session/attachment-invalid') {
+    } catch (cause) {
+      if (!record(cause) || cause.isDSHRemoteError !== true) throw cause
+      switch (cause.code) {
+        case 'session/attachment-invalid': {
+          if (request.images === undefined) throw cause
           const code = record(cause.details) && cause.details.reason === 'MODEL_DOES_NOT_SUPPORT_IMAGES'
             ? 'draft-model-no-images' : 'draft-image-invalid'
           throw new NewConversationError(422, code, 'DSH rejected the draft image input', { cause })
         }
-        throw cause
+        case 'session/model-unavailable':
+          throw new NewConversationError(409, 'model-unavailable', 'The selected model or reasoning effort is unavailable on this Host', { cause })
+        case 'workspace/not-found':
+          throw new NewConversationError(404, 'workspace-not-found', 'The selected workspace does not exist', { cause })
+        case 'session/not-found':
+          throw new NewConversationError(409, 'session-unavailable', 'The reserved session is unavailable', { cause })
+        case 'session/agent-busy':
+        case 'session/writer-held':
+          throw new NewConversationError(409, 'session-in-use', 'The reserved session is in use', { cause })
+        case 'session/prompt-receipt-not-found':
+          throw new NewConversationError(502, 'prompt-unconfirmed', 'The Host did not confirm prompt acceptance', { cause })
+        case 'agent-preset/invalid':
+        case 'agent-preset/no-default':
+        case 'agent-preset/not-found':
+          throw new NewConversationError(409, 'preset-unavailable', 'The selected Agent preset is unavailable', { cause })
+        case 'session/conflict':
+        case 'agent-preset/conflict':
+        case 'session/reuse-conflict':
+          throw new NewConversationError(409, 'session-conflict', 'The reserved session cannot be reused', { cause })
+        case 'session/workspace-attach-failed':
+        case 'session/prompt-persistence-uncertain':
+          throw new NewConversationError(503, 'persistence-unavailable', 'The Host did not confirm session persistence', { cause })
+        default: throw cause
       }
     }
-    await this.flush(sessions, agent)
   }
 
-  private async observed(sessionId: string, request: NewConversationRequest) {
-    const query = this.service('sessionQuery', ['observeSession'])
-    const observation = await query.observeSession(sessionId, { projectionMode: 'none' })
-    try {
-      let selected = false
-      let accepted = false
-      let started = false
-      for (const { type, data } of observation.events) {
-        if (type === 'model/selection' && isModel(data) && sameModel(data, request.model)) selected = true
-        if (type === 'turn/start') started = true
-        if (!record(data)) continue
-        if (type === 'user/message' && isPromptSource(data.source, request.requestId)) accepted = true
-        if (type === 'agent/inbox/spliced' && Array.isArray(data.inserted)
-          && data.inserted.some(message => record(message) && isPromptSource(message.source, request.requestId))) accepted = true
-      }
-      return { selected, accepted, started }
-    } finally {
-      observation[Symbol.dispose]()
+  private async validateSession(header: SessionHeader, workspace: Workspace, reservation: Reservation): Promise<void> {
+    let cwd = workspace.path
+    if (header.cwd !== cwd && this.services.get('fs') !== undefined) {
+      const fs = this.service('fs', ['resolve', 'processPath'])
+      cwd = fs.processPath(await fs.resolve(cwd))
     }
-  }
-
-  private validateSession(header: SessionHeader, workspace: Workspace, reservation: Reservation): void {
-    if (header.id !== reservation.sessionId || header.cwd !== workspace.path || header.agentPreset !== reservation.agentPreset
-      || header.origin !== undefined || header.isSeeded === true) {
+    if (header.id !== reservation.sessionId || header.cwd !== cwd || header.agentPreset !== reservation.agentPreset
+      || header.origin !== undefined || header.parentSession !== undefined || header.isSeeded === true) {
       throw new NewConversationError(409, 'session-conflict', 'The reserved session does not match the workspace and preset')
     }
     if (this.service('workspaceRegistry', ['get']).archivedSessionIds.includes(header.id)) {
@@ -439,15 +431,22 @@ export class NewConversationHost {
     }
   }
 
-  private async flush(sessions: HostServices['sessions'], agent: Agent): Promise<void> {
-    if (!await sessions.flush(agent.session)) {
-      throw new NewConversationError(503, 'persistence-unavailable', 'The Host did not confirm session persistence')
-    }
-  }
-
   private draftModelControls(): HostServices['magpieDraftModelControls'] | undefined {
     if (this.services.get('magpieDraftModelControls') === undefined) return undefined
     return this.service('magpieDraftModelControls', ['describe', 'validate', 'initialize'])
+  }
+
+  private async verifyDraftModelControls(model: ConversationModel, controls: DraftControlSelection, sessionId: string): Promise<void> {
+    const current = await this.readSessionControls({ sessionId, provider: model.provider, model: model.model }, this.lifetime.signal)
+      .catch(cause => {
+        this.assertActive()
+        throw new NewConversationError(503, 'draft-model-controls-unavailable', 'Could not read the session model controls', { cause })
+      })
+    if (current === undefined) throw new NewConversationError(503, 'draft-model-controls-unavailable', 'The Host did not confirm the session model controls')
+    if ((controls.speed !== undefined && current.speed?.value !== controls.speed)
+      || (controls.contextWindow !== undefined && current.contextWindow?.value !== controls.contextWindow)) {
+      throw new NewConversationError(409, 'draft-model-controls-invalid', 'The session model controls changed before the first message')
+    }
   }
 
   private applyDraftModelControls(model: ConversationModel, controls: DraftControlSelection, sessionId?: string): void {
@@ -481,7 +480,7 @@ export class NewConversationHost {
 
   private presets(): HostServices['agentPresets'] | undefined {
     if (this.services.get('agentPresets') === undefined) return undefined
-    return this.service('agentPresets', ['resolve', 'mount'])
+    return this.service('agentPresets', ['resolve'])
   }
 
   private service<Name extends keyof HostServices>(name: Name, methods: readonly (keyof HostServices[Name])[]): HostServices[Name] {

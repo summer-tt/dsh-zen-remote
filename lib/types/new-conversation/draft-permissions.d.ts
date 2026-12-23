@@ -21,7 +21,7 @@ export declare function createDraftPermissionPolicy(getPresets: () => unknown, h
     }>;
     resolve(device: string, workspaceId: string, preset: string): Promise<{
         fullAccess: boolean;
-        apply(session: unknown): void;
+        prepare(session: unknown): Promise<(phase: "publish" | "prompt") => void>;
         matches(session: unknown): boolean;
     }>;
 };

@@ -2458,6 +2458,7 @@ async function bootStack(opts = {}) {
       dshVersion: '0.0.0-e2e',
     },
   })
+  env.handler = handler
   const target = http.createServer((req, res) => { handler(req, res).catch(() => { try { res.destroy() } catch { /* gone */ } }) })
   await new Promise((resolve) => target.listen(0, '127.0.0.1', resolve))
   const targetPort = target.address().port
@@ -2655,6 +2656,37 @@ test('a paired draft can choose a Host preset before any session is shared', asy
   assert.equal(calls.length, 1)
 })
 
+for (const phase of ['admission', 'share']) {
+  test(`a reloaded relay handler rejects stale ${phase} authorization without re-enqueueing`, async (t) => {
+    const request = { workspaceId: 'workspace', text: `reload during ${phase}` }
+    const submitted = []
+    let entered = 0
+    let handler
+    const target = await bootStack({
+      createWithFirstMessage: async (device, incoming, authorize) => {
+        entered += 1
+        if (phase === 'share') submitted.push({ device, request: incoming })
+        handler.closeAll('reload')
+        authorize(phase)
+        return { sessionId: 'new-session' }
+      },
+    })
+    handler = target.handler
+    t.after(target.stop)
+    const { pool } = makePool(path.join(target.home, `reload-${phase}.json`))
+    t.after(() => pool.stop())
+    assert.equal((await pool.pair({
+      serverUrl: `http://127.0.0.1:${target.proxyPort}`, token: target.token, deviceId: target.deviceId,
+    })).ok, true)
+    await waitFor(() => pool.getByServerId(target.serverId)?.client.state === 'online')
+    const relay = pool.getByServerId(target.serverId).client
+    await assert.rejects(relay.invoke('session', 'createWithFirstMessage', { request }), { code: 'submission-interrupted' })
+    await assert.rejects(relay.invoke('session', 'createWithFirstMessage', { request }), { code: 'submission-interrupted' })
+    assert.equal(entered, 1, 'a retry on the closed handler must not invoke the submission callback again')
+    assert.equal(submitted.length, phase === 'share' ? 1 : 0, 'an already submitted prompt is not enqueued again')
+  })
+}
+
 /** Drain a merged stream into an array forever — the tolerant way to consume
  * a stream that carries background noise (the summary/status sync frames)
  * while the test waits for ONE specific frame. */
@@ -2708,21 +2740,57 @@ test('paired devices use native draft presets and independent directory grants o
   const workspace = { path: registered, sessionIds: [], attachSession: async id => { workspace.sessionIds.push(id) } }
   const model = { provider: 'test', model: 'test' }
   const prompted = []
+  const acceptedPrompts = new Set()
   const services = {
     workspaceRegistry: { get: id => id === 'workspace' ? workspace : undefined, archivedSessionIds: [] },
-    agents: ctx.agents,
-    sessions: ctx.sessions,
-    sessionPersistence: { stat: async () => undefined },
+    sessionPersistence: {
+      stat: async id => {
+        const agent = ctx.agents.get(id)
+        return agent === undefined ? undefined : { header: agent.session.header }
+      },
+    },
     llm: { listModels: async () => [{ id: model.model }], resolveCallConfig: async () => ({}) },
-    sessionController: { prompt: async req => {
-      const { session } = ctx.agents.get(req.sessionId)
-      prompted.push({ preset: ctx.permissionPresets.current(session), events: session.snapshotEvents().map(item => item.type), content: req.content })
-      return { accepted: true }
+    sessionController: { admitFirstPrompt: async (input, hooks) => {
+      await hooks.authorize?.()
+      const key = `${input.sessionId}:${input.prompt.requestId}`
+      if (acceptedPrompts.has(key)) {
+        await hooks.authorize?.()
+        return { sessionId: input.sessionId, accepted: true, replayed: true }
+      }
+      let agent = ctx.agents.get(input.sessionId)
+      if (agent === undefined) {
+        const setup = async (agentCtx, unpublished) => {
+          if (input.agentPreset !== undefined) {
+            const presets = ctx.get('agentPresets')
+            if (presets !== undefined) await presets.mount(agentCtx, input.agentPreset)
+          }
+          await hooks.beforePublish?.(unpublished.session)
+          await hooks.authorize?.()
+        }
+        const created = await ctx.agents.create({
+          sessionId: input.sessionId,
+          meta: { cwd: workspace.path, ...(input.agentPreset === undefined ? {} : { agentPreset: input.agentPreset }) },
+          agentOptions: input.initialModelSelection,
+          seed: [{ type: 'model/selection', seq: 0, time: Date.now(), data: input.initialModelSelection }],
+          setup,
+        })
+        agent = created.agent
+      }
+      await hooks.authorize?.()
+      if (!workspace.sessionIds.includes(input.sessionId)) await workspace.attachSession(input.sessionId)
+      await hooks.authorize?.()
+      await hooks.beforePrompt?.(agent.session)
+      await hooks.authorize?.()
+      acceptedPrompts.add(key)
+      prompted.push({
+        preset: ctx.permissionPresets.current(agent.session),
+        events: agent.session.snapshotEvents().map(item => item.type),
+        content: input.prompt.content,
+      })
+      return { sessionId: input.sessionId, accepted: true, replayed: false }
     } },
   }
-  const { loadHostModelSelection } = require('../lib/new-conversation/model-selection.js')
-  const installModelSelection = await loadHostModelSelection(ctx.agents, path.join(process.env.DSH_INSTALL_DIR, 'lib/bin.js'))
-  const host = new NewConversationHost({ get: name => services[name], journalDirectory: path.join(root, 'journal'), installModelSelection })
+  const host = new NewConversationHost({ get: name => services[name], journalDirectory: path.join(root, 'journal') })
   const first = await bootStack({ listDraftFileCandidates: lookup(policy, permission.resolve), describeDraftPermissions: permission.catalog,
     createWithFirstMessage: (device, incoming, authorize) => host.submit(device, parseNewConversationRequest(incoming), {
       authorize, resolvePermission: (workspaceId, preset) => permission.resolve(device, workspaceId, preset),
@@ -2768,7 +2836,7 @@ test('paired devices use native draft presets and independent directory grants o
   assert.equal(ctx.agents.list().length, 0)
   const created = await post(first.serverId, { request: creation })
   assert.equal(created.ok, true, JSON.stringify(created))
-  assert.deepEqual(prompted, [{ preset: full, events: ['model/selection', 'permission/preset', 'sandbox/mode', 'approval/policy'], content: [{ type: 'text', text: creation.text }] }])
+  assert.deepEqual(prompted, [{ preset: full, events: ['model/selection', 'session/end-seed', 'permission/preset', 'sandbox/mode', 'approval/policy'], content: [{ type: 'text', text: creation.text }] }])
   assert.deepEqual(await query(second.serverId, extra + '/', full), { ok: false, error: { code: 'draft-permission-denied' } })
   assert.deepEqual(await query(first.serverId, path.dirname(code)), { ok: true, value: [{ path: path.dirname(code), kind: 'directory', external: true, browseOnly: true }] })
   assert.deepEqual(await query(first.serverId, code), { ok: true, value: [{ path: code, kind: 'directory', external: true }] })

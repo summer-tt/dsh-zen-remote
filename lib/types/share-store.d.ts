@@ -34,6 +34,8 @@ export interface ShareStore {
     share(sessionId: string): boolean;
     /** Persist an initial share once, including a marker that survives revocation. */
     shareNewConversation(sessionId: string): boolean;
+    /** Confirm a previous receipt against disk without granting access again. */
+    confirmConversationShare(sessionId: string): boolean;
     /** Remove a session from the table. True when it was actually removed. */
     unshare(sessionId: string, reason: UnshareReason): boolean;
     /** Whether the session itself is in the table (inheritance NOT applied). */
@@ -43,6 +45,8 @@ export interface ShareStore {
     isAccessible(sessionId: string, parentOf: (id: string) => string | undefined): boolean;
     /** Announce activity. No-op for sessions not in the table. */
     touch(sessionId: string): void;
+    /** Advance shared clocks to the last observed event time after a reload. */
+    restoreActivity(times: ReadonlyMap<string, number>): void;
     /** Announce running/waiting state. No-op for sessions not in the table.
      * busy true→false restarts the idle clock from now. */
     setBusy(sessionId: string, busy: boolean): void;
@@ -59,6 +63,8 @@ export interface ShareStore {
     /** Observe share/unshare events. Listener errors are swallowed. Returns
      * an unsubscribe function. */
     subscribe(listener: (event: ShareEvent) => void): () => void;
+    /** Stop observing revocations from overlapping plugin instances. */
+    dispose(): void;
 }
 export declare function createShareStore(options: ShareStoreOptions): ShareStore;
 //# sourceMappingURL=share-store.d.ts.map

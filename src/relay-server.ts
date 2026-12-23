@@ -49,9 +49,8 @@ import {
   DRAFT_FILE_CANDIDATES_METHOD, draftFileCandidateRows, draftFileCandidatesUnsupported, parseDraftFileCandidatesRequest,
   type ListDraftFileCandidates,
 } from './new-conversation/draft-file-candidates.js'
-import {
-  MAGPIE_CONTROLS_MAX_REPLY_BYTES, MAGPIE_CONTROLS_METHOD, magpieControlsFetchRequest, parseMagpieControlsRequest,
-} from './magpie-controls.js'
+import { MAGPIE_CONTROLS_METHOD, parseMagpieControlsRequest } from './magpie-controls.js'
+import { magpieControlsFetchRequest, readMagpieControlsResponse } from './new-conversation/magpie.js'
 import { DRAFT_MODEL_CONTROLS_METHOD, parseDraftControlsAddress, type DraftControlsAddress, type DraftModelControls } from './new-conversation/model-controls.js'
 import type { ShareStore } from './share-store.js'
 import { createDeferredRewindTracker, withDeferredFork, type DeferredRewindTracker } from './share-ops.js'
@@ -470,36 +469,6 @@ function unsharedBeforeOpen(sessionId: string) {
   return {
     type: 'error',
     error: { code: 'unshared', reason: 'manual', message: `shared session ${sessionId} is no longer shared` },
-  }
-}
-
-async function readMagpieControlsResponse(response: Response, signal: AbortSignal): Promise<string> {
-  if (response.body === null) throw new Error('Missing Magpie controls response body')
-  const reader = response.body.getReader()
-  const cancel = () => { void reader.cancel().catch(() => {}) }
-  signal.addEventListener('abort', cancel, { once: true })
-  try {
-    if (signal.aborted) cancel()
-    const chunks: Uint8Array[] = []
-    let bytes = 0
-    for (;;) {
-      signal.throwIfAborted()
-      const { value, done } = await reader.read()
-      signal.throwIfAborted()
-      if (done) break
-      bytes += value.byteLength
-      if (bytes > MAGPIE_CONTROLS_MAX_REPLY_BYTES) {
-        cancel()
-        throw new Error('Magpie controls response exceeds the size limit')
-      }
-      chunks.push(value)
-    }
-    const body = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, bytes))
-    JSON.parse(body)
-    return body
-  } finally {
-    signal.removeEventListener('abort', cancel)
-    reader.releaseLock()
   }
 }
 
@@ -2097,7 +2066,9 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             ? referencedSessionIds('session', 'prompt', { request: { content: [{ type: 'text', text: request.text }] } })
             : []
           const authorize = (phase: 'admission' | 'share') => {
-            if (hangUp.signal.aborted) throw new NewConversationError(409, 'submission-interrupted', 'The requesting connection closed')
+            if (hangUp.signal.aborted || serverClosedReason !== null) {
+              throw new NewConversationError(409, 'submission-interrupted', 'The requesting connection or relay closed')
+            }
             if (references.some(id => !isAccessible(id))) {
               throw new NewConversationError(403, phase === 'admission' ? 'draft-reference-not-shared' : 'not-shared',
                 'A referenced Session is no longer shared')

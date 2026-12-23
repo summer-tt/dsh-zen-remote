@@ -15,7 +15,7 @@
  * the package.json dsh.client declaration.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { Context } from '@deepseek-ai/cordis';
+import { type Context } from '@deepseek-ai/cordis';
 declare module '@deepseek-ai/cordis' {
     interface Events {
         'loader/volatile-update'(paths: string[][]): void;
