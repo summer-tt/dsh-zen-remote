@@ -28,6 +28,7 @@ export declare function draftCompletionSessions(target: {
     hostId: string;
     sameWorkspace: boolean;
     label: string;
+    titled: boolean;
 }[];
 /** Only the draft Host can resolve a Session reference. Other Hosts supply delivery targets. */
 export declare function draftSessionMenu(sessions: readonly DraftCompletionSession[], query: string, options: {

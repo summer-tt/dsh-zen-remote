@@ -1,4 +1,5 @@
 import { formatSessionTarget } from './session-target.ts'
+import { createLabelPinyinCache, matchLabelPinyin, pinyinTerm } from './pinyin-match.ts'
 import { LOCAL_HOST } from './target.ts'
 
 export interface DraftCompletionSession {
@@ -8,6 +9,8 @@ export interface DraftCompletionSession {
   readonly label: string
   readonly cwd?: string
   readonly updatedAt?: number
+  /** Only a durable title enables pinyin; cwd and id display fallbacks stay literal. */
+  readonly titled?: boolean
 }
 
 export interface DraftFileCandidate {
@@ -202,9 +205,41 @@ export function replaceDraftCompletion(text: string, token: DraftCompletionToken
   return { text: text.slice(0, start) + insertion + tail, caret: start + insertion.length }
 }
 
-/** Keep workspace and Host priority when limiting the matching rows. */
-export function matchDraftCompletionSessions(sessions: readonly DraftCompletionSession[], query: string): readonly DraftCompletionSession[] {
+const sessionPinyinKeys = createLabelPinyinCache()
+
+/**
+ * Keep workspace and Host priority, then rank literal matches, full-pinyin
+ * prefixes, full-pinyin contains and initials within each group. Equal tiers
+ * keep the input time order; the 50-row limit applies after matching.
+ */
+export function matchDraftCompletionSessions(
+  sessions: readonly DraftCompletionSession[],
+  query: string,
+  hostId?: string,
+): readonly DraftCompletionSession[] {
   const needle = query.toLocaleLowerCase()
-  return sessions.filter(({ id, label, cwd }) => id.toLocaleLowerCase().includes(needle)
-    || label.toLocaleLowerCase().includes(needle) || cwd?.toLocaleLowerCase().includes(needle) === true).slice(0, 50)
+  const term = pinyinTerm(query)
+  const ranked: { readonly session: DraftCompletionSession; readonly group: number; readonly tier: number; readonly order: number }[] = []
+  sessions.forEach((session, order) => {
+    const source = session.hostId ?? LOCAL_HOST
+    const group = session.sameWorkspace ? 0 : hostId !== undefined && source === hostId ? 1 : 2
+    const literal = session.id.toLocaleLowerCase().includes(needle)
+      || session.label.toLocaleLowerCase().includes(needle)
+      || session.cwd?.toLocaleLowerCase().includes(needle) === true
+    if (literal) {
+      ranked.push({ session, group, tier: 0, order })
+      return
+    }
+    if (term === undefined) return
+    const titled = session.titled ?? (session.label !== session.id)
+    if (!titled) return
+    const key = sessionPinyinKeys(session, session.label)
+    const match = key === undefined ? undefined : matchLabelPinyin(key, term)
+    if (match === undefined) return
+    ranked.push({ session, group, tier: match.kind === 'initials' ? 3 : match.prefix ? 1 : 2, order })
+  })
+  return ranked
+    .sort((left, right) => left.group - right.group || left.tier - right.tier || left.order - right.order)
+    .slice(0, 50)
+    .map(entry => entry.session)
 }

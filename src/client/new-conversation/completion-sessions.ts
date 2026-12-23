@@ -47,7 +47,9 @@ export function draftCompletionSessions(target: { hostId: string; workspaceId: s
     const workspace = hostId === target.hostId ? workspaceBySession.get(id) : undefined
     const sameWorkspace = workspace?.sameWorkspace ?? false
     const cwd = row.cwd || workspace?.path
-    return [{ id, hostId, sameWorkspace, label: row.displayTitle?.trim() || row.title?.trim() || id,
+    const title = row.title?.trim()
+    return [{ id, hostId, sameWorkspace, label: row.displayTitle?.trim() || title || id,
+      titled: title !== undefined && title !== '',
       ...(cwd === undefined ? {} : { cwd }), updatedAt: row.updatedAt }]
   }).sort((left, right) => Number(right.sameWorkspace) - Number(left.sameWorkspace)
     || Number(right.hostId === target.hostId) - Number(left.hostId === target.hostId)
@@ -69,7 +71,7 @@ export function draftSessionMenu(sessions: readonly DraftCompletionSession[], qu
     if (source === hostId) return availability === 'available'
     return source === LOCAL_HOST || hosts === undefined || hosts.some(host => host.hostId === source && host.status !== 'unpaired')
   })
-  const rows = matchDraftCompletionSessions(eligible, query).map(session => {
+  const rows = matchDraftCompletionSessions(eligible, query, hostId).map(session => {
     const source = session.hostId ?? LOCAL_HOST
     const foreign = source !== hostId
     const host = foreign ? source === LOCAL_HOST ? localHost : hosts?.find(row => row.hostId === source)?.label ?? source : undefined

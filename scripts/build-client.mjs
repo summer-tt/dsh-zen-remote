@@ -1,9 +1,11 @@
 import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { dirname, join, posix } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 
 const jsPrinter = ts.createPrinter({ removeComments: true })
+const require = createRequire(import.meta.url)
 
 const root = dirname(fileURLToPath(new URL('../package.json', import.meta.url)))
 const buildDir = join(root, '.client-build')
@@ -51,9 +53,18 @@ const helper = ts.transpileModule(helperSource, {
 if (/\brequire\(/u.test(helper)) throw new Error('Core workspace helper must remain self-contained')
 sources.set('core/default-workspace.js', helper)
 
-const REQUIRE_RE = new RegExp(`require\\("(\\.[^"]+\\.js|${workspaceHelper})"\\)`, 'g')
+const PINYIN_MODULE = 'pinyin-pro'
+const PINYIN_PRO_ENTRY = 'core/pinyin-pro.js'
+const pinyinPackage = JSON.parse(await readFile(require.resolve('pinyin-pro/package.json'), 'utf8'))
+const pinyinSource = await readFile(require.resolve(PINYIN_MODULE), 'utf8')
+if (/\brequire\s*\(/u.test(pinyinSource)) throw new Error('pinyin-pro CJS entry must remain self-contained')
+const pinyinBanner = `/*! pinyin-pro ${pinyinPackage.version} | MIT License | Copyright (c) 2022-present zh-lx | https://github.com/zh-lx/pinyin-pro */`
+sources.set(PINYIN_PRO_ENTRY, `${pinyinBanner}\n${pinyinSource.replace(/\n?\/\/# sourceMappingURL=.*$/u, '')}`)
+
+const REQUIRE_RE = new RegExp(`require\\("(\\.[^"]+\\.js|${workspaceHelper}|${PINYIN_MODULE})"\\)`, 'g')
 const resolveChild = (parent, rel) => {
   if (rel === workspaceHelper) return 'core/default-workspace.js'
+  if (rel === PINYIN_MODULE) return PINYIN_PRO_ENTRY
   const joined = posix.join(posix.dirname(parent), rel)
   return joined === '.' ? '' : joined
 }
