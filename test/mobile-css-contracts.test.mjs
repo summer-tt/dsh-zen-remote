@@ -417,6 +417,33 @@ test('phone home list avoids mass content-visibility and idle will-change GPU la
   )
 })
 
+test('phone home host avatar: 40px tile, 22px host glyph, 16px corner state badge', () => {
+  const phone = HOME_CSS.slice(HOME_CSS.indexOf('@media (max-width: 767px)'))
+  const avatar = ruleBody(phone, '[data-mobile-nav="home-row-avatar"]', 'HOME_CSS phone avatar')
+  assert.match(avatar, /position:\s*relative/)
+  assert.match(avatar, /width:\s*40px/)
+  assert.match(avatar, /height:\s*40px/)
+  assert.match(avatar, /border-radius:\s*12px/)
+
+  const hostGlyph = ruleBody(phone, '[data-mobile-nav="home-row-host"] .zr-session-host-glyph', 'HOME_CSS phone host glyph')
+  assert.match(hostGlyph, /color:\s*var\(--zr-host-light\)/)
+  const hostSvg = ruleBody(phone, '[data-mobile-nav="home-row-host"] svg', 'HOME_CSS phone host icon')
+  assert.match(hostSvg, /width:\s*22px/)
+  assert.match(hostSvg, /height:\s*22px/)
+
+  const badge = ruleBody(phone, '[data-mobile-nav="home-row-badge"]', 'HOME_CSS phone badge')
+  assert.match(badge, /position:\s*absolute/)
+  assert.match(badge, /right:\s*-2px/)
+  assert.match(badge, /bottom:\s*-2px/)
+  assert.match(badge, /width:\s*16px/)
+  assert.match(badge, /height:\s*16px/)
+  assert.match(badge, /border-radius:\s*50%/)
+  for (const state of ['done', 'warning']) {
+    const rule = ruleBody(phone, `[data-mobile-nav="home-row-badge"][data-state="${state}"]`, `HOME_CSS phone badge ${state}`)
+    assert.match(rule, /background:/)
+  }
+})
+
 test('KMN-17 dsh-better-sidebar mobile settings & popups polish keeps desktop (>=1024px) untouched', () => {
   const marker = 'dsh-better-sidebar: mobile settings & popups polish (KMN-17)'
   const start = COMPAT_CSS.indexOf(marker)

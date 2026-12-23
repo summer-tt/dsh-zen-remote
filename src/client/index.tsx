@@ -40,7 +40,8 @@ import { RemoteShareMenuItem } from './RemoteShareMenu.tsx'
 import { getSharesStore } from '../client-data/shares.ts'
 import { probeClientConfigRole, registerRemoteShareUi } from './remote-share-register.ts'
 import { RemoteStatusIcon } from './RemoteStatusIcon.tsx'
-import { SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover, WorkspaceHostIdentity } from './SessionHostIcon.tsx'
+import { HostGlyph, SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover, WorkspaceHostIdentity } from './SessionHostIcon.tsx'
+import { getRemoteStatusStore } from '../client-data/remote-status.ts'
 import { registerHostAppearanceService } from './host-appearance-service.ts'
 import { RemoteComposerBanner } from './RemoteComposerBanner.tsx'
 import { registerRemoteStatusUi } from './remote-status-register.ts'
@@ -521,6 +522,7 @@ export function apply(ctx: ClientContext): void {
     store: nav,
     inject: () => ({
       ...connectionInject(ctx),
+      hostIcons: { appearance: hostAppearance, status: getRemoteStatusStore(), Glyph: HostGlyph },
       // Same uiWorkspace.openSession binding as the session-info sheet above.
       openSession: (id: SessionId) => {
         const ui = ctx.get('uiWorkspace') as UiWorkspaceLike | undefined

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode, TouchEvent as ReactTouchEvent } from 'react'
 import type { PropsLocale, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-client-ui-slots'
 import {
@@ -41,6 +41,10 @@ import {
   writePwaInstallSnooze,
 } from './pwa-install-guide.ts'
 import type { StandaloneCheckWindow } from './pwa-install-guide.ts'
+import { hostDisplayName, resolveHostStyle, workspaceBadgeHost } from '../client-data/session-host-appearance.ts'
+import type { HostAppearance, HostAppearanceStore, HostColor, HostIcon } from '../client-data/session-host-appearance.ts'
+import type { RemoteStatusStore, RemoteStatusView } from '../client-data/remote-status.ts'
+import type { HostGlyph } from './SessionHostIcon.tsx'
 
 interface DeferredInstallPromptEvent {
   prompt: () => Promise<void>
@@ -89,6 +93,7 @@ export type MobileHomeProps =
     useSessionPendingInteraction?: UsePendingInteractions
     useConnectionState?: UseConnectionState
     reconnectHost?: () => void
+    hostIcons?: { appearance: HostAppearanceStore; status: RemoteStatusStore; Glyph: typeof HostGlyph }
   }
 
 const PHONE_QUERY = '(max-width: 767px)'
@@ -100,6 +105,94 @@ const EMPTY_PENDING_HOOK: UsePendingInteractions =
 
 const EMPTY_CONNECTION_HOOK: UseConnectionState =
   <S,>(sel: (state: ConnectionStateLike | undefined) => S) => sel(undefined)
+
+const NOOP_SUBSCRIBE = (): (() => void) => () => {}
+
+interface RemoteStatusViewSource {
+  subscribe: (listener: () => void) => () => void
+  getSnapshot: () => RemoteStatusView | undefined
+}
+
+const NO_REMOTE_STATUS: RemoteStatusViewSource = {
+  subscribe: NOOP_SUBSCRIBE,
+  getSnapshot: () => undefined,
+}
+
+const NO_APPEARANCE_SNAPSHOT = (): HostAppearance | undefined => undefined
+
+interface MobileHomeRowHost {
+  readonly hostId: string
+  readonly icon: HostIcon
+  readonly color: HostColor
+}
+
+function resolveRowHost(
+  sessionId: string,
+  config: HostAppearance | undefined,
+  statusView: RemoteStatusView | undefined,
+): MobileHomeRowHost | undefined {
+  if (config === undefined) return undefined
+  const hostId = workspaceBadgeHost(config, sessionId)
+  if (hostId === undefined) return undefined
+  if (hostId === 'local') {
+    const style = config.hosts.local
+    const icon = style?.icon ?? statusView?.localServerIcon
+    if (icon === undefined) return undefined
+    return { hostId, icon, color: style?.color ?? 'gray' }
+  }
+  const style = config.hosts[hostId]
+  const remote = statusView?.servers[hostId]
+  const icon = remote?.serverIcon ?? style?.icon
+  if (icon === undefined) return undefined
+  const color = style?.color ?? resolveHostStyle(config, hostId, statusView).color
+  return { hostId, icon, color }
+}
+
+function sameHostStatus(previous: RemoteStatusView | undefined, next: RemoteStatusView | undefined): boolean {
+  if (previous === next) return true
+  if (previous === undefined || next === undefined) return false
+  if (previous.localServerIcon !== next.localServerIcon) return false
+  const nextIds = Object.keys(next.servers)
+  if (Object.keys(previous.servers).length !== nextIds.length) return false
+  for (const id of nextIds) {
+    const before = previous.servers[id]
+    const after = next.servers[id]
+    if (before === undefined || after === undefined) return false
+    if (before.serverIcon !== after.serverIcon || before.serverName !== after.serverName || before.displayName !== after.displayName) return false
+  }
+  return true
+}
+
+function createHostStatusSource(store: RemoteStatusStore): RemoteStatusViewSource {
+  let stable: RemoteStatusView | undefined
+  return {
+    subscribe: store.subscribe,
+    getSnapshot: () => {
+      const next = store.getSnapshot().view
+      if (!sameHostStatus(stable, next)) stable = next
+      return stable
+    },
+  }
+}
+
+function MobileHomeRowBadgeMark({ state }: { state: StateDotState }) {
+  if (state === 'done') {
+    return (
+      <svg data-mobile-nav="home-row-badge-check" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+        <path d="M2.8 6.2 5.1 8.6 9.3 3.7" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    )
+  }
+  if (state === 'warning') {
+    return (
+      <svg data-mobile-nav="home-row-badge-warning" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+        <path d="M6 2.6V7.1" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+        <circle cx="6" cy="9.4" r="1" fill="currentColor" />
+      </svg>
+    )
+  }
+  return <StateDot state={state} size={12} />
+}
 
 /** Swipe geometry: reveal width of the archive action / settle threshold. */
 const SWIPE_REVEAL = 88
@@ -323,6 +416,7 @@ export function MobileHome({
   useSessionPendingInteraction,
   useConnectionState,
   reconnectHost,
+  hostIcons,
   useStore,
   actions,
   openSession,
@@ -333,6 +427,11 @@ export function MobileHome({
 }: MobileHomeProps) {
   const phone = usePhone()
   const siteIcon = useSiteIcon()
+  const appearance = phone ? hostIcons?.appearance : undefined
+  const hostConfig = useSyncExternalStore(
+    appearance?.subscribe ?? NOOP_SUBSCRIBE,
+    appearance?.getSnapshot ?? NO_APPEARANCE_SNAPSHOT,
+  )
   const [iconBroken, setIconBroken] = useState(false)
   const view = useStore((s) => s.view)
   const pinned = useStore((s) => s.workspace)
@@ -603,6 +702,14 @@ export function MobileHome({
       return out
     })
   }, [useCached, cachedAll, selected, rows, pending, t])
+
+  const remoteStatusNeeded = phone && hostConfig !== undefined && displayRows.some((row) => {
+    const hostId = workspaceBadgeHost(hostConfig, row.id)
+    return hostId !== undefined && (hostId !== 'local' || hostConfig.hosts.local?.icon === undefined)
+  })
+  const statusStore = remoteStatusNeeded ? hostIcons?.status : undefined
+  const hostStatusSource = useMemo(() => statusStore ? createHostStatusSource(statusStore) : NO_REMOTE_STATUS, [statusStore])
+  const hostStatusView = useSyncExternalStore(hostStatusSource.subscribe, hostStatusSource.getSnapshot)
 
   // The session header's back button (session scope) cannot hold this
   // store directly — a handle mounts under exactly one scope, and this one
@@ -901,7 +1008,7 @@ export function MobileHome({
 
       <ul data-mobile-nav="home-list" aria-label={waitingForRows ? t('loadingSessions') : undefined}>
         {displayRows.map((row) => {
-          const initial = row.displayTitle.trim().charAt(0).toUpperCase()
+          const host = resolveRowHost(row.id, hostConfig, hostStatusView)
           return (
             <SwipeRow
               key={row.id}
@@ -917,8 +1024,20 @@ export function MobileHome({
                   data-current={row.id === current ? '' : undefined}
                   onClick={() => guardClick(() => enter(() => openSession(row.id)))}
                 >
-                  <span data-mobile-nav="home-row-avatar" aria-hidden="true">
-                    {row.dot !== undefined ? <StateDot state={row.dot} size={10} /> : initial}
+                  <span data-mobile-nav="home-row-avatar" data-host-id={host?.hostId}>
+                    {host && hostIcons ? (
+                      <span data-mobile-nav="home-row-host">
+                        <hostIcons.Glyph icon={host.icon} color={host.color} size={22}
+                          label={t('hostAppearance.hostLabel', { host: hostDisplayName(host.hostId, hostStatusView, t('hostAppearance.local'), hostConfig) })} />
+                      </span>
+                    ) : (
+                      <span data-mobile-nav="home-row-initial" aria-hidden="true">{row.displayTitle.trim().charAt(0).toUpperCase()}</span>
+                    )}
+                    {row.dot !== undefined && (
+                      <span data-mobile-nav="home-row-badge" data-state={row.dot} aria-hidden="true">
+                        <MobileHomeRowBadgeMark state={row.dot} />
+                      </span>
+                    )}
                   </span>
                   <span data-mobile-nav="home-row-body">
                     <span data-mobile-nav="home-row-title">{row.displayTitle}</span>

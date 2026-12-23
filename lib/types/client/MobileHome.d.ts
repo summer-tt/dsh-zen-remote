@@ -2,6 +2,9 @@ import type { PropsLocale, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-cli
 import type { ConnectionStateLike, SessionId, UseConnectionState, UsePendingInteractions, WorkspaceId } from './compat/types.ts';
 import { NS } from './locales.ts';
 import type { createNavStore } from './nav-store.ts';
+import type { HostAppearanceStore } from '../client-data/session-host-appearance.ts';
+import type { RemoteStatusStore } from '../client-data/remote-status.ts';
+import type { HostGlyph } from './SessionHostIcon.tsx';
 export type MobileConnectionBannerState = 'offline' | 'disconnected' | 'connecting';
 export declare function resolveMobileConnectionBanner(input: {
     connectionState: ConnectionStateLike | undefined;
@@ -21,6 +24,11 @@ export type MobileHomeProps = PropsRuntime<'shell.overlay'> & PropsStore<ReturnT
     useSessionPendingInteraction?: UsePendingInteractions;
     useConnectionState?: UseConnectionState;
     reconnectHost?: () => void;
+    hostIcons?: {
+        appearance: HostAppearanceStore;
+        status: RemoteStatusStore;
+        Glyph: typeof HostGlyph;
+    };
 };
 /**
  * The site's own favicon, read at runtime from `document.head` (real-device
@@ -44,5 +52,5 @@ export declare function resolveSiteIcon(raw: string | undefined, origin: string)
  * all navigation from the injected official actions; nothing here reads the
  * official DOM.
  */
-export declare function MobileHome({ useSessions, useWorkspaces, useSessionPendingInteraction, useConnectionState, reconnectHost, useStore, actions, openSession, startSession, downloadSessionLog, archiveSession, t, }: MobileHomeProps): import("react").JSX.Element | null;
+export declare function MobileHome({ useSessions, useWorkspaces, useSessionPendingInteraction, useConnectionState, reconnectHost, hostIcons, useStore, actions, openSession, startSession, downloadSessionLog, archiveSession, t, }: MobileHomeProps): import("react").JSX.Element | null;
 //# sourceMappingURL=MobileHome.d.ts.map

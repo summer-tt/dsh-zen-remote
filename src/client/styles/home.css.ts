@@ -414,17 +414,18 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   [data-mobile-nav="home-row"][data-current] [data-mobile-nav="home-row-title"] {
     font-weight: 600;
   }
-  /* Avatar: a running/warning/done session shows its existing StateDot
-     (same component, same semantics as the old inline dot — just bigger
-     and re-homed); otherwise the title's own first character stands in
-     for it, so every row has a mark even when idle. interactive-bg-hover,
-     not a bg-layer-* token: same reason as the page background above —
-     bg-layer-2 is IDENTICAL to the card's own bg-base in light theme
-     (verified against the live theme CSS), so it would render invisible
-     there. interactive-bg-hover is a translucent rgba tint rather than a
-     solid layer color, so it always reads as "a shade over the card" in
-     both themes regardless of what the card's base color resolves to. */
+  /* Avatar: the Host glyph (or the title's first character when no icon
+     source is available) fills the 40px tile; a session state badge
+     overlaps its bottom-right corner only when the row has a state.
+     interactive-bg-hover, not a bg-layer-* token: same reason as the page
+     background above — bg-layer-2 is IDENTICAL to the card's own bg-base
+     in light theme (verified against the live theme CSS), so it would
+     render invisible there. interactive-bg-hover is a translucent rgba
+     tint rather than a solid layer color, so it always reads as "a shade
+     over the card" in both themes regardless of what the card's base color
+     resolves to. */
   [data-mobile-nav="home-row-avatar"] {
+    position: relative;
     flex: none;
     display: grid;
     place-items: center;
@@ -435,6 +436,63 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .55));
     font-size: 16px;
     font-weight: 600;
+  }
+  [data-mobile-nav="home-row-host"] {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    line-height: 0;
+  }
+  [data-mobile-nav="home-row-host"] .zr-session-host-glyph {
+    display: inline-flex;
+    color: var(--zr-host-light);
+  }
+  body[data-ds-dark-theme] [data-mobile-nav="home-row-host"] .zr-session-host-glyph {
+    color: var(--zr-host-dark);
+  }
+  [data-mobile-nav="home-row-host"] svg {
+    display: block;
+    width: 22px;
+    height: 22px;
+  }
+  [data-mobile-nav="home-row-initial"] {
+    display: grid;
+    place-items: center;
+    width: 100%;
+    height: 100%;
+  }
+  [data-mobile-nav="home-row-badge"] {
+    position: absolute;
+    right: -2px;
+    bottom: -2px;
+    z-index: 1;
+    display: grid;
+    place-items: center;
+    box-sizing: border-box;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    border: 2px solid var(--dsw-specific-sidebar-fill, #f5f5f5);
+    background: var(--dsw-specific-sidebar-fill, #f5f5f5);
+    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .55));
+    line-height: 0;
+  }
+  [data-mobile-nav="home-row-badge"][data-state="done"] {
+    background: var(--dsw-alias-state-success-primary, #16a34a);
+    color: var(--dsw-alias-label-primary-foreground, #ffffff);
+  }
+  [data-mobile-nav="home-row-badge"][data-state="warning"] {
+    background: var(--dsw-alias-state-warn-primary, #d97706);
+    color: var(--dsw-alias-label-primary-foreground, #ffffff);
+  }
+  [data-mobile-nav="home-row-badge"] svg {
+    display: block;
+    width: 10px;
+    height: 10px;
+  }
+  [data-mobile-nav="home-row-badge"] [data-state="ongoing"] {
+    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .55));
   }
   [data-mobile-nav="home-row-body"] {
     flex: 1 1 auto;

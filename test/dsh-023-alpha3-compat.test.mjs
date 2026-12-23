@@ -604,6 +604,7 @@ test('MobileHome: badge, cached chips, workspace selection and session list', as
     removeItem: (k) => { lsData.delete(k) },
   }
   const origLs = globalThis.localStorage
+  const origFetch = globalThis.fetch
   Object.defineProperty(globalThis, 'localStorage', { value: mockStorage, configurable: true })
   globalThis.MutationObserver = class {
     observe() {}
@@ -616,6 +617,7 @@ test('MobileHome: badge, cached chips, workspace selection and session list', as
   const effects = []
   let chipState = []
   let renderedRowKeys
+  let renderedTree
   const jsx = (type, props, key) => {
     if (props['data-mobile-nav'] === 'home-list') {
       renderedRowKeys = [props.children].flat(2).filter((row) => row?.key != null).map((row) => row.key)
@@ -643,14 +645,21 @@ test('MobileHome: badge, cached chips, workspace selection and session list', as
       jsxs: jsx,
       Fragment: Symbol('Fragment'),
     },
-    '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
+    '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, {
+      get: (_target, prop) => prop === 'StateDot' ? (props) => ({ type: 'StateDot', props }) : () => null,
+    }),
   }
 
   try {
     const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
     const patched = bundle.replace(
       '__modules["client/index.js"](__localRequire, module, module.exports);',
-      'return { home: __localRequire("./client/MobileHome.js"), chips: __localRequire("./client/MobileHomeChips.js"), nav: __localRequire("./client/nav-store.js"), cache: __localRequire("./client/session-list-cache.js") };',
+      `return {
+        home: __localRequire("./client/MobileHome.js"), chips: __localRequire("./client/MobileHomeChips.js"),
+        nav: __localRequire("./client/nav-store.js"), cache: __localRequire("./client/session-list-cache.js"),
+        host: __localRequire("./client-data/session-host-appearance.js"), status: __localRequire("./client-data/remote-status.js"),
+        glyphs: __localRequire("./client-data/host-glyphs.js"), icons: __localRequire("./client/SessionHostIcon.js")
+      };`,
     )
     let mods
     new Function('window', patched)({
@@ -695,9 +704,10 @@ test('MobileHome: badge, cached chips, workspace selection and session list', as
     assert.equal(mods.nav.readSavedWorkspace(), 'all')
     assert.equal(mods.nav.readSavedWorkspaceTitle(), undefined)
 
-    const renderHome = (sessions, phase = 'ready') => {
+    const renderHome = (sessions, phase = 'ready', props = {}) => {
       renderedRowKeys = undefined
-      mods.home.MobileHome({
+      renderedTree = mods.home.MobileHome({
+        ...props,
         useSessions: (sel) => sel({ phase, ids: Object.keys(sessions), byId: sessions }),
         useWorkspaces: (sel) => sel({ phase, items: [], archivedSessionIds: [] }),
         useStore: (sel) => sel({ view: 'home', workspace: 'all' }),
@@ -780,7 +790,164 @@ test('MobileHome: badge, cached chips, workspace selection and session list', as
       sessionCount: 2,
       workspaceCount: 1,
     }), true, 'legacy hosts without phase fall back to non-empty counts')
+
+    await t.test('host icon avatar, state badge, fallback, and cached rows', async () => {
+      let statusBody = {
+        servers: {
+          bbbbbbbb: { state: 'online', serverName: 'Remote B', serverIcon: 'robot' },
+          eeeeeeee: { state: 'online', serverName: 'Remote E' },
+        },
+      }
+      globalThis.fetch = async () => new Response(JSON.stringify(statusBody), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+      await mods.status.getRemoteStatusStore().refresh()
+
+      const expand = (node) => {
+        if (Array.isArray(node)) return node.map(expand)
+        if (node === null || typeof node !== 'object') return node
+        if (typeof node.type === 'function') return expand(node.type(node.props))
+        return node.props && typeof node.props === 'object' && 'children' in node.props
+          ? { ...node, props: { ...node.props, children: expand(node.props.children) } }
+          : node
+      }
+      const collect = (node, match, out = []) => {
+        if (Array.isArray(node)) { for (const item of node) collect(item, match, out); return out }
+        if (node === null || typeof node !== 'object') return out
+        if (match(node)) out.push(node)
+        if (node.props && 'children' in node.props) collect(node.props.children, match, out)
+        return out
+      }
+      const text = (node) => typeof node === 'string' || typeof node === 'number'
+        ? String(node)
+        : Array.isArray(node) ? node.map(text).join('')
+          : node?.props && 'children' in node.props ? text(node.props.children) : ''
+      const renderRows = (sessions, props = {}, phase = 'ready') => {
+        const { appearance, ...rest } = props
+        const hostIcons = appearance && { appearance, status: mods.status.getRemoteStatusStore(), Glyph: mods.icons.HostGlyph }
+        renderHome(sessions, phase, { ...rest, hostIcons })
+        const tree = expand(renderedTree)
+        return collect(tree, (node) => node.props?.['data-mobile-nav'] === 'home-row').map((node) => {
+          const find = (marker) => collect(node, (child) => child.props?.['data-mobile-nav'] === marker)[0]
+          return { title: text(find('home-row-title')), status: text(find('home-row-status')), avatar: find('home-row-avatar'), badge: find('home-row-badge') }
+        })
+      }
+      const icon = (avatar) => {
+        const nodes = collect(avatar, () => true)
+        return {
+          present: nodes.some((node) => node.props?.['data-mobile-nav'] === 'home-row-host'),
+          svg: nodes.find((node) => node.type === 'svg'),
+          path: nodes.find((node) => node.type === 'path')?.props?.d,
+          color: nodes.map((node) => node.props?.style?.['--zr-host-light']).find(Boolean),
+          glyph: nodes.find((node) => node.props?.className?.includes('zr-session-host-glyph')),
+          initial: nodes.find((node) => node.props?.['data-mobile-nav'] === 'home-row-initial'),
+        }
+      }
+      const store = (raw) => {
+        const snapshot = mods.host.parseHostAppearance(raw)
+        return { getSnapshot: () => snapshot, subscribe: () => () => {} }
+      }
+      const row = (id, displayTitle, extra = {}) => ({
+        id, displayTitle, title: displayTitle, running: false, blank: false, updatedAt: 1, ...extra,
+      })
+      const appearance = store({
+        hosts: {
+          local: { icon: 'cloud', color: 'blue' },
+          aaaaaaaa: { icon: 'cabinet', color: 'rose' },
+          dddddddd: { color: 'blue' },
+        },
+      })
+      const rows = renderRows({
+        warn: row('zr~aaaaaaaa~warn', 'Warning row', { running: true, completed: true, updatedAt: 9, agentPreset: 'code' }),
+        run: row('run', 'Running row', { running: true, completed: true, updatedAt: 8, agentPreset: 'code' }),
+        done: row('done', 'Done row', { completed: true, updatedAt: 7 }),
+        idle: row('idle', 'Idle row', { updatedAt: 6 }),
+        broadcast: row('zr~bbbbbbbb~remote', 'Broadcast row', { updatedAt: 5 }),
+        unknown: row('zr~cccccccc~remote', 'Unknown row', { updatedAt: 4 }),
+        colorOnly: row('zr~dddddddd~remote', 'Color only', { updatedAt: 3 }),
+        broadcastNoIcon: row('zr~eeeeeeee~remote', 'No icon row', { updatedAt: 2 }),
+        malformed: row('zr~bad~remote', 'Malformed', { updatedAt: 1.9 }),
+        local: row('session-local', 'Local row', { updatedAt: 1.8 }),
+      }, { appearance, useSessionPendingInteraction: (sel) => sel(new Map([['zr~aaaaaaaa~warn', {}]])) })
+      const byTitle = new Map(rows.map((entry) => [entry.title, entry]))
+
+      const warning = byTitle.get('Warning row')
+      assert.equal(warning.badge?.props?.['data-state'], 'warning', 'pending interaction outranks running and completed')
+      assert.equal(warning.status, 'homeStatusWarning · code')
+      assert.equal(warning.avatar?.props?.['data-host-id'], 'aaaaaaaa')
+      assert.equal(icon(warning.avatar).svg?.props?.width, 22)
+      assert.equal(icon(warning.avatar).svg?.props?.height, 22)
+      assert.equal(icon(warning.avatar).path, mods.glyphs.HOST_GLYPHS.cabinet)
+      assert.equal(icon(warning.avatar).color, mods.host.hostColorHex('rose'))
+      assert.equal(icon(warning.avatar).glyph?.props?.role, 'img')
+      assert.equal(warning.badge?.props?.['aria-hidden'], 'true')
+      assert.ok(collect(warning.badge, (node) => node.props?.['data-mobile-nav'] === 'home-row-badge-warning').length > 0)
+
+      const running = byTitle.get('Running row')
+      assert.equal(running.badge?.props?.['data-state'], 'ongoing', 'running outranks completed')
+      const ongoingDot = collect(running.badge, (node) => node.type === 'StateDot')[0]
+      assert.deepEqual([ongoingDot?.props?.state, ongoingDot?.props?.size], ['ongoing', 12])
+      assert.equal(running.status, 'homeStatusOngoing · code')
+      const done = byTitle.get('Done row')
+      assert.equal(done.badge?.props?.['data-state'], 'done')
+      assert.ok(collect(done.badge, (node) => node.props?.['data-mobile-nav'] === 'home-row-badge-check').length > 0)
+      assert.equal(byTitle.get('Idle row').badge, undefined, 'ordinary rows carry no badge')
+      assert.equal(byTitle.get('Idle row').status, '')
+
+      const broadcast = byTitle.get('Broadcast row')
+      const broadcastStyle = mods.host.resolveHostStyle(
+        mods.host.parseHostAppearance({}),
+        'bbbbbbbb',
+        mods.status.parseRemoteStatusBody(statusBody, 0),
+      )
+      assert.equal(broadcast.avatar?.props?.['data-host-id'], 'bbbbbbbb')
+      assert.equal(icon(broadcast.avatar).path, mods.glyphs.HOST_GLYPHS[broadcastStyle.icon], 'broadcast serverIcon is an icon source')
+      assert.equal(icon(broadcast.avatar).color, mods.host.hostColorHex(broadcastStyle.color))
+
+      for (const [title, initial] of [['Unknown row', 'U'], ['Color only', 'C'], ['No icon row', 'N'], ['Malformed', 'M']]) {
+        const entry = byTitle.get(title)
+        assert.equal(icon(entry.avatar).present, false, `${title} has no icon source and falls back to the initial`)
+        assert.equal(entry.avatar?.props?.['data-host-id'], undefined)
+        assert.equal(text(entry.avatar), initial)
+      }
+      assert.equal(icon(byTitle.get('Unknown row').avatar).initial?.props?.['aria-hidden'], 'true')
+
+      const local = byTitle.get('Local row')
+      assert.equal(local.avatar?.props?.['data-host-id'], 'local')
+      assert.equal(icon(local.avatar).path, mods.glyphs.HOST_GLYPHS.cloud)
+      assert.equal(icon(local.avatar).color, mods.host.hostColorHex('blue'))
+
+      for (const [label, props, initial] of [
+        ['disabled', { appearance: store({ enabled: false, hosts: { local: { icon: 'cloud', color: 'blue' } } }) }, 'D'],
+        ['no store', {}, 'N'],
+        ['sidebar off', { appearance: store({ sidebar: false, hosts: { local: { icon: 'cloud', color: 'blue' } } }) }, 'S'],
+        ['plain local', { appearance: store({}) }, 'P'],
+      ]) {
+        const [entry] = renderRows({ local: row('session-local', `${initial}allback row`, { updatedAt: 1 }) }, props)
+        assert.equal(icon(entry.avatar).present, false, `${label} falls back to the initial`)
+        assert.equal(text(entry.avatar), initial)
+      }
+
+      statusBody = { ...statusBody, localServerIcon: 'robot' }
+      await mods.status.getRemoteStatusStore().refresh()
+      const [localBroadcast] = renderRows({ local: row('session-local', 'Local broadcast', { updatedAt: 1 }) }, { appearance: store({}) })
+      assert.equal(icon(localBroadcast.avatar).path, mods.glyphs.HOST_GLYPHS.robot)
+
+      mockStorage.setItem(mods.cache.SESSION_LIST_CACHE_KEY, JSON.stringify({ version: 2, rows: [
+        { id: 'zr~aaaaaaaa~cached', displayTitle: 'Cached remote', updatedAt: 20, workspaceIds: [], statusText: 'homeStatusDone', dot: 'done' },
+        { id: 'cached-local', displayTitle: 'cached local', updatedAt: 10, workspaceIds: [] },
+      ] }))
+      const cachedRows = renderRows({}, { appearance }, 'pending')
+      const cachedRemote = cachedRows.find((entry) => entry.title === 'Cached remote')
+      assert.equal(icon(cachedRemote.avatar).path, mods.glyphs.HOST_GLYPHS.cabinet)
+      assert.equal(cachedRemote.status, 'homeStatusDone')
+      assert.equal(cachedRemote.badge?.props?.['data-state'], 'done')
+      assert.equal(icon(cachedRows.find((entry) => entry.title === 'cached local').avatar).path, mods.glyphs.HOST_GLYPHS.cloud)
+    })
   } finally {
+    if (origFetch === undefined) delete globalThis.fetch
+    else Object.defineProperty(globalThis, 'fetch', { value: origFetch, configurable: true, writable: true })
     if (origLs === undefined) delete globalThis.localStorage
     else Object.defineProperty(globalThis, 'localStorage', { value: origLs, configurable: true })
   }
@@ -1187,6 +1354,5 @@ test('inject.js: one startup status and action follow elapsed time and explicit 
   revalidate('unreachable', 'edge_outage')
   assert.equal(body.children.length, 1, 'a connection event never covers mounted UI')
 })
-
 
 

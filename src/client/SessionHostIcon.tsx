@@ -11,7 +11,7 @@ import { NS } from './locales.ts'
 export function HostGlyph({ icon, color, size, label, surface }: {
   icon: HostIcon
   color: HostColor
-  size: 8 | 14 | 16
+  size: 8 | 14 | 16 | 22
   label?: string
   surface?: 'sidebar' | 'header'
 }) {
