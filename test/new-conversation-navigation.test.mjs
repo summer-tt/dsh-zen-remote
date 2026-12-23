@@ -150,8 +150,8 @@ async function bench(t, {
   const browser = {
     ...(desktop ? { dshDesktop: { isSecondaryWindow: secondary } } : {}),
     __ModuleLoader__: { load({ factory }) {
-      const element = (type, props) => ({ type, props })
-      components = api = factory(() => ({ createElement: element, jsx: element, jsxs: element, useState: value => [value, () => {}], useRef: current => ({ current }), useCallback: fn => fn, useEffect() {} }))
+      const element = (type, props, key) => ({ type, props, key })
+      components = api = factory(() => ({ createElement: element, jsx: element, jsxs: element, useState: value => [value, () => {}], useRef: current => ({ current }), useCallback: fn => fn, useMemo: fn => fn(), useId: () => 'test-id', useEffect() {}, useLayoutEffect() {} }))
     } },
     setInterval: () => 1,
     clearInterval() {},
@@ -225,6 +225,7 @@ async function bench(t, {
       return components.NativeDraftTarget({ useView: select => select(view.getSnapshot()), useActive: select => select(active.getSnapshot()),
         draftAvailable: id === undefined, targetSessionId: id, actions, renderWorkspace, renderNativeTarget })
     },
+    composer: () => components.NewConversationComposer({ useView: select => select(view.getSnapshot()), actions }),
     /** The callback handed to `registerNewSessionDraft`: the desktop generic New Conversation entry. */
     nativeOpen: workspaceId => nativeOpen(workspaceId),
     seed(items, archivedSessionIds = []) { workspaces.set({ items: items.map(row => ({ sessionIds: [], ...row })), archivedSessionIds }) },
@@ -610,6 +611,38 @@ test('releases a frozen image retry after the Host rejects image support', async
   assert.equal(b.view.getSnapshot().images.length, 1)
   b.actions.onRemoveImage(b.generation(), imageId)
   assert.equal(b.view.getSnapshot().images.length, 0)
+})
+
+test('the draft image rail and editor keep distinct keys so removing the only image preserves the draft text', async t => {
+  const b = await bench(t, { imageSupport: true })
+  const text = 'text beside the image'
+  b.actions.onTextChange(text)
+  b.actions.onPasteImages(b.generation(), [new File(['image'], 'clipboard.png', { type: 'image/png' })])
+  const [image] = b.view.getSnapshot().images
+  assert.ok(image)
+  const parts = () => {
+    const found = {}
+    const visit = node => {
+      if (Array.isArray(node)) return node.forEach(visit)
+      if (node === null || typeof node !== 'object') return
+      if (typeof node.props?.onRemove === 'function') found.rail = node
+      if (node.props?.className === 'zr-newc-editor') found.editor = node
+      visit(node.props?.children)
+    }
+    visit(b.composer())
+    return found
+  }
+  const mounted = parts()
+  assert.ok(mounted.rail)
+  assert.ok(mounted.editor)
+  assert.notEqual(mounted.rail.key, mounted.editor.key)
+  mounted.rail.props.onRemove(image.id)
+  assert.equal(b.view.getSnapshot().images.length, 0)
+  assert.equal(b.view.getSnapshot().text, text)
+  assert.equal(JSON.parse(b.storage.get(DRAFT)).text, text)
+  const removed = parts()
+  assert.equal(removed.rail, undefined)
+  assert.equal(removed.editor.props.children.props.value, text)
 })
 
 // The desktop generic opener resumes an unsent draft before falling back to

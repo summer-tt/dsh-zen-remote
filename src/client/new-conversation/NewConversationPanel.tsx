@@ -970,7 +970,7 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
             renders nothing until an image exists would never run them). */}
         {images.length > 0 && (
           <DraftImageRail
-            key={target.generation}
+            key={`images:${target.generation}`}
             images={images}
             copy={copy}
             locked={imagesLocked}
@@ -983,7 +983,7 @@ export function NewConversationComposer({ useView, actions, legacy = false, rend
           </p>
         )}
         {completion.menu}
-        <div ref={editorSurface} className="zr-newc-editor" key={target.generation}>
+        <div ref={editorSurface} className="zr-newc-editor" key={`editor:${target.generation}`}>
           {renderDraftEditor === undefined ? (
             <textarea {...editorProps} ref={attachTextarea} rows={2} value={text} disabled={locked}
               onSelect={completion.readCaret}
