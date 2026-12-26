@@ -993,6 +993,9 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
     'session/updateQueue',
     'session/updateQueueAdvanced',
     'session/create',
+    'session/allocateBlank',
+    'session/writeDraft',
+    'session/draftBlob', // A chunk upload mutates the draft, even though downloads use this method too.
     'session/fork',
     'subagents/prompt',
     'subagents/selectModelByUser',

@@ -232,6 +232,7 @@ export interface RelayHandshake {
   supportsJobListMany?: boolean
   supportsVerifiedHistoryWindow?: true
   supportsExpectedPromptTurn?: true
+  sharedDraftsVersion?: 1
   queueActionsVersion?: 2
   supportsAsyncCompact?: true
   /**
@@ -1315,6 +1316,8 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     if (supportsExpectedPromptTurn !== previous.supportsExpectedPromptTurn) changed = true
     const queueActionsVersion = payload.queueActionsVersion === 2 ? 2 : undefined
     if (queueActionsVersion !== previous.queueActionsVersion) changed = true
+    const sharedDraftsVersion = payload.sharedDraftsVersion === 1 ? 1 : undefined
+    if (sharedDraftsVersion !== previous.sharedDraftsVersion) changed = true
     const supportsAsyncCompact = payload.supportsAsyncCompact === true ? true : undefined
     if (supportsAsyncCompact !== previous.supportsAsyncCompact) changed = true
     if (!changed) return
@@ -1323,6 +1326,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       supportsJobListMany: _previousJobListMany,
       supportsExpectedPromptTurn: _previousPromptSupport,
       queueActionsVersion: _previousQueueVersion,
+      sharedDraftsVersion: _previousDraftVersion,
       supportsAsyncCompact: _previousCompactSupport,
       ...previousInfo
     } = previous
@@ -1332,6 +1336,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       ...(supportsJobListMany && { supportsJobListMany }),
       ...(supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
       ...(queueActionsVersion === 2 ? { queueActionsVersion } : {}),
+      ...(sharedDraftsVersion === 1 ? { sharedDraftsVersion } : {}),
       ...(supportsAsyncCompact === true ? { supportsAsyncCompact: true } : {}),
       serverName,
       ...(serverIcon !== undefined ? { serverIcon } : {}),
@@ -1711,6 +1716,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         ...(payload.supportsVerifiedHistoryWindow === true ? { supportsVerifiedHistoryWindow: true } : {}),
         ...(payload.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
         ...(payload.queueActionsVersion === 2 ? { queueActionsVersion: 2 } : {}),
+        ...(payload.sharedDraftsVersion === 1 ? { sharedDraftsVersion: 1 } : {}),
         ...(payload.supportsAsyncCompact === true ? { supportsAsyncCompact: true } : {}),
         // T59: the gateway's record of THIS device's name, when the server
         // speaks the field at all (an older server omits it and the client

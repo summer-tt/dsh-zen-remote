@@ -82,6 +82,7 @@ function makeParts(name, overrides = {}) {
     ...(overrides.drainSlackBytes !== undefined ? { drainSlackBytes: overrides.drainSlackBytes } : {}),
     ...(overrides.compressFrame !== undefined ? { compressFrame: overrides.compressFrame } : {}),
     ...(overrides.supportsAsyncCompact !== undefined ? { supportsAsyncCompact: overrides.supportsAsyncCompact } : {}),
+    supportsSharedDrafts: overrides.supportsSharedDrafts,
     ...(overrides.getConversationSearch ? { getConversationSearch: overrides.getConversationSearch } : {}),
   })
   return { handler, calls, streamCalls, gateway, store, deferredRewinds, home }
@@ -1052,6 +1053,198 @@ const workspaceStream = (workspaces) => async (call) => {
   return (async function* () { yield { type: 'rows', jobs: [] } })()
 }
 
+async function sharedDraftRelay(t, name, invokeImpl, supportsSharedDrafts = () => true) {
+  const parts = makeParts(`shared-draft-${name}`, {
+    supportsSharedDrafts,
+    stream: workspaceStream([{ ...WORKSPACE('W-1', '/srv/proj'), sessionIds: ['session-A', 'session-B'] }]),
+    invokeImpl,
+  })
+  const server = await startServer(parts.handler)
+  t.after(() => server.stop())
+  async function invoke(method, request, headers = AUTH) {
+    const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', {
+      namespace: 'session', method, args: { request },
+    }, headers))
+    return { status: res.status, ...await res.json() }
+  }
+  return { ...parts, invoke, server }
+}
+
+const allocateRequest = { workspaceId: 'W-1', openRequestId: 'open-1', agentPreset: 'coder' }
+const draftSummary = { sessionId: 'session-A', generation: 'gen-a', version: 3, summary: '草稿', updatedAt: 100, attachmentCount: 0, viewers: 1 }
+
+test('shared draft relay refuses versioned prompts on an older Core without downgrading to ordinary send', async t => {
+  const { store, calls, invoke } = await sharedDraftRelay(t, 'legacy', () => ({ accepted: true }), () => false)
+  store.share('session-A')
+  const request = { sessionId: 'session-A', requestId: 'send-1', content: [{ type: 'text', text: 'hello' }], mode: 'queue' }
+  assert.equal((await invoke('prompt', { ...request, draftVersion: 0 })).ok, false)
+  assert.equal(calls.length, 0)
+  assert.equal((await invoke('prompt', request)).ok, true)
+  assert.equal(calls.length, 1)
+})
+
+test('shared draft relay allocates a real shared Session, scopes retries to the device and respects revocation', async t => {
+  const opened = new Map()
+  const { store, calls, invoke } = await sharedDraftRelay(t, 'open', ({ args: { request } }) => {
+    const replayed = opened.has(request.openRequestId)
+    if (!replayed) opened.set(request.openRequestId, `session-${opened.size + 1}`)
+    return { sessionId: opened.get(request.openRequestId), replayed, agentPreset: 'coder' }
+  })
+  const first = await invoke('allocateBlank', allocateRequest)
+  assert.equal(first.status, 200)
+  assert.equal(first.value.sessionId, 'session-1')
+  assert.equal(store.isShared('session-1'), true)
+  assert.equal(calls[0].method, 'allocateBlank')
+  assert.equal(calls[0].args.request.workspaceId, 'W-1')
+  assert.equal(calls[0].args.request.agentPreset, 'coder')
+  assert.equal((await invoke('allocateBlank', allocateRequest)).value.sessionId, 'session-1')
+  const second = await invoke('allocateBlank', allocateRequest, { ...AUTH, 'x-zen-remote-device': 'device-2' })
+  assert.equal(second.value.sessionId, 'session-2')
+  assert.equal(store.unshare('session-1', 'client'), true)
+  const denied = await invoke('allocateBlank', allocateRequest)
+  assert.equal(denied.ok, false)
+  assert.equal(store.isShared('session-1'), false)
+  assert.equal(JSON.stringify(denied).includes('session-1'), false)
+})
+
+test('shared draft relay never shares a late allocation after disconnect, including on replay', { timeout: 5000 }, async t => {
+  const entered = Promise.withResolvers()
+  const result = Promise.withResolvers()
+  const { store, invoke, calls, server } = await sharedDraftRelay(t, 'hangup', ({ signal }) => {
+    entered.resolve(signal)
+    return calls.length === 1 ? result.promise : { sessionId: 'session-A', replayed: true }
+  })
+  const abort = new AbortController()
+  const pending = server.fetch('/_dsh/zen-remote/relay/v1/invoke', {
+    ...post('/i', { namespace: 'session', method: 'allocateBlank', args: { request: allocateRequest } }, AUTH), signal: abort.signal,
+  })
+  const signal = await entered.promise
+  const closed = new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+  abort.abort()
+  await assert.rejects(pending, { name: 'AbortError' })
+  await closed
+  result.resolve({ sessionId: 'session-A', replayed: false })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(store.isShared('session-A'), false)
+  assert.equal((await invoke('allocateBlank', allocateRequest)).ok, false)
+  assert.equal(store.isShared('session-A'), false)
+})
+
+test('shared draft relay aborts a pending versioned send when a referenced Session is revoked', async t => {
+  let upstream
+  const { store, invoke } = await sharedDraftRelay(t, 'prompt-ref', ({ signal }) => {
+    upstream = signal
+    store.unshare('session-B', 'manual')
+    return { accepted: true }
+  })
+  store.share('session-A')
+  store.share('session-B')
+  const response = await invoke('prompt', { sessionId: 'session-A', requestId: 'send-1', draftVersion: 3,
+    mode: 'queue', content: [{ type: 'text', text: `@[会话](${encodeSessionReferenceUri('session-B')})` }] })
+  assert.equal(upstream?.aborted, true)
+  assert.equal(response.ok, false)
+})
+
+test('shared draft relay hides readDraft results containing a newly private structured reference', async t => {
+  const ref = `@[会话](${encodeSessionReferenceUri('session-B')})`
+  const document = JSON.stringify({ draft: { text: ref, references: [{ source: 'reference', appearance: 'session',
+    ref, label: '会话', offset: 0, length: ref.length, clipboardText: ref }] }, attachments: [] })
+  const { store, invoke } = await sharedDraftRelay(t, 'private-read', () => ({ ...draftSummary, document }))
+  store.share('session-A')
+  store.share('session-B')
+  const request = { sessionId: 'session-A' }
+  assert.equal((await invoke('readDraft', request)).value.document, document)
+  store.unshare('session-B', 'manual')
+  const denied = await invoke('readDraft', request)
+  assert.equal(denied.ok, false)
+  assert.equal(JSON.stringify(denied).includes(ref), false)
+})
+
+test('shared draft relay cannot publish a revoked in-flight allocation or a replay with no share', async t => {
+  const { store, invoke, calls } = await sharedDraftRelay(t, 'revoke', () => {
+    if (calls.length === 1) {
+      store.share('session-A')
+      store.unshare('session-A', 'manual')
+      return { sessionId: 'session-A', replayed: false }
+    }
+    return { sessionId: 'session-B', replayed: true }
+  })
+  assert.equal((await invoke('allocateBlank', allocateRequest)).ok, false)
+  assert.equal(store.isShared('session-A'), false)
+  assert.equal((await invoke('allocateBlank', { ...allocateRequest, openRequestId: 'open-2' })).ok, false)
+  assert.equal(store.isShared('session-B'), false)
+  assert.equal(calls.length, 2)
+})
+
+test('shared draft relay refuses caller IDs, unknown workspaces and anonymous allocations before invoking Core', async t => {
+  const { calls, invoke, store } = await sharedDraftRelay(t, 'input', () => ({ sessionId: 'session-X', replayed: false }))
+  for (const extra of [{ sessionId: 'session-A' }, { cwd: '/other' }, { workspaceId: 'missing' }, { openRequestId: '' }]) {
+    assert.equal((await invoke('allocateBlank', { ...allocateRequest, ...extra })).ok, false)
+  }
+  const { 'x-zen-remote-device': ignored, ...anonymous } = AUTH
+  assert.equal((await invoke('allocateBlank', allocateRequest, anonymous)).ok, false)
+  assert.equal(calls.length, 0)
+  assert.equal(store.isShared('session-X'), false)
+})
+
+test('shared draft relay checks referenced Sessions independently of the destination before writing', async t => {
+  const { store, calls, invoke } = await sharedDraftRelay(t, 'references', ({ args }) => ({ ...draftSummary, document: args.request.document }))
+  store.share('session-A')
+  const ref = `@[会话](${encodeSessionReferenceUri('session-B')})`
+  const document = JSON.stringify({ draft: { text: ref, references: [{ source: 'reference', appearance: 'session',
+    ref, label: '会话', offset: 0, length: ref.length, clipboardText: ref }] }, attachments: [] })
+  const request = { sessionId: 'session-A', version: 2, document, summary: '编辑', attachmentCount: 0 }
+  assert.equal((await invoke('writeDraft', request)).ok, false)
+  assert.equal(calls.length, 0)
+  store.share('session-B')
+  assert.equal((await invoke('writeDraft', request)).ok, true)
+  store.unshare('session-B', 'manual')
+  assert.equal((await invoke('writeDraft', request)).ok, false)
+  assert.equal(calls.length, 1)
+})
+
+test('shared draft relay filters list summaries and rechecks authorization after Core returns', async t => {
+  const { store, invoke, calls } = await sharedDraftRelay(t, 'list', () => ({ items: [draftSummary, {
+    ...draftSummary, sessionId: 'session-B', summary: 'private text', title: 'private title',
+  }] }))
+  store.share('session-A')
+  const request = { workspaceId: 'W-1' }
+  const result = await invoke('listDrafts', request)
+  assert.equal(result.status, 200)
+  assert.deepEqual(result.value, { items: [draftSummary] })
+  assert.equal((await invoke('listDrafts', { workspaceId: 'missing' })).ok, false)
+  assert.equal(calls.length, 1)
+  store.unshare('session-A', 'client')
+  assert.equal(JSON.stringify(await invoke('listDrafts', request)).includes('草稿'), false)
+})
+
+for (const [method, request, value] of [
+  ['readDraft', { sessionId: 'session-A' }, { ...draftSummary, document: 'sensitive payload' }],
+  ['writeDraft', { sessionId: 'session-A', draftGeneration: 'gen-a', version: 2, document: 'sensitive payload', summary: '草稿', attachmentCount: 0 }, { ...draftSummary, document: 'sensitive payload' }],
+  ['draftBlob', { sessionId: 'session-A', draftGeneration: 'gen-a', blobId: 'blob-1', offset: 0 }, { blobId: 'blob-1', offset: 0, total: 3, data: 'YWJj' }],
+  ['prompt', { sessionId: 'session-A', draftGeneration: 'gen-a', draftVersion: 3, mode: 'queue', requestId: 'send-1', content: [{ type: 'text', text: 'hello' }] }, { accepted: true }],
+]) test(`shared draft relay ${method} authorizes the Session before and after async work`, async t => {
+  let revoke = false
+  const { store, calls, invoke } = await sharedDraftRelay(t, method, () => {
+    if (revoke) store.unshare('session-A', 'client')
+    return value
+  })
+  store.share('session-B')
+  assert.equal((await invoke(method, request)).ok, false)
+  assert.equal(calls.length, 0)
+  store.share('session-A')
+  const result = await invoke(method, request)
+  assert.equal(result.status, 200)
+  assert.deepEqual(result.value, value)
+  assert.deepEqual(calls[0].args.request, request)
+  revoke = true
+  const denied = await invoke(method, request)
+  assert.equal(denied.ok, false)
+  assert.doesNotMatch(JSON.stringify(denied), /sensitive payload|YWJj/)
+  assert.equal((await invoke(method, request)).ok, false)
+  assert.equal(calls.length, 2)
+})
+
 test('T31 create: an existing workspace is forwarded pinned to it, and the new session is shared', async () => {
   const parts = makeParts('t31-create-ok', { stream: workspaceStream([WORKSPACE('W-1', '/srv/proj')]), value: { sessionId: 'session-new' } })
   const server = await startServer(parts.handler)
@@ -1378,6 +1571,26 @@ test('T41a-fix2 updateQueue: an edit content referencing an unshared session ref
     assert.equal(steer.status, 200, 'the host ignores this content for steer')
     assert.equal(parts.calls.length, 2)
   } finally { await server.stop() }
+})
+
+test('shared draft permission command requires sharing and respects a target Host denial', async t => {
+  const parts = makeParts('draft-permission-command', { invokeImpl: ({ args }) => {
+    if (args.line !== '/permission standard') throw Object.assign(new Error('Preset denied'), { code: 'permission/denied' })
+    return { accepted: true }
+  } })
+  const server = await startServer(parts.handler)
+  t.after(() => server.stop())
+  const invoke = async preset => {
+    const args = { agentId: 'session-A', line: `/permission ${preset}`, submittedAttachments: [] }
+    const response = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'commands', method: 'execute', args }, AUTH))
+    return response.json()
+  }
+  assert.equal((await invoke('standard')).ok, false)
+  assert.equal(parts.calls.length, 0)
+  parts.store.share('session-A')
+  assert.equal((await invoke('standard')).ok, true)
+  assert.equal((await invoke('unavailable')).ok, false)
+  assert.equal(parts.calls.length, 2)
 })
 
 test('T41a-fix2 commands/execute: an unshared reference anywhere in the arguments refuses', async () => {

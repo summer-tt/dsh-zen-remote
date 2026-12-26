@@ -1,4 +1,5 @@
 import { type DraftPermissionPolicy } from './new-conversation/draft-permissions.js';
+import { type SessionHostDirectoryTargetHostOptions } from './session-host-directory-target.js';
 import { type SelectableHostIcon } from './host-icons.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ConnectionDiagnostic } from './connection-diagnostics.js';
@@ -134,6 +135,7 @@ export interface RelayHandlerOptions {
     };
     /** Whether the current SessionController enforces an exact turn on prompt admission. */
     supportsExpectedPromptTurn?: () => boolean;
+    supportsSharedDrafts?: () => boolean;
     /** Whether the current SessionController implements the advanced queue RPC. */
     supportsQueueActions?: () => boolean;
     /** Advertise only when the current JobController provides the batch stream. */
@@ -154,6 +156,8 @@ export interface RelayHandlerOptions {
     createWithFirstMessage?: (device: string, request: unknown, authorize: (phase: 'admission' | 'share') => void) => Promise<{
         sessionId: string;
     }>;
+    /** Target-side local Host directory reader; absent keeps the namespace capability-false. */
+    sessionHostDirectory?: SessionHostDirectoryTargetHostOptions;
     /** List read-only Workspace paths on behalf of an authenticated paired device. */
     listDraftFileCandidates?: ListDraftFileCandidates;
     describeDraftPermissions?: DraftPermissionPolicy['catalog'];

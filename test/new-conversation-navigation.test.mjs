@@ -71,12 +71,19 @@ const entry = '__modules["client/index.js"](__localRequire, module, module.expor
 assert.ok(wrapped.includes(entry))
 const wiring = wrapped.replace(entry, 'module.exports = { ...__localRequire("./client/new-conversation-wiring.js"), ...__localRequire("./client/new-conversation/NewConversationPanel.js"), ...__localRequire("./client/new-conversation/DraftPermissionPicker.js"), ...__localRequire("./client/new-conversation/NativeRemoteWorkspaceDialog.js") };')
 
+test('shared draft navigation leaves ordinary new-session registration to capable Core and preserves the old Core opener', async t => {
+  const current = await bench(t, { nativeDesktopUi: true, registrationOnly: true, allocateBlank: async () => ID })
+  assert.equal(current.nativeOpen, undefined)
+  const previous = await bench(t, { nativeDesktopUi: true, registrationOnly: true })
+  assert.equal(typeof previous.nativeOpen, 'function')
+})
+
 async function bench(t, {
   legacy = false, permissionOptions = [], defaultPreset, noWorkspace = false, oldHost = false, secondary = false,
   nativeDesktopUi = false, desktop = true, preference, legacyLastHost = HOST, hostsGate, skipOpen = false,
   remoteWorkspaces = async () => [], localInput, remote, catalogRequests = [], locale,
   pendingSubmission, pendingFiles = [], imageSupport = false, controlRequests,
-  lang = 'en',
+  lang = 'en', registrationOnly = false, allocateBlank,
 } = {}) {
   const posts = []
   const lookups = []
@@ -130,6 +137,7 @@ async function bench(t, {
     locale,
     sessions: {
       list,
+      ...(allocateBlank ? { allocateBlank } : {}),
       scope: id => localInput && id === localScope.key ? localScope : undefined,
       binding: id => binding?.sessionId === id ? binding : undefined,
       refresh: async () => { refreshes++; await onRefresh?.() },
@@ -216,6 +224,7 @@ async function bench(t, {
   const open = api.mountNewConversation(ctx, nativeDesktopUi)
   t.after(() => { for (const dispose of effects.reverse()) dispose?.() })
   await tick()
+  if (registrationOnly) return { nativeOpen }
   const openDraft = hostId => open(`zr~${hostId}~${WORKSPACE}`)
   // `skipOpen` leaves the draft closed: a case that drives the generic desktop
   // opener itself (or needs the roster to stay pending) opens it on its own.

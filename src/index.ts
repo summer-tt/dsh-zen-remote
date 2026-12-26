@@ -44,6 +44,7 @@ import { createActivityTracker, createParentIndex, seedParentIndexFromSnapshots,
 import { ADMIN_ROUTE_PREFIX, admitRejectionCode, createAdminHandler } from './admin-routes.js'
 import type { AdminHandlerOptions, SessionQueryLike } from './admin-routes.js'
 import { CLIENT_ROUTE_PREFIX, createClientHandler } from './client-routes.js'
+import { createSessionHostDirectorySource, type SessionHostDirectorySource } from './session-host-directory-source.js'
 import { guardRemoteConnection, responseJson, sameOriginPost } from './http.js'
 import { createDeferredRewindTracker, isBlankSession, isFirstTurnStart, onSessionCreated, restoreBusy, restoreLiveActivity } from './share-ops.js'
 import type { AgentStatusLike, TurnBoundaryLike } from './share-ops.js'
@@ -1911,6 +1912,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           diagnostic,
           isSessionControllerMissing: () => relayCtx.reflect.get('sessionController') === undefined,
           gateway: createLocalOnlyGateway(gatewayService),
+          sessionHostDirectory: {
+            reflect: () => relayCtx.reflect,
+            describeDraftPermissions: draftPermissionPolicy.catalog,
+            hasWorkspace: id => getWorkspaceRegistry()?.get(id) !== undefined,
+          },
           maxStreamsPerDevice: () => unwrapVolatile(config.maxStreamsPerDevice),
           onStreamRefused: report => ring.push('warn', 'stream.refused %s', JSON.stringify(report)),
           supportsJobListMany() {
@@ -1927,6 +1933,12 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             const proxy = relayCtx.reflect.get('sessionController') as Record<PropertyKey, unknown> | undefined
             const controller = proxy?.[symbols.original] as { supportsExpectedPromptTurn?: unknown } | undefined
             return controller?.supportsExpectedPromptTurn === true
+          },
+          supportsSharedDrafts() {
+            const proxy = relayCtx.reflect.get('sessionController') as Record<PropertyKey, unknown> | undefined
+            const controller = proxy?.[symbols.original] as Record<string, unknown> | undefined
+            return ['allocateBlank', 'readDraft', 'writeDraft', 'listDrafts', 'draftBlob', 'followDraft']
+              .every(name => typeof controller?.[name] === 'function')
           },
           supportsQueueActions() {
             const proxy = relayCtx.reflect.get('sessionController') as Record<PropertyKey, unknown> | undefined
@@ -2203,6 +2215,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // change. Every event ALSO reaches the intercept's pool hub — the merged
     // streams re-scan `pool.entries()` on it.
     const poolRingStates = new Map<string, string>()
+    let sessionHostDirectory: SessionHostDirectorySource | undefined
     const relayPool = createRelayPool({
       stateFile: clientStateFile,
       legacySource: legacyCredentials,
@@ -2235,9 +2248,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             }
           }
         }
+        sessionHostDirectory?.notePoolEvent(entryId)
         interceptHandle?.notePoolEvent()
       },
       onServerRemoved: ({ entryId, serverId, reason }) => {
+        sessionHostDirectory?.notePoolEvent(entryId)
         poolRingStates.delete(entryId)
         ring.push('info', 'relay pool server removed (entry=%s reason=%s)', entryId, reason)
         if (reason === 'virtual-offline' && serverId !== undefined) {
@@ -2316,6 +2331,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           // compositions with no webServer — the mux then answers 503).
           relayHandler: () => servingRelayHandler,
           agentSessionRequest: agentSessionsRpc.handlePeerRequest,
+          onPeerRouteChange: nodeId => sessionHostDirectory?.notePoolEvent(nodeId),
           relaySecret: () => servingRelaySecret ?? '',
           serverName: () => resolveConfig(config, readFileConfig(), process.env).values.serverName,
           pluginVersion: () => pluginVersion,
@@ -2437,6 +2453,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           }
         })()
       : undefined
+    sessionHostDirectory = createSessionHostDirectorySource(relayPool, nodeId => peerEngine?.authenticatedDirectoryPeer(nodeId),
+      serverId => interceptHandle?.workspaceEpochOf(serverId) ?? 0)
     livePeerEngine = peerEngine
     peerEngineForAgentSessions = peerEngine
     servingPeerEngine = peerEngine
@@ -2453,6 +2471,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // mounts, its WS link and its punch sockets all belong to this row.
     ctx.effect(() => () => {
       peerRowDisposed = true
+      sessionHostDirectory?.dispose()
       if (servingPeerEngine === peerEngine) servingPeerEngine = undefined
       currentHostedGuidance = null
       hostedDirectBridge?.close()
@@ -2615,6 +2634,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       const handle = installIntercept({
         raw,
         diagnostic,
+        sessionHostDirectory,
         localDshVersion: resolveDshVersion(),
         // MS-5 POOL mode: routing and merging read the relay pool — every
         // call/stream/event rides the virtual id's serverId half to ITS
@@ -3016,6 +3036,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       // server. The row still rides along for the non-connection knobs
       // (the debug report's config summary) — never for credentials.
       pool: relayPool,
+      sessionHostDirectory,
       // PG-2: the status body and the claim pre-check read the LIVE cap.
       getMaxServers: maxServersCap,
       // PG-9: the peer management routes' live engine and the joined

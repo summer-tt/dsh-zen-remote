@@ -1,4 +1,19 @@
 import { DRAFT_PERMISSION_CATALOG, parseDraftPermissionAddress, type DraftPermissionPolicy } from './new-conversation/draft-permissions.js'
+import {
+  SESSION_HOST_DIRECTORY_ERROR_CODES,
+  SESSION_HOST_DIRECTORY_NAMESPACE,
+  SESSION_HOST_DIRECTORY_VERSION,
+  parseSessionHostDirectoryDescribeArgs,
+  parseSessionHostDirectoryReadArgs,
+  type SessionHostDirectoryDescribeArgs,
+  type SessionHostDirectoryReadArgs,
+} from './session-host-directory-wire.js'
+import {
+  createSessionHostDirectoryTarget,
+  refilterSessionHostDirectoryWorkspaces,
+  SessionHostDirectoryTargetError,
+  type SessionHostDirectoryTargetHostOptions,
+} from './session-host-directory-target.js'
 /**
  * Server-side relay routes for the desktop client (T22a routes, T22b
  * streaming, T32 event forwarding, T41b plain-HTTP passthrough):
@@ -32,7 +47,7 @@ import { ASYNC_COMPACT_NAMESPACE, CANCEL_COMPACT, COMPACT_STATUS, SUBMIT_COMPACT
 import { CONVERSATION_SEARCH_NAMESPACE, callConversationSearch, checkConversationSearchResult, isConversationSearchService, parseConversationSearchRequest } from './conversation-search.js'
 import { controlProjectionFrame } from './merge-streams.js'
 import { DEFAULT_SERVER_ICON, parseHostIcon, type SelectableHostIcon } from './host-icons.js'
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { Readable, Transform } from 'node:stream'
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -75,7 +90,7 @@ import {
   type ForgeStatesState,
   type SessionReadState,
 } from './relay-filter.js'
-import { SESSION_REFERENCE_URI, collectReferenceTexts, decodeSessionReferenceUri } from './session-reference.js'
+import { SESSION_REFERENCE_URI, collectReferenceTexts, decodeSessionReferenceUri, mapDraftReferences } from './session-reference.js'
 import type { ServerPluginEntry, BridgeRegistry } from './plugin-bridge.js'
 import { isT3FavoritesPath, routeMethodsOf, routeMaxBodyOf } from './plugin-bridge.js'
 import { createPluginTunnel, validatePluginCall, type PluginTunnelRoutes } from './plugin-tunnel.js'
@@ -261,6 +276,7 @@ export interface RelayHandlerOptions {
   clock?: { now(): number }
   /** Whether the current SessionController enforces an exact turn on prompt admission. */
   supportsExpectedPromptTurn?: () => boolean
+  supportsSharedDrafts?: () => boolean
   /** Whether the current SessionController implements the advanced queue RPC. */
   supportsQueueActions?: () => boolean
   /** Advertise only when the current JobController provides the batch stream. */
@@ -279,6 +295,8 @@ export interface RelayHandlerOptions {
   /** Create and submit on behalf of an authenticated paired device. */
   describeDraftModelControls?: (address: DraftControlsAddress) => Promise<DraftModelControls>
   createWithFirstMessage?: (device: string, request: unknown, authorize: (phase: 'admission' | 'share') => void) => Promise<{ sessionId: string }>
+  /** Target-side local Host directory reader; absent keeps the namespace capability-false. */
+  sessionHostDirectory?: SessionHostDirectoryTargetHostOptions
   /** List read-only Workspace paths on behalf of an authenticated paired device. */
   listDraftFileCandidates?: ListDraftFileCandidates
   describeDraftPermissions?: DraftPermissionPolicy['catalog']
@@ -1236,6 +1254,15 @@ interface EventsSubscription {
  */
 export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
   const { secret, store, gateway, serverInfo } = options
+  const sessionHostDirectory = options.sessionHostDirectory === undefined
+    ? undefined
+    : createSessionHostDirectoryTarget({
+      reflect: options.sessionHostDirectory.reflect,
+      describeDraftPermissions: options.sessionHostDirectory.describeDraftPermissions,
+      hasWorkspace: options.sessionHostDirectory.hasWorkspace,
+      gateway,
+      ...(options.getPeer === undefined ? {} : { getPeer: options.getPeer }),
+    })
   let controllerMissingSince: number | undefined
   let lastHandshakeReason: RelayReason<'relay.history_handshake'> | undefined
   // PeerMux can authenticate before Cordis registers sessionController. A successful
@@ -1401,6 +1428,112 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       return false
     } catch {
       return false
+    }
+  }
+
+  const handleSessionHostDirectoryInvoke = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    input: {
+      method: string
+      args: unknown
+      device: string
+      body: Record<string, unknown>
+      hangUp: AbortController
+    },
+  ): Promise<void> => {
+    if (Object.keys(input.body).some(key => key !== 'namespace' && key !== 'method' && key !== 'args')) {
+      responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
+      return
+    }
+    if (input.method !== 'describe' && input.method !== 'read') {
+      responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
+      return
+    }
+    if (input.device === '') {
+      responseJson(res, 403, { ok: false, error: { code: 'forbidden' } })
+      return
+    }
+    const peerIdentity = authenticatedRelaySession(req)
+    if (input.device.startsWith('peer:') && peerIdentity === undefined) {
+      responseJson(res, 403, { ok: false, error: { code: 'forbidden' } })
+      return
+    }
+    let describeArgs: SessionHostDirectoryDescribeArgs | undefined
+    let readArgs: SessionHostDirectoryReadArgs | undefined
+    if (input.method === 'describe') {
+      describeArgs = parseSessionHostDirectoryDescribeArgs(input.args)
+      if (describeArgs === undefined) {
+        responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
+        return
+      }
+    } else {
+      readArgs = parseSessionHostDirectoryReadArgs(input.args)
+      if (readArgs === undefined) {
+        responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
+        return
+      }
+    }
+    const call = {
+      device: input.device,
+      signal: input.hangUp.signal,
+      isAccessible,
+      assertCurrent: () => {
+        if (serverClosedReason !== null) throw new SessionHostDirectoryTargetError('directory-failed')
+        if (input.device.startsWith('peer:') && authenticatedRelaySession(req) !== peerIdentity) {
+          throw new SessionHostDirectoryTargetError('directory-revoked')
+        }
+      },
+    }
+    const startedShareEpoch = shareEpoch
+    try {
+      let value: unknown
+      if (describeArgs !== undefined) {
+        value = sessionHostDirectory === undefined
+          ? {
+            version: SESSION_HOST_DIRECTORY_VERSION,
+            capabilities: {
+              workspaces: false,
+              agentPresets: false,
+              models: false,
+              permissions: false,
+              connectBlank: false,
+            },
+          }
+          : await sessionHostDirectory.describe(call)
+      } else {
+        if (readArgs === undefined) throw new SessionHostDirectoryTargetError('bad-request')
+        if (sessionHostDirectory === undefined) {
+          if (!input.hangUp.signal.aborted && !res.destroyed && !res.writableEnded) {
+            responseJson(res, 501, { ok: false, error: { code: SESSION_HOST_DIRECTORY_ERROR_CODES.unsupported } })
+          }
+          return
+        }
+        value = await sessionHostDirectory.read(call, readArgs)
+        // The target already filtered once, but an unshare may land in the
+        // microtask boundary between its return and this continuation. The
+        // epoch rotates synchronously on every unshare, so any change since
+        // request start forces one final projection over the latest table.
+        if (readArgs.operation === 'workspaces' && shareEpoch !== startedShareEpoch) {
+          const current = isPlainObject(value) ? value.value : undefined
+          const filtered = refilterSessionHostDirectoryWorkspaces(current, isAccessible)
+          if (filtered === undefined) throw new SessionHostDirectoryTargetError('directory-failed')
+          value = { version: SESSION_HOST_DIRECTORY_VERSION, value: filtered }
+        }
+      }
+      if (input.hangUp.signal.aborted || res.destroyed || res.writableEnded) return
+      call.assertCurrent()
+      responseJson(res, 200, { ok: true, value })
+    } catch (error) {
+      if (input.hangUp.signal.aborted || res.destroyed || res.writableEnded) return
+      if (error instanceof SessionHostDirectoryTargetError) {
+        responseJson(res, error.status, { ok: false, error: { code: error.code, message: error.message } })
+        return
+      }
+      responseJson(res, 502, {
+        ok: false,
+        error: { code: SESSION_HOST_DIRECTORY_ERROR_CODES.failed, message: 'The local directory read failed' },
+      })
     }
   }
 
@@ -1609,6 +1742,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         ...(options.describeDraftModelControls === undefined ? {} : { supportsDraftModelControls: true }),
         ...(options.supportsWorkspaceAdd?.() === true ? { supportsWorkspaceAdd: true } : {}),
         ...(options.supportsJobListMany?.() === true ? { supportsJobListMany: true } : {}),
+        ...(options.supportsSharedDrafts?.() === true ? { sharedDraftsVersion: 1 } : {}),
         ...(verifiedHistory ? { supportsVerifiedHistoryWindow: true } : {}),
         ...(ordinaryDevice && options.supportsExpectedPromptTurn?.() === true ? { supportsExpectedPromptTurn: true } : {}),
         ...(ordinaryDevice && verifiedHistory && options.supportsQueueActions?.() === true ? { queueActionsVersion: 2 } : {}),
@@ -1862,7 +1996,92 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       const isFork = (namespace === 'session' || namespace === 'sidechat') && method === 'fork'
       const isRewind = namespace === 'rewind' && method === 'rewind'
       let unsharedDuringCreation: Set<string> | undefined
+      const allocate = namespace === 'session' && method === 'allocateBlank'
+      const draftList = decision.filter === 'draft-list'
+      const draftPrompt = isPrompt && promptRequest?.draftVersion !== undefined
+      const draftOperation = allocate || draftList || draftPrompt || (namespace === 'session' &&
+        (method === 'readDraft' || method === 'writeDraft' || method === 'draftBlob'))
+      let stopDraftWatch: (() => void) | undefined
+      let authorizeDraft: (() => string | undefined) | undefined
+      let draftSession: string | undefined
+      const draftReferences = new Set<string>()
       try {
+        if (draftOperation) {
+          const mux = authenticatedRelaySession(req)
+          if (!device || (device.startsWith('peer:') && mux === undefined)) {
+            responseJson(res, 403, { ok: false, error: { code: 'forbidden' } })
+            return
+          }
+          if (options.supportsSharedDrafts?.() !== true) {
+            responseJson(res, 501, { ok: false, error: { code: 'remote-unsupported' } })
+            return
+          }
+          const request = isPlainObject(args) && isPlainObject(args.request) ? args.request : undefined
+          if (!request || Object.keys(args).some(key => key !== 'request') || (draftPrompt && queueEditDelivery)) {
+            responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
+            return
+          }
+          const initialEpoch = shareEpoch
+          const lost = new Set<string>()
+          if (draftPrompt) for (const id of referencedSessionIds(namespace, hostMethod, args)) draftReferences.add(id)
+          if (method === 'writeDraft' && typeof request.document === 'string') {
+            mapDraftReferences(request.document, id => { draftReferences.add(id); return id })
+            if ([...draftReferences].some(id => !isAccessible(id))) {
+              responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+              return
+            }
+          }
+          if (typeof request.sessionId === 'string') draftSession = request.sessionId
+          stopDraftWatch = store.subscribe(event => {
+            if (event.type !== 'unshared') return
+            if (allocate) lost.add(event.sessionId)
+            if ((draftSession && !isAccessible(draftSession)) || [...draftReferences].some(id => !isAccessible(id))) hangUp.abort()
+          })
+          authorizeDraft = () => {
+            if (serverClosedReason !== null || authenticatedRelaySession(req) !== mux) return 'server-restart'
+            if (hangUp.signal.aborted || (draftList && initialEpoch !== shareEpoch) || [...draftReferences].some(id => !isAccessible(id)) ||
+                (draftSession && (lost.has(draftSession) || !isAccessible(draftSession)))) return 'not-shared'
+            return undefined
+          }
+          if (allocate || draftList) {
+            const { workspaceId, openRequestId, agentPreset } = request
+            const allowed = allocate ? ['workspaceId', 'openRequestId', 'agentPreset'] : ['workspaceId']
+            if (Object.keys(request).some(key => !allowed.includes(key)) || typeof workspaceId !== 'string' ||
+                (agentPreset !== undefined && (typeof agentPreset !== 'string' || !agentPreset.trim() || agentPreset.startsWith('zr~')))) {
+              responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
+              return
+            }
+            if (allocate) {
+              if (typeof openRequestId !== 'string' || !openRequestId || openRequestId.length > 256 ||
+                  openRequestId.trim() !== openRequestId || /\p{Cc}/u.test(openRequestId)) {
+                responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
+                return
+              }
+              // Preserve the same identity across reconnects, but never let a different device replay it.
+              request.openRequestId = 'zen-' + createHash('sha256').update(JSON.stringify([device, openRequestId])).digest('hex')
+            }
+            if (!await workspaceExists(workspaceId, hangUp.signal)) {
+              responseJson(res, 403, { ok: false, error: { code: 'workspace/not-found' } })
+              return
+            }
+            const failure = authorizeDraft()
+            if (failure) {
+              responseJson(res, 403, { ok: false, error: { code: failure } })
+              return
+            }
+          }
+          if (allocate) unsharedDuringCreation = lost
+        }
+        if (namespace === SESSION_HOST_DIRECTORY_NAMESPACE) {
+          await handleSessionHostDirectoryInvoke(req, res, {
+            method,
+            args,
+            device,
+            body: isPlainObject(body) ? body : {},
+            hangUp,
+          })
+          return
+        }
         if (conversationSearch !== undefined) {
           if (hangUp.signal.aborted) return
           if (device === '') {
@@ -2248,7 +2467,29 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           responseJson(res, code === 'history-version-unavailable' ? 409 : 403, { ok: false, error: { code } })
           return
         }
-        if (namespace === 'session' && method === 'create') {
+        if (allocate) {
+          if (!isPlainObject(value) || typeof value.sessionId !== 'string' || !value.sessionId ||
+              value.sessionId.startsWith('zr~') || typeof value.replayed !== 'boolean') {
+            responseJson(res, 502, { ok: false, error: { code: 'bad-response' } })
+            return
+          }
+          const id = value.sessionId
+          if (authorizeDraft?.() !== undefined || res.destroyed || unsharedDuringCreation?.has(id) ||
+              !(value.replayed ? store.confirmConversationShare(id) : store.shareNewConversation(id)) || !isAccessible(id)) {
+            responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+            return
+          }
+          draftSession = id
+        } else if (draftList) {
+          const items = isPlainObject(value) && Array.isArray(value.items) ? value.items : []
+          value = { items: items.filter(row => isPlainObject(row) && typeof row.sessionId === 'string' && isAccessible(row.sessionId)) }
+        } else if (draftOperation && (method === 'readDraft' || method === 'writeDraft')) {
+          if (!isPlainObject(value) || value.sessionId !== draftSession || typeof value.document !== 'string') {
+            responseJson(res, 502, { ok: false, error: { code: 'bad-response' } })
+            return
+          }
+          mapDraftReferences(value.document, id => { draftReferences.add(id); return id })
+        } else if (namespace === 'session' && method === 'create') {
           if (isPlainObject(value) && typeof value.sessionId === 'string') store.share(value.sessionId)
         } else if (isFork || isRewind) {
           if (!decideInvoke(namespace, method, args, isAccessible).allow) {
@@ -2339,8 +2580,14 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           }
         }
         const wire = isBinaryMethod ? markInvokeBinary(travels) : travels
-        await responseCompressedJson(req, res, 200, { ok: true, value: wire }, authorizeHistoryPage)
+        await responseCompressedJson(req, res, 200, { ok: true, value: wire }, authorizeDraft ?? authorizeHistoryPage)
       } catch (error) {
+        if (draftOperation) {
+          // Do not disclose partial allocations, summaries or document data in gateway errors.
+          const { code } = errorEnvelopeOf(error).error
+          await responseCompressedJson(req, res, 200, { ok: false, error: { code } }, authorizeDraft)
+          return
+        }
         if (isFork || isRewind) {
           if (!decideInvoke(namespace, method, args, isAccessible).allow) {
             responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
@@ -2381,6 +2628,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           await responseCompressedJson(req, res, 200, errorEnvelopeOf(error), authorizeHistoryPage)
         }
       } finally {
+        stopDraftWatch?.()
         res.off('close', onClientGone)
         for (const id of historyPageIds) {
           const pending = pendingHistoryPages.get(id)
@@ -3186,6 +3434,12 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
         return
       }
+      if (namespace === SESSION_HOST_DIRECTORY_NAMESPACE) {
+        // Directory reads are closed unary invokes; this namespace never reaches
+        // the generic stream gateway path even if its ACL shape changes later.
+        responseJson(res, 403, { ok: false, error: { code: 'forbidden-method' } })
+        return
+      }
       const decision = decideStream(namespace, method, args, isAccessible)
       const verifiedFollow = namespace === 'session' && method === 'follow' && body.historyEventLeg !== undefined
       const streamKnownCursor =
@@ -3211,6 +3465,13 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         }
       }
       const device = headerValue(req, 'x-zen-remote-device') ?? ''
+      const draftFollow = namespace === 'session' && method === 'followDraft'
+      const draftMux = draftFollow ? authenticatedRelaySession(req) : undefined
+      const followedReferences = new Set<string>()
+      if (draftFollow && (!device || (device.startsWith('peer:') && draftMux === undefined) || options.supportsSharedDrafts?.() !== true)) {
+        responseJson(res, 403, { ok: false, error: { code: 'remote-unsupported' } })
+        return
+      }
       const historyLeg = verifiedFollow ? currentHistoryLeg(req, device, body.historyEventLeg) : undefined
       if (verifiedFollow && historyLeg === undefined) {
         responseJson(res, 403, { ok: false, error: { code: 'history-route-changed' } })
@@ -3646,7 +3907,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           for (const id of decision.sessionIds) viewers.set(id, (viewers.get(id) ?? 0) + 1)
           unsubscribe = store.subscribe((event) => {
             if (event.type !== 'unshared' || finished || clientGone) return
-            if (decision.sessionIds.every((id) => isAccessible(id))) return
+            if (decision.sessionIds.every(isAccessible) && [...followedReferences].every(isAccessible)) return
             closeWith({
               type: 'error',
               error: {
@@ -3678,8 +3939,10 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
 
         // Recheck inherited access at publication, including after async gzip.
         // An unshare event also terminates the stream immediately while idle.
-        const prepareBatch = !batchOwners ? undefined : (current: unknown): unknown | null => {
-          if (decision.sessionIds.every(isAccessible)) return current
+        const prepareBatch = !batchOwners && !draftFollow ? undefined : (current: unknown): unknown | null => {
+          if (decision.sessionIds.every(isAccessible) && (!draftFollow || (authenticatedRelaySession(req) === draftMux &&
+              isPlainObject(current) && isPlainObject(current.frame) && current.frame.sessionId === decision.sessionIds[0] &&
+              [...followedReferences].every(isAccessible)))) return current
           closeWith({ type: 'error', error: { code: 'unshared' } })
           hangUp.abort()
           return null
@@ -3764,6 +4027,10 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
               applyToState?.(frame)
               const filtered = filterFrame(frame)
               if (filtered === null) continue
+              if (draftFollow && isPlainObject(filtered) && typeof filtered.document === 'string') {
+                followedReferences.clear()
+                mapDraftReferences(filtered.document, id => { followedReferences.add(id); return id })
+              }
               if (eventsSub?.historyService !== undefined && eventsSub.historyLeg === undefined &&
                 isPlainObject(filtered) && filtered.type === 'ready' && eventsSub.clientId !== undefined &&
                 options.getHistoryWindowService?.() === eventsSub.historyService) {

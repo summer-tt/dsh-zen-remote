@@ -344,6 +344,7 @@ export interface SessionInventorySlot {
 }
 export interface InstallInterceptOptions {
     raw: object;
+    sessionHostDirectory?: Pick<import('./session-host-directory-source.js').SessionHostDirectorySource, 'draftRoute'>;
     diagnostic?: ConnectionDiagnostic;
     /** The local Core supplies the client that consumes the merged control stream. */
     localDshVersion?: string;
@@ -377,6 +378,7 @@ export interface PoolEventDetail {
     removedServerId?: string;
 }
 export interface InterceptHandle {
+    workspaceEpochOf(serverId: string): number;
     readDesktopHistoryPage(id: string, scope: {
         serverId: string;
         cacheEpoch: string;

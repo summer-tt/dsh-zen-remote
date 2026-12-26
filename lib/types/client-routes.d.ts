@@ -9,6 +9,7 @@ import type { SelectableHostIcon } from './host-icons.js';
 import type { BridgeRegistry, BridgeStatus, FavoriteUpdate } from './plugin-bridge.js';
 import type { RelayClient } from './relay-client.js';
 import type { RelayPool } from './relay-pool.js';
+import type { SessionHostDirectorySource } from './session-host-directory-source.js';
 import type { TelemetryClient } from './telemetry/client.js';
 import type { WorkspaceHostOperation } from './client-data/workspace-host.js';
 export declare const CLIENT_ROUTE_PREFIX = "/_dsh/zen-remote/client";
@@ -111,6 +112,8 @@ export interface ClientHandlerOptions {
      * rendering). The single-`getRelayClient` form above stays exactly as it
      * was for the old wiring and the tests. */
     pool?: RelayPool;
+    /** A source belongs to the current Zen row, not to one HTTP request. */
+    sessionHostDirectory?: SessionHostDirectorySource;
     /** Live declaration registry for the explicit T3 favorites bridge. */
     bridgeRegistry?: BridgeRegistry;
     /** MS-5: the PB-2 bridge verdict for ONE pool entry, computed PER CALL off

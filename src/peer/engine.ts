@@ -146,6 +146,8 @@ export interface PeerEngineOptions {
   relayPool: RelayPool
   relayHandler: () => ((req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => Promise<void>) | undefined
   agentSessionRequest?: AgentSessionPeerRequest
+  /** Notify local readers that one authenticated peer route may have changed. */
+  onPeerRouteChange?: (nodeId: string) => void
   /** 每条入站虚拟请求盖的本机标记密文。 */
   relaySecret: () => string
   serverName: () => string
@@ -223,6 +225,7 @@ export interface PeerEngine {
   agentSessionLocalFingerprint(): string
   agentSessionPeers(): AgentSessionPeer[]
   agentSessionFetch(nodeId: string): typeof fetch | undefined
+  authenticatedDirectoryPeer(nodeId: string): { session: symbol; fingerprint: string } | undefined
   stop(): void
 }
 
@@ -1045,6 +1048,12 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       stopAddressWatch()
       clearAuthDeadline()
       ws = null
+      // A WS-only route just stopped being authenticated for local directory
+      // reads, even if the mux session will eventually survive a reconnect.
+      // A continuously reachable direct route retains its observation.
+      for (const member of members.values()) {
+        if (member.mounted) options.onPeerRouteChange?.(member.nodeId)
+      }
       relayQuotaExhausted = false
       if (code === 1008 && reason === CONNECTION_REPLACED_REASON) {
         onConnectionReplaced()
@@ -2008,6 +2017,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         }
       },
       onPathChanged: (peerNodeId, path) => {
+        options.onPeerRouteChange?.(peerNodeId)
         const member = members.get(peerNodeId)
         if (member !== undefined) member.diagnosticPeerId ??= randomUUID()
         diagnostic(path === 'udp' ? 'path.direct' : path === 'ws' ? 'path.relay' : 'path.none', 'info', {
@@ -2373,6 +2383,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
     agentSessionPeers() {
       return (mux?.authenticatedPeers() ?? []).map(peer => ({ ...peer, online: agentSessionOnline(peer.nodeId) }))
+    },
+
+    authenticatedDirectoryPeer(nodeId) {
+      return agentSessionOnline(nodeId) ? mux?.authenticatedRoute(nodeId) : undefined
     },
 
     agentSessionFetch(nodeId) {

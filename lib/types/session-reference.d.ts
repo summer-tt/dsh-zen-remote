@@ -41,6 +41,9 @@ export declare function encodeSessionReferenceUri(sessionId: string): string;
 export declare function decodeSessionReferenceUri(uri: string): string | undefined;
 /** Rewrite canonical reference IDs while preserving surrounding text and mention labels. */
 export declare function mapSessionReferenceIds(text: string, mapId: (id: string) => string | undefined): string;
+/** Only structured Session mentions carry routing identities. Plain text is user data.
+ * Offsets and lengths are UTF-16 code units, just like String.slice. */
+export declare function mapDraftReferences(document: string, map: (id: string) => string | undefined): string;
 /**
  * Apply `visit` to EVERY text of one call the host would inject through —
  * the scan rule above, in one place. The args are mutated IN PLACE where

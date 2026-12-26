@@ -179,6 +179,7 @@ function makeParts(name, { shared = [], overrides = {}, heartbeatMs, endDrainTim
     secret: SECRET,
     store,
     gateway: fake.gateway,
+    supportsSharedDrafts: overrides.supportsSharedDrafts,
     serverInfo: {
       serverId: loadServerId(home),
       serverName: () => currentServerName,
@@ -562,6 +563,57 @@ test('stream: syncProjections skips share synthesis when session/projections ret
     )
     gate.finish()
     await open.done
+  } finally { await server.stop() }
+})
+
+for (const shared of [false, true]) test(`shared draft relay protects references in followDraft (initially authorized: ${shared})`, async () => {
+  const { encodeSessionReferenceUri } = require('../lib/relay-server.js')
+  const parts = makeParts(`ref-stream-${shared}`, { shared: ['session-a'], overrides: { supportsSharedDrafts: () => true } })
+  if (shared) parts.store.share('session-b')
+  const server = await startServer(parts.handler)
+  try {
+    const body = { namespace: 'session', method: 'followDraft', args: { request: { sessionId: 'session-a' } } }
+    const open = await openStream(server, body)
+    assert.equal(open.status, 200)
+    const gate = parts.streams[0]
+    const ref = `@[会话](${encodeSessionReferenceUri('session-b')})`
+    const document = JSON.stringify({ draft: { text: ref, references: [{ source: 'reference', appearance: 'session',
+      ref, label: '会话', offset: 0, length: ref.length, clipboardText: ref }] }, attachments: [] })
+    gate.push({ sessionId: 'session-a', version: 2, updatedAt: 10, summary: 'a', document, attachmentCount: 0, viewers: 1 })
+    await waitFor(() => open.lines.length >= 1)
+    if (shared) {
+      assert.equal(open.lines[0].frame.document, document)
+      parts.store.unshare('session-b', 'manual')
+      await waitFor(() => gate.aborted)
+    } else {
+      assert.equal(open.lines[0].type, 'error')
+      assert.equal(JSON.stringify(open.lines).includes(ref), false)
+    }
+    await open.done
+    assert.equal(open.lines.at(-1).type, 'error')
+  } finally { await server.stop() }
+})
+
+test('shared draft relay followDraft ends at revocation and denies a reconnect', async () => {
+  const parts = makeParts('draft-unshare', { shared: ['session-a'], overrides: { supportsSharedDrafts: () => true } })
+  const server = await startServer(parts.handler)
+  const body = { namespace: 'session', method: 'followDraft', args: { request: { sessionId: 'session-a' } } }
+  try {
+    const open = await openStream(server, body)
+    assert.equal(open.status, 200)
+    const gate = parts.streams[0]
+    assert.deepEqual(gate.call.args, body.args)
+    const frame = { sessionId: 'session-a', version: 3, updatedAt: 11, summary: 'a', document: 'a', attachmentCount: 0, viewers: 1 }
+    gate.push(frame)
+    await waitFor(() => open.lines.length >= 1)
+    assert.deepEqual(open.lines[0], { type: 'frame', frame })
+    parts.store.unshare('session-a', 'manual')
+    await open.done
+    assert.equal(gate.aborted, true)
+    assert.equal(open.lines.at(-1).error.code, 'unshared')
+    const retry = await server.fetch('/_dsh/zen-remote/relay/v1/stream', post('/s', body, AUTH))
+    assert.equal(retry.status, 403)
+    assert.equal(parts.streams.length, 1)
   } finally { await server.stop() }
 })
 

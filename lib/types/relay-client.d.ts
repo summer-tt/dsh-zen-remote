@@ -106,6 +106,7 @@ export interface RelayHandshake {
     supportsJobListMany?: boolean;
     supportsVerifiedHistoryWindow?: true;
     supportsExpectedPromptTurn?: true;
+    sharedDraftsVersion?: 1;
     queueActionsVersion?: 2;
     supportsAsyncCompact?: true;
     /**

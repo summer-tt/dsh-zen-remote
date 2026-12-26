@@ -33,6 +33,7 @@ import { SettingsSection } from './settings/SettingsSection.tsx'
 import { registerSettingsPage } from './settings/register-settings.ts'
 import { createHostAppearanceStore } from '../client-data/session-host-appearance.ts'
 import { registerSessionHostIcons } from './session-host-register.ts'
+import { registerZenSessionHostProvider } from './session-host-provider.ts'
 import { GatewayWizard } from './wizard/GatewayWizard.tsx'
 import { registerGatewayWizard } from './wizard/register-wizard.ts'
 import { RemoteHeaderIcon } from './RemoteHeaderIcon.tsx'
@@ -159,6 +160,10 @@ export function apply(ctx: ClientContext): void {
   registerHostAppearanceService(ctx, hostAppearance)
   registerAsyncCompact(ctx)
   registerSessionHostIcons(ctx, hostAppearance, SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover, WorkspaceHostIdentity)
+  // Optional Stage 2 Host Provider: the injected child fiber never mounts on
+  // an older Core without sessionHosts, so older compositions issue no
+  // directory request; the fiber effect unregisters it on unload.
+  registerZenSessionHostProvider(ctx)
 
   // GW-10 网关配置引导「让手机连上来」：同样在桌面门之前注册——桌面端 App
   // 正是主服务端，wizard 恰好是它最有用的入口。部件自身三重门控：subject

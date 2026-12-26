@@ -101,6 +101,11 @@ export declare class PeerMux {
     dropSession(nodeId: string): void;
     resetSession(nodeId: string): void;
     hasSession(nodeId: string): boolean;
+    /** Internal route identity; a replacement retires the observation, not an in-session rekey. */
+    authenticatedRoute(nodeId: string): {
+        session: symbol;
+        fingerprint: string;
+    } | undefined;
     sessionPath(nodeId: string): PeerPath;
     hasActiveTraffic(nodeId: string): boolean;
     /** An announcement alone cannot make a key available for an agent grant. */

@@ -198,6 +198,12 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'session/updateQueueAdvanced': ['request.sessionId'],
   'session/attachment': ['request.sessionId'],
   'session/create': ['request.workspaceId'],
+  'session/allocateBlank': ['request.workspaceId'],
+  'session/listDrafts': ['request.workspaceId'],
+  'session/readDraft': ['request.sessionId'],
+  'session/writeDraft': ['request.sessionId'],
+  'session/draftBlob': ['request.sessionId'],
+  'session/followDraft': ['request.sessionId'],
   'session/fork': ['request.sessionId'],
   'sidechat/fork': ['request.sessionId'],
   'sidechat/archiveUnused': ['request.sessionId'],
@@ -354,6 +360,10 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'execHostOption/listDirectories': [],
   'execHostOption/setSelection': ['sessionId'],
   'execHostOption/clearSelection': ['sessionId'],
+  // Target-side directory reads are invoked through RelayClient by the source
+  // Host only; the empty field list keeps both ACL tables identical.
+  'zenSessionHostDirectory/describe': [],
+  'zenSessionHostDirectory/read': [],
   // The forwarded-event subscription (T32): the client reaches it through
   // relay.openStream('$zr','events') directly, never through the local
   // gateway — the empty fields entry exists to keep the two tables pinned
@@ -425,6 +435,9 @@ export type DispatchEnvelope =
  * control from a connection that is not there.
  */
 export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
+  'session/followDraft',
+  'session/readDraft',
+  'session/listDrafts',
   'session/follow',
   'session/control',
   'job/list',
@@ -461,6 +474,8 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   'zenConversationSearch/search',
   'zenConversationSearch/sessionHits',
   'zenConversationSearch/message',
+  'zenSessionHostDirectory/describe',
+  'zenSessionHostDirectory/read',
   'sessionReferenceResolver/candidates',
   'directoryPicker/list',
   'workspaceFiles/list',
@@ -826,6 +841,7 @@ export interface SessionInventorySlot {
 
 export interface InstallInterceptOptions {
   raw: object
+  sessionHostDirectory?: Pick<import('./session-host-directory-source.js').SessionHostDirectorySource, 'draftRoute'>
   diagnostic?: ConnectionDiagnostic
   /** The local Core supplies the client that consumes the merged control stream. */
   localDshVersion?: string
@@ -857,6 +873,7 @@ export interface PoolEventDetail {
 }
 
 export interface InterceptHandle {
+  workspaceEpochOf(serverId: string): number
   readDesktopHistoryPage(id: string, scope: { serverId: string; cacheEpoch: string; cacheRevision: number },
     throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string,
     historyChunk?: { readonly offset: number; readonly version?: string }): Promise<unknown>
@@ -1250,6 +1267,7 @@ import {
   encodeSessionReferenceUri,
   mapReferenceTexts,
   mapSessionReferenceIds,
+  mapDraftReferences,
 } from './session-reference.js'
 
 function rewriteMentionUri(mention: string, target: string): string | undefined {
@@ -1425,6 +1443,7 @@ function prepareSnapshotForYield(
 }
 
 export function rewriteFrame(endpoint: string, frame: unknown, serverId: string, remoteDefault?: unknown): unknown {
+  if (endpoint === 'session/followDraft') return rewriteResult('session/readDraft', frame, serverId)
   const virtualize = (id: string): string => toVirtual(serverId, id)
   if (endpoint === 'session/follow') {
     if (!isPlainObject(frame) || frame.type !== 'snapshot' || !isPlainObject(frame.header)) return frame
@@ -1459,6 +1478,14 @@ export function rewriteFrame(endpoint: string, frame: unknown, serverId: string,
 
 export function rewriteResult(endpoint: string, value: unknown, serverId: string, remoteDefault?: unknown): unknown {
   const virtualize = (id: string): string => toVirtual(serverId, id)
+  if (endpoint === 'session/allocateBlank') return rewriteResult('session/create', value, serverId)
+  if (endpoint === 'session/listDrafts' && isPlainObject(value) && Array.isArray(value.items)) {
+    return { items: value.items.map(row => rewriteResult('session/readDraft', row, serverId)) }
+  }
+  if ((endpoint === 'session/readDraft' || endpoint === 'session/writeDraft') && isPlainObject(value) && typeof value.sessionId === 'string') {
+    return { ...value, sessionId: virtualize(value.sessionId),
+      ...(typeof value.document === 'string' ? { document: mapDraftReferences(value.document, virtualize) } : {}) }
+  }
   if (endpoint === 'session/create' || endpoint === 'session/fork' || endpoint === 'sidechat/fork') {
     if (!isPlainObject(value) || typeof value.sessionId !== 'string') return value
     const agentPreset =
@@ -5978,6 +6005,28 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       let clone: unknown = structuredClone(args)
       const fields = allClientFields(endpoint)
       if (fields !== undefined) restoreRegisteredFields(fields, clone)
+      let draftRoute: AbortSignal | undefined
+      if (endpoint === 'session/allocateBlank' || endpoint === 'session/listDrafts' || endpoint === 'session/readDraft' ||
+          endpoint === 'session/writeDraft' || endpoint === 'session/draftBlob' || promptRequest?.draftVersion !== undefined) {
+        if (client.handshakeInfo?.sharedDraftsVersion !== 1 || !isPlainObject(clone) || !isPlainObject(clone.request)) {
+          return failEnvelope(endpoint, 'remote-unsupported', copy().unsupported)
+        }
+        const request = clone.request
+        const observation = request.hostObservation
+        if (endpoint === 'session/allocateBlank' && options.sessionHostDirectory && typeof observation !== 'string') {
+          return failEnvelope(endpoint, 'host-observation-changed', copy().mismatch)
+        }
+        draftRoute = options.sessionHostDirectory?.draftRoute(serverId, client, observation)
+        if (draftRoute) signal = signal ? AbortSignal.any([draftRoute, signal]) : draftRoute
+        delete request.hostObservation
+        if (endpoint === 'session/writeDraft' && typeof request.document === 'string') {
+          request.document = mapDraftReferences(request.document, id => {
+            const parts = fromVirtual(id)
+            if (parts?.serverId !== serverId) throw new RelayError('remote-unsupported', copy().referenceNotOnServer)
+            return parts.id
+          })
+        }
+      }
       // A remote create never names its own session id: DSH mints one, and
       // adopting a caller-chosen id (create's idempotent-adopt path) could
       // resurrect or hijack a server-side session. The relay deletes the
@@ -6145,6 +6194,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       } finally {
         leaveFg()
       }
+      if (draftRoute && (draftRoute.aborted || options.sessionHostDirectory?.draftRoute(serverId, client) !== draftRoute)) {
+        return failEnvelope(endpoint, 'host-observation-changed', copy().mismatch)
+      }
       if (historyRoute !== undefined && !isCurrentHistoryRoute(historyRoute)) {
         return failEnvelope(endpoint, HISTORY_ROUTE_CHANGED, HISTORY_ROUTE_CHANGED_MESSAGE)
       }
@@ -6180,7 +6232,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       } else if (pageCacheable && pageParams !== undefined) {
         historyCache?.putPage(serverId, pageAddress as SessionAddressInput, pageParams, structuredClone(rewrittenValue))
       }
-      if ((endpoint === 'session/create' || endpoint === 'session/fork' || endpoint === 'sidechat/fork') && isPlainObject(rewrittenValue)) {
+      if ((endpoint === 'session/allocateBlank' || endpoint === 'session/create' || endpoint === 'session/fork' || endpoint === 'sidechat/fork') && isPlainObject(rewrittenValue)) {
         rememberVirtualSessionId(rewrittenValue.sessionId)
         if (typeof rewrittenValue.sessionId === 'string') summarySync.noteForwardedSessionIds([rewrittenValue.sessionId])
       } else if (endpoint === 'rewind/rewind' && isPlainObject(rewrittenValue)) {
@@ -7159,7 +7211,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   }
 
   function routeSelectAgentPreset(
-    endpoint: 'agentPresets/select' | 'session/create',
+    endpoint: 'agentPresets/select' | 'session/create' | 'session/allocateBlank',
     args: unknown,
   ): { args: unknown } | { code: string; message: string } | undefined {
     if (!isPlainObject(args)) return undefined
@@ -7498,7 +7550,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         args = routed.args
       }
     }
-    if (endpoint === 'agentPresets/select' || endpoint === 'session/create') {
+    if (endpoint === 'agentPresets/select' || endpoint === 'session/create' || endpoint === 'session/allocateBlank') {
       const routed = routeSelectAgentPreset(endpoint, args)
       if (routed !== undefined) {
         if ('code' in routed) return failEnvelope(endpoint, routed.code, routed.message)
@@ -7964,6 +8016,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       clone = structuredClone(args)
       const fields = allClientFields(endpoint)
       if (fields !== undefined) restoreRegisteredFields(fields, clone)
+      if (endpoint === 'session/followDraft') {
+        if (client.handshakeInfo?.sharedDraftsVersion !== 1) throw new RelayError('remote-unsupported', copy().unsupported)
+        const route = options.sessionHostDirectory?.draftRoute(serverId, client)
+        if (route) signal = signal ? AbortSignal.any([route, signal]) : route
+      }
 
       const followRequest = historyRequest(endpoint, clone)
       // Chunk offsets belong only to the private Desktop reader, never to a renderer follow.
@@ -8076,6 +8133,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         return undefined
       }
     },
+    workspaceEpochOf: serverId => generation?.workspaceEpochs.get(serverId) ?? 0,
     uninstall() {
       if (!installed) return
       installed = false

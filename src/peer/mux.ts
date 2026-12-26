@@ -405,6 +405,13 @@ export class PeerMux {
     return this.sessions.has(nodeId.toLowerCase())
   }
 
+  /** Internal route identity; a replacement retires the observation, not an in-session rekey. */
+  authenticatedRoute(nodeId: string): { session: symbol; fingerprint: string } | undefined {
+    const current = this.sessions.get(nodeId.toLowerCase())
+    if (this.closed || !current?.authenticated || current.closed) return undefined
+    return { session: current.relayIdentity, fingerprint: current.peerFingerprint }
+  }
+
   sessionPath(nodeId: string): PeerPath {
     return this.sessions.get(nodeId.toLowerCase())?.path ?? 'none'
   }

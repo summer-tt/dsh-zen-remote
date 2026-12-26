@@ -89,6 +89,8 @@ export interface PeerEngineOptions {
     relayPool: RelayPool;
     relayHandler: () => ((req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => Promise<void>) | undefined;
     agentSessionRequest?: AgentSessionPeerRequest;
+    /** Notify local readers that one authenticated peer route may have changed. */
+    onPeerRouteChange?: (nodeId: string) => void;
     /** 每条入站虚拟请求盖的本机标记密文。 */
     relaySecret: () => string;
     serverName: () => string;
@@ -183,6 +185,10 @@ export interface PeerEngine {
     agentSessionLocalFingerprint(): string;
     agentSessionPeers(): AgentSessionPeer[];
     agentSessionFetch(nodeId: string): typeof fetch | undefined;
+    authenticatedDirectoryPeer(nodeId: string): {
+        session: symbol;
+        fingerprint: string;
+    } | undefined;
     stop(): void;
 }
 export interface PeerTuningConfig {

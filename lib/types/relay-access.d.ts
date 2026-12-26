@@ -12,7 +12,7 @@ export type StreamFilter = 'workspace' | 'control' | 'forge-states' | 'session-s
  * `session/modelCatalog` `failures` array (T52-fix — relay-filter.ts: the
  * host's per-group error texts may carry endpoint or credential details, and
  * the client discards `failures` anyway). */
-export type InvokeFilter = 'session-list' | 'session-reference-candidates' | 'model-catalog' | 'workspace-value' | 'session-search';
+export type InvokeFilter = 'session-list' | 'draft-list' | 'session-reference-candidates' | 'model-catalog' | 'workspace-value' | 'session-search';
 export declare function isRelayStreamEndpoint(endpoint: string): boolean;
 /** Shared wire limit. Validate every element before deduplicating. The client
  * resolves virtual ids, while the relay accepts only local ids. */

@@ -138,6 +138,8 @@ function matchesFrozenImages(files: readonly DraftImageFile[] | undefined, ids: 
 }
 
 export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolean): ((workspaceId?: string) => boolean) | undefined {
+  // The native allocator owns navigation and the first prompt on new Core versions.
+  if (typeof (ctx.sessions as { allocateBlank?: unknown })?.allocateBlank === 'function') return
   const availableStorage = browserDraftStorage()
   if (availableStorage === undefined) return
   const storage = availableStorage
