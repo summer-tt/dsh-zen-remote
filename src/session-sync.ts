@@ -9,6 +9,7 @@ interface Receipt {
   revision: number
   routeEpoch?: string
   result: Outcome
+  relayReuseVersion?: 1
 }
 export interface SyncRequest {
   clientId: string
@@ -29,6 +30,7 @@ export function syncRequest(input: unknown): SyncRequest | undefined {
     (ack.routeEpoch !== undefined && typeof ack.routeEpoch !== 'string') || !results.includes(ack.result as Outcome)) return
   return { clientId, serverId: ack.serverId, receipt: {
     serverId: ack.serverId, revision: ack.revision as number, result: ack.result as Outcome,
+    ...(ack.relayReuseVersion === 1 && { relayReuseVersion: 1 }),
     ...(typeof ack.routeEpoch === 'string' && { routeEpoch: ack.routeEpoch }),
   } }
 }
@@ -41,8 +43,15 @@ export interface WindowStatus {
   reason?: Outcome | 'timeout' | 'read-failed' | 'events-unavailable'
 }
 
+interface RowIndex {
+  revision: number
+  rows: Map<string, { index: number; json: string }>
+}
+
 /** A delivery is tied to one event leg, even when several windows share a physical RPC. */
 export class WindowSessionSync {
+  private rows?: RowIndex['rows']
+  private reuse?: boolean
   private timer?: unknown
   private retries = 0
   private delivery?: { revision: number; routeEpoch?: string; current: () => boolean; complete: boolean }
@@ -66,8 +75,45 @@ export class WindowSessionSync {
     this.delivery = undefined
   }
 
+  /** Only the exact window that applied this complete list can resolve its ordinals. */
+  takeBase(): RowIndex | undefined {
+    if (this.reuse && this.rows && this.state.application === 'applied' && this.state.revision !== undefined) {
+      return { revision: this.state.revision, rows: this.rows }
+    }
+    return undefined
+  }
+
+  /** Compare the complete, authorized wire values. Retain at most one bounded index per window and Host. */
+  encode(items: Record<string, unknown>[], base?: RowIndex) {
+    if (this.reuse === false || items.length < 128 || items.length > 8192) return { items }
+    const rows: RowIndex['rows'] = new Map()
+    const encoded: (number | Record<string, unknown>)[] = []
+    let length = 0
+    let reused = false
+    for (const item of items) {
+      if (typeof item.sessionId !== 'string') return { items }
+      const json = JSON.stringify(item)
+      length += json.length
+      if (length > 4 * 1024 * 1024) return { items }
+      const prior = base?.rows.get(item.sessionId)
+      if (prior && prior.json === json) {
+        rows.set(item.sessionId, { index: encoded.length, json: prior.json })
+        encoded.push(prior.index)
+        reused = true
+      } else {
+        rows.set(item.sessionId, { index: encoded.length, json })
+        encoded.push(item)
+      }
+    }
+    this.rows = rows
+    return { items: encoded, relayReuseVersion: 1, ...(base && reused && { reuseRevision: base.revision }) }
+  }
+
+  forgetRows(): void { this.rows = undefined }
+
   pending(authorization: WindowStatus['authorization'], reset = false): void {
     this.cancel()
+    this.rows = undefined
     if (reset) this.retries = 0
     this.state = { windowId: this.state.windowId, authorization, application: 'pending' }
   }
@@ -89,12 +135,15 @@ export class WindowSessionSync {
       return
     }
     this.retries = 0
+    if (this.rows) this.reuse = receipt.relayReuseVersion === 1
+    if (!this.reuse) this.rows = undefined
     this.state = { ...this.state, application: 'applied' }
     this.record(this.snapshot())
   }
 
   fail(reason: WindowStatus['reason'], retry = false): void {
     this.cancel()
+    this.rows = undefined
     this.state = { ...this.state, application: 'failed', reason }
     this.record(this.snapshot())
     this.failure()

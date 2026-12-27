@@ -3848,7 +3848,7 @@ interface PoolEventSlot {
   offSync: () => void
   authorizationRevision: number
   retryIds: Set<string>
-  pendingList?: { period: number; requested: readonly string[]; queued: Set<string>; changed: Set<string>; active: Set<string>; reconcile: boolean }
+  pendingList?: { period: number; requested: readonly string[]; queued: Set<string>; changed: Set<string>; active: Set<string>; reconcile: boolean; summaryOnly: boolean }
   summaryServingPeriod: number
 }
 
@@ -4110,16 +4110,18 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     if (slot.pendingList?.period === period) {
       for (const id of ids) slot.pendingList.queued.add(id)
       slot.pendingList.reconcile ||= reconcile
+      if (reason !== 'summary') slot.pendingList.summaryOnly = false
       return
     }
     if (slot.retryIds.size) {
       ids = [...slot.retryIds, ...ids]
       slot.retryIds.clear()
     }
-    const round = { period, requested: ids, queued: new Set<string>(), changed: new Set<string>(), active: new Set<string>(), reconcile }
+    const round = { period, requested: ids, queued: new Set<string>(), changed: new Set<string>(), active: new Set<string>(), reconcile, summaryOnly: reason === 'summary' }
     slot.pendingList = round
     const delivery = slot.delivery
     const routeEpoch = slot.historyRoute?.epoch
+    const base = round.summaryOnly ? delivery?.takeBase() : undefined
     delivery?.pending(routeEpoch ? 'ready' : 'legacy', reason === 'manual' || reason === 'refresh')
     const seq = ++statusSeq
     const pairing = deps.sessionLists.pairingOf(slot.client, serverId)
@@ -4213,9 +4215,10 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         for (const [id, live] of liveStatusSeq) {
           if (live > seq && !returned.has(id) && fromVirtual(id)?.serverId === serverId) protectedIds.add(id)
         }
+        const payload = delivery && complete ? delivery.encode(snapshotItems, round.summaryOnly ? base : undefined) : { items: snapshotItems }
         delivery?.delivered(revision, routeEpoch, authorized, complete)
         channel.push({ type: 'emit', event: 'api-session/relay-snapshot', args: [{
-          serverId, revision, complete, items: snapshotItems, changedSessionIds: [...protectedIds],
+          serverId, revision, complete, ...payload, changedSessionIds: [...protectedIds],
           ...(delivery && { relaySyncVersion: 1, relayEventClientId: eventClientId }),
           ...(delivery && routeEpoch && { routeEpoch }),
         }] }, authorized)
@@ -4280,6 +4283,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   }
   const forgetRow = (slot: PoolEventSlot, id: string): void => {
     slot.authorizationRevision++
+    slot.delivery?.forgetRows()
     slot.retryIds.delete(id)
     pendingOfflineIds.delete(id)
     slot.pendingList?.changed.add(id)

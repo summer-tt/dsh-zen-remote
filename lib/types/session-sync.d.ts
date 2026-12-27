@@ -6,6 +6,7 @@ interface Receipt {
     revision: number;
     routeEpoch?: string;
     result: Outcome;
+    relayReuseVersion?: 1;
 }
 export interface SyncRequest {
     clientId: string;
@@ -21,12 +22,21 @@ export interface WindowStatus {
     revision?: number;
     reason?: Outcome | 'timeout' | 'read-failed' | 'events-unavailable';
 }
+interface RowIndex {
+    revision: number;
+    rows: Map<string, {
+        index: number;
+        json: string;
+    }>;
+}
 /** A delivery is tied to one event leg, even when several windows share a physical RPC. */
 export declare class WindowSessionSync {
     private readonly clock;
     private readonly retry;
     private readonly failure;
     private readonly record;
+    private rows?;
+    private reuse?;
     private timer?;
     private retries;
     private delivery?;
@@ -34,6 +44,17 @@ export declare class WindowSessionSync {
     constructor(windowId: string, clock: RelayClock, retry: () => void, failure: () => void, record: (status: WindowStatus) => void);
     snapshot(): WindowStatus;
     cancel(): void;
+    /** Only the exact window that applied this complete list can resolve its ordinals. */
+    takeBase(): RowIndex | undefined;
+    /** Compare the complete, authorized wire values. Retain at most one bounded index per window and Host. */
+    encode(items: Record<string, unknown>[], base?: RowIndex): {
+        items: Record<string, unknown>[];
+    } | {
+        reuseRevision?: number | undefined;
+        items: (number | Record<string, unknown>)[];
+        relayReuseVersion: number;
+    };
+    forgetRows(): void;
     pending(authorization: WindowStatus['authorization'], reset?: boolean): void;
     delivered(revision: number, routeEpoch: string | undefined, current: () => boolean, complete: boolean): void;
     receive(receipt: Receipt): void;

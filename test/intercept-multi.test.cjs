@@ -895,7 +895,7 @@ function listFixture(t, clock = undefined, diagnostic) {
     assert.equal(catalog.event, 'llm/adapters-updated')
     return iterator
   }
-  return { relayA, relayB, pool, list, start, handle, localGate, signal }
+  return { relayA, relayB, pool, list, start, handle, localGate, signal, gateway, peer }
 }
 
 const nextLoop = () => new Promise(resolve => setImmediate(resolve))
@@ -949,6 +949,114 @@ async function readEvent(reader, name) {
   }
   assert.fail(`expected ${name}`)
 }
+
+test('large roster: allocation and passive hints reuse only acknowledged window rows', async t => {
+  const { relayA, relayB, list, start, handle, gateway, peer } = listFixture(t, fakeClock())
+  relayA.transition('offline')
+  relayB.handshakeInfo.sharedDraftsVersion = 1
+  const row = i => ({ sessionId: `session-${String(i).padStart(36, '0')}`, blank: true, running: false,
+    agentAvailable: true, updatedAt: i, cwd: '/fixture', projections: { kind: 'sequenced', asOfSeq: i,
+      values: { title: null, fixture: 'x'.repeat(900) } } })
+  const items = Array.from({ length: 1600 }, (_, i) => row(i))
+  relayB.invokeValues['session/list'] = { items }
+  const readers = [await start(), await start(createGate(), 'window-2')]
+  const receive = () => Promise.all(readers.map(reader => readEvent(reader, 'relay-snapshot')))
+  const ack = snapshot => {
+    const request = receipt(snapshot)
+    request.relaySyncAck.relayReuseVersion = 1
+    return list(request)
+  }
+  await Promise.all(['window-1', 'window-2'].map(id => list(negotiated(id))))
+  const [first] = await receive()
+  await ack(first)
+  const add = row(items.length)
+  items.unshift(add)
+  relayB.invokeValues['session/allocateBlank'] = { sessionId: add.sessionId }
+  const result = await gateway.rpcBridge('session/allocateBlank', { args: { request: {
+    workspaceId: VB('workspace'), openRequestId: 'fixture-open',
+  } } }, undefined, peer)
+  assert.equal(result.ok, true)
+  const [created, legacy] = await receive()
+  const bytes = snapshot => Buffer.byteLength(JSON.stringify({ type: 'emit', event: 'api-session/relay-snapshot', args: [snapshot] }))
+  t.diagnostic(JSON.stringify({ rows: items.length, allocatedBytes: bytes(created), legacyBytes: bytes(legacy), listReads: listCalls(relayB).length }))
+  assert.equal(legacy.items.length, items.length)
+  assert.equal(created.reuseRevision, first.revision)
+  const expand = (snapshot, base) => snapshot.items.map(item => typeof item === 'number' ? base[item] : item)
+  assert.deepEqual(expand(created, first.items), legacy.items)
+  assert.ok(bytes(created) < 32_768 && bytes(legacy) > 1_048_576)
+  await Promise.all([ack(created), ack(legacy)])
+  items[1].running = true
+  items.push(row(items.length))
+  handle.nudgeSummarySync([VB(items.at(-1).sessionId)])
+  const passive = await receive()
+  for (const [i, snapshot] of passive.entries()) {
+    assert.equal(snapshot.reuseRevision, [created, legacy][i].revision)
+    assert.equal(snapshot.items[1].running, true)
+    assert.equal(snapshot.items.at(-1).sessionId, VB(items.at(-1).sessionId))
+    assert.ok(bytes(snapshot) < 32_768)
+  }
+  await ack(passive[0])
+  items.push(row(items.length))
+  handle.nudgeSummarySync([VB(items.at(-1).sessionId)])
+  const [next, lost] = await receive()
+  assert.equal(next.reuseRevision, passive[0].revision)
+  assert.equal(lost.reuseRevision, undefined)
+  await ack(next)
+  handle.refreshSessions('manual')
+  const [full] = await receive()
+  assert.equal(full.reuseRevision, undefined)
+  assert.equal(full.items.length, items.length)
+  await Promise.all(readers.map(reader => reader.return()))
+})
+
+test('roster reuse falls back for legacy receipts, partial lists, retries and reconnects', async t => {
+  const clock = fakeClock()
+  const { relayA, relayB, list, start, handle } = listFixture(t, clock)
+  relayA.transition('offline')
+  const items = Array.from({ length: 128 }, (_, i) => ({ sessionId: `row-${i}` }))
+  const value = relayB.invokeValues['session/list'] = { items }
+  const readers = [await start(), await start(createGate(), 'window-2')]
+  const receive = () => Promise.all(readers.map(reader => readEvent(reader, 'relay-snapshot')))
+  const apply = async ([first, legacy]) => {
+    const request = receipt(first)
+    request.relaySyncAck.relayReuseVersion = 1
+    await Promise.all([list(request), list(receipt(legacy))])
+  }
+  const add = async id => {
+    items.push({ sessionId: id })
+    handle.nudgeSummarySync([VB(id)])
+    const pair = await receive()
+    assert.equal(pair[1].reuseRevision, undefined)
+    assert.equal(pair[1].items.length, items.length)
+    return pair
+  }
+  await Promise.all(['window-1', 'window-2'].map(id => list(negotiated(id))))
+  await apply(await receive())
+  const removed = items.shift()
+  const pair = await add('missed-delete')
+  assert.equal(pair[0].items[0], 1)
+  assert.equal(pair[0].complete, true)
+  assert.equal(pair[0].items.length, items.length)
+  assert.equal(pair[1].items.some(item => item.sessionId === VB(removed.sessionId)), false)
+  await list(receipt(pair[0], 'invalid'))
+  await list(receipt(pair[1]))
+  clock.advance(800)
+  const retry = await readEvent(readers[0], 'relay-snapshot')
+  assert.equal(retry.reuseRevision, undefined)
+  await apply([retry, pair[1]])
+  value.hasMore = true
+  const partial = await add('partial')
+  assert.equal(partial[0].complete, false)
+  assert.equal(partial[0].reuseRevision, undefined)
+  value.hasMore = false
+  await apply(await add('fresh'))
+  relayB.transition('offline')
+  relayB.transition('online')
+  const [reconnected] = await receive()
+  assert.equal(reconnected.reuseRevision, undefined)
+  assert.equal(reconnected.items.length, items.length)
+  await Promise.all(readers.map(reader => reader.return()))
+})
 
 test('a successful pre-authorization read cannot complete a window after event admission retries', async t => {
   const clock = fakeClock()
