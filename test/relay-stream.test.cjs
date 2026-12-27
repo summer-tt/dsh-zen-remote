@@ -529,6 +529,51 @@ test('stream: session/control filters foreign projections, then synthesizes them
   } finally { await server.stop() }
 })
 
+test('session/control negotiates one initial snapshot per share, preserving live changes and large values', async () => {
+  const values = Object.fromEntries(Array.from({ length: 26 }, (_, i) => [`field${i}`, { enabled: i % 2 === 0, text: 'a'.repeat(64) }]))
+  const large = { title: '界'.repeat(24000), other: null }
+  let release
+  const parts = makeParts('control-batch', { overrides: {
+    invoke: call => call.args.request.sessionId === 'removed'
+      ? new Promise(resolve => { release = () => resolve({ asOfSeq: 3, values }) })
+      : { asOfSeq: 3, values: call.args.request.sessionId === 'large' ? large : values },
+  } })
+  const server = await startServer(parts.handler)
+  const client = createRelayClient({
+    getServerUrl: () => `http://127.0.0.1:${server.port}`,
+    getToken: () => 'tok',
+    fetchImpl: (url, init) => fetch(url, { ...init, headers: { ...init.headers, ...AUTH } }),
+  })
+  try {
+    await client.connect()
+    const frames = []
+    const read = (async () => {
+      for await (const frame of client.openStream('session', 'control', {})) frames.push(frame)
+    })()
+    await waitFor(() => parts.streams.length === 1)
+    const gate = parts.streams[0]
+    gate.push({ type: 'baseline', value: { projections: {} } })
+    await waitFor(() => frames.length === 1)
+    parts.store.share('removed')
+    await waitFor(() => !!release)
+    parts.store.unshare('removed', 'client')
+    release()
+    parts.store.share('new-session')
+    await waitFor(() => frames.length >= 2)
+    assert.deepEqual(frames[1], { type: 'projection', sessionId: 'new-session', seq: 3,
+      changes: Object.entries(values).map(([key, val]) => ({ key, val })) })
+    const live = { type: 'projection', sessionId: 'new-session', seq: 4, changes: [{ key: 'field1', val: false }] }
+    gate.push(live)
+    await waitFor(() => frames.length >= 3)
+    assert.deepEqual(frames[2], live)
+    parts.store.share('large')
+    await waitFor(() => frames.length >= 5)
+    gate.finish()
+    await read
+    assert.deepEqual(frames.slice(3).map(frame => [frame.key, frame.value]), Object.entries(large))
+  } finally { await server.stop() }
+})
+
 test('stream: syncProjections skips share synthesis when session/projections returns asOfSeq < 0 or omits integer asOfSeq', async () => {
   const parts = makeParts('control-sync-blank', {
     overrides: {

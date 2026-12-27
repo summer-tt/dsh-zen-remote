@@ -8,10 +8,9 @@
  * process over THIS socket instead of a second entry point. Same user, same
  * machine: the 0600 socket IS the authentication.
  *
- * Lifecycle: the server is module-level (one per process, per dshHome). A
- * plugin row reload — including the role flips `restart-watcher` triggers —
- * re-acquires it and swaps the request DELEGATE in place; the underlying
- * socket never unbinds, so a CLI session survives every reload. When the
+ * A row reload in the same module swaps the delegate in place. A distinct
+ * module generation can overlap its predecessor and bind a numbered socket.
+ * Both must remain reachable until their respective owners release them. When the
  * last owning row released it and a short grace period passes without a new
  * acquire, the server closes and the socket file is removed (the grace
  * covers the cordis dispose order, where the OLD row's disposer runs after
@@ -23,9 +22,10 @@
  * registrations per role, so the IPC lifecycle may not add one.
  */
 
-import { createServer, get } from 'node:http'
+import { createServer } from 'node:http'
+import { createConnection } from 'node:net'
 import type { IncomingMessage, RequestListener, Server, ServerResponse } from 'node:http'
-import { chmodSync, existsSync, unlinkSync } from 'node:fs'
+import { chmodSync, lstatSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { connectsRole, servesRole } from '../config.js'
 import type { ZenRemoteConfig } from '../config.js'
@@ -52,19 +52,15 @@ export const CLI_CLOSE_GRACE_MS = 250
 
 const MAX_BODY_BYTES = 16 * 1024
 
-const boundSocketFiles = new Set<string>()
-let exitHookInstalled = false
+interface FileIdentity { dev: bigint; ino: bigint; ctimeNs: bigint }
 
-function ensureExitHook(): void {
-  if (exitHookInstalled) return
-  exitHookInstalled = true
-  process.on('exit', () => {
-    for (const path of boundSocketFiles) {
-      try {
-        unlinkSync(path)
-      } catch {}
-    }
-  })
+function removeOwnedFile(path: string, expected: FileIdentity): boolean {
+  try {
+    const file = lstatSync(path, { bigint: true })
+    if (file.dev !== expected.dev || file.ino !== expected.ino || file.ctimeNs !== expected.ctimeNs) return false
+    unlinkSync(path)
+    return true
+  } catch { return false }
 }
 
 /**
@@ -118,27 +114,14 @@ export interface CliIpcServer {
   close(): Promise<void>
 }
 
-/** Is something ANSWERING on this socket path? A stale file (a dead
- * instance's leftover, or a plain file that merely squats the name) answers
- * nothing and may be cleaned; a live DSH instance answers its ping and must
- * be left alone. */
-function probeAlive(socketPath: string): Promise<boolean> {
+/** A slow HTTP handler, a timeout or a reset cannot establish that a socket is stale. */
+function refused(socketPath: string): Promise<boolean> {
   return new Promise((resolve) => {
-    let settled = false
-    const done = (value: boolean): void => {
-      if (settled) return
-      settled = true
-      resolve(value)
-    }
-    const req = get({ socketPath, path: CLI_PING_ROUTE, timeout: 150 }, (res) => {
-      res.resume()
-      done(true)
-    })
-    req.on('timeout', () => {
-      req.destroy()
-      done(false)
-    })
-    req.on('error', () => done(false))
+    const socket = createConnection(socketPath)
+    const done = (value: boolean) => { socket.destroy(); resolve(value) }
+    socket.once('connect', () => done(false))
+    socket.once('error', error => done(isErrnoCode(error, 'ECONNREFUSED')))
+    socket.setTimeout(150, () => done(false))
   })
 }
 
@@ -195,12 +178,11 @@ export async function createCliIpcServer(options: CliIpcServerOptions): Promise<
   }
 
   for (const candidate of candidateSocketPaths(options.dshHome, platform)) {
-    if (!isWin && existsSync(candidate)) {
-      if (await probeAlive(candidate)) continue
-      try {
-        unlinkSync(candidate)
-      } catch {
-        continue
+    if (!isWin) {
+      const file = lstatSync(candidate, { bigint: true, throwIfNoEntry: false })
+      if (file !== undefined) {
+        if ((!file.isSocket() && !file.isFile()) || !process.getuid || file.uid !== BigInt(process.getuid())) continue
+        if (!await refused(candidate) || !removeOwnedFile(candidate, file)) continue
       }
     }
     const server = createServer(routeListener)
@@ -225,12 +207,10 @@ export async function createCliIpcServer(options: CliIpcServerOptions): Promise<
     try {
       chmodSync(socketPath, 0o600)
     } catch {}
-  } else {
   }
-  if (!isWin) {
-    boundSocketFiles.add(socketPath)
-    ensureExitHook()
-  }
+  const owned = isWin ? undefined : lstatSync(socketPath, { bigint: true, throwIfNoEntry: false })
+  const onExit = () => { if (owned) removeOwnedFile(socketPath, owned) }
+  if (owned) process.once('exit', onExit)
   // The listen-phase `once('error')` is spent; later server-level errors
   // (accept failures on a dying socket) must not crash the host process.
   current.on('error', () => {})
@@ -250,17 +230,11 @@ export async function createCliIpcServer(options: CliIpcServerOptions): Promise<
     close(): Promise<void> {
       if (closed) return Promise.resolve()
       closed = true
-      boundSocketFiles.delete(socketPath)
+      if (owned) process.off('exit', onExit)
       return new Promise((resolve) => {
-        const finish = (): void => {
-          if (!isWin) {
-            try {
-              unlinkSync(socketPath)
-            } catch {}
-          }
-          resolve()
-        }
-        current!.close(() => finish())
+        // Node unlinks Unix sockets during close. By callback time a successor
+        // can already own the same name.
+        current!.close(() => resolve())
         if (typeof current!.closeAllConnections === 'function') current!.closeAllConnections()
       })
     },

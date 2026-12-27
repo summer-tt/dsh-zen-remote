@@ -3828,6 +3828,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             }
           })
         } else if (decision.filter === 'control') {
+          const batchInitial = headerValue(req, 'x-zr-control-changes') === '1'
           const syncProjections = async (sessionId: string): Promise<void> => {
             let result: unknown
             try {
@@ -3844,8 +3845,20 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             if (typeof result.asOfSeq !== 'number' || !Number.isSafeInteger(result.asOfSeq) || result.asOfSeq < 0) return
             const values = isPlainObject(result.values) ? result.values : {}
             const seq = result.asOfSeq
-            for (const key of Object.keys(values)) {
-              void writeLine({ type: 'frame', frame: controlProjectionFrame(sessionId, key, values[key], seq) })
+            const keys = Object.keys(values)
+            const authorized = (line: unknown) => isAccessible(sessionId) ? line : null
+            // One snapshot has a single sequence. Keep live updates separate and
+            // retain per-key delivery for older peers and large snapshots.
+            if (batchInitial && keys.length > 1) {
+              const changes = keys.map(key => ({ key, val: values[key] }))
+              const line = { type: 'frame', frame: { type: 'projection', sessionId, seq, changes } }
+              if (Buffer.byteLength(JSON.stringify(line)) <= 64 * 1024) {
+                void writeLine(line, false, authorized)
+                return
+              }
+            }
+            for (const key of keys) {
+              void writeLine({ type: 'frame', frame: controlProjectionFrame(sessionId, key, values[key], seq) }, false, authorized)
             }
           }
           unsubscribe = store.subscribe((event) => {

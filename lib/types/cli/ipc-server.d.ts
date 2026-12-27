@@ -8,10 +8,9 @@
  * process over THIS socket instead of a second entry point. Same user, same
  * machine: the 0600 socket IS the authentication.
  *
- * Lifecycle: the server is module-level (one per process, per dshHome). A
- * plugin row reload — including the role flips `restart-watcher` triggers —
- * re-acquires it and swaps the request DELEGATE in place; the underlying
- * socket never unbinds, so a CLI session survives every reload. When the
+ * A row reload in the same module swaps the delegate in place. A distinct
+ * module generation can overlap its predecessor and bind a numbered socket.
+ * Both must remain reachable until their respective owners release them. When the
  * last owning row released it and a short grace period passes without a new
  * acquire, the server closes and the socket file is removed (the grace
  * covers the cordis dispose order, where the OLD row's disposer runs after

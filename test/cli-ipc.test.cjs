@@ -178,6 +178,44 @@ test('IPC socket 绑定到 zen-remote-cli.sock（0600）；被占用时退到 -2
   }
 })
 
+test('a listener that accepts but never answers HTTP keeps its socket across module replacement', { skip: IS_WIN }, async () => {
+  const ipc = await import(IPC_URL)
+  const home = makeHome('slow')
+  const [first, second] = ipc.candidateSocketPaths(home)
+  const old = http.createServer(() => {})
+  let next
+  try {
+    await new Promise((resolve, reject) => old.once('error', reject).listen(first, resolve))
+    const original = fs.lstatSync(first).ino
+    next = await ipc.createCliIpcServer({ dshHome: home, delegate: baseDelegate().delegate })
+    assert.equal(next.socketPath, second)
+    assert.equal(fs.lstatSync(first).ino, original)
+    await new Promise(resolve => old.close(resolve))
+    assert.equal((await sockRequest(second, 'GET', ipc.CLI_PING_ROUTE)).status, 200)
+  } finally {
+    if (old.listening) old.close()
+    await next?.close()
+    cleanup(home)
+  }
+})
+
+test('close callback preserves a successor bound synchronously after close', { skip: IS_WIN }, async () => {
+  const ipc = await import(IPC_URL)
+  const home = makeHome('replacement')
+  const old = await ipc.createCliIpcServer({ dshHome: home, delegate: baseDelegate().delegate })
+  let next
+  try {
+    const closing = old.close()
+    next = await ipc.createCliIpcServer({ dshHome: home, delegate: baseDelegate().delegate })
+    await closing
+    assert.equal(next.socketPath, old.socketPath)
+    assert.equal((await sockRequest(next.socketPath, 'GET', ipc.CLI_PING_ROUTE)).status, 200)
+  } finally {
+    await next?.close()
+    cleanup(home)
+  }
+})
+
 test('GET /ping 携带协议版本、插件版本、PID、role 与 serves/connects，响应头带双版本', async () => {
   const ipc = await import(IPC_URL)
   const home = makeHome('ping')
