@@ -107,6 +107,7 @@ export interface RelayHandshake {
     supportsVerifiedHistoryWindow?: true;
     supportsExpectedPromptTurn?: true;
     sharedDraftsVersion?: 1;
+    draftStashVersion?: 1;
     queueActionsVersion?: 2;
     supportsAsyncCompact?: true;
     /**

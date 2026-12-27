@@ -83,6 +83,7 @@ function makeParts(name, overrides = {}) {
     ...(overrides.compressFrame !== undefined ? { compressFrame: overrides.compressFrame } : {}),
     ...(overrides.supportsAsyncCompact !== undefined ? { supportsAsyncCompact: overrides.supportsAsyncCompact } : {}),
     supportsSharedDrafts: overrides.supportsSharedDrafts,
+    getDraftStashService: overrides.getDraftStashService,
     ...(overrides.getConversationSearch ? { getConversationSearch: overrides.getConversationSearch } : {}),
   })
   return { handler, calls, streamCalls, gateway, store, deferredRewinds, home }
@@ -1053,9 +1054,10 @@ const workspaceStream = (workspaces) => async (call) => {
   return (async function* () { yield { type: 'rows', jobs: [] } })()
 }
 
-async function sharedDraftRelay(t, name, invokeImpl, supportsSharedDrafts = () => true) {
+async function sharedDraftRelay(t, name, invokeImpl, supportsSharedDrafts = () => true, getDraftStashService) {
   const parts = makeParts(`shared-draft-${name}`, {
     supportsSharedDrafts,
+    getDraftStashService,
     stream: workspaceStream([{ ...WORKSPACE('W-1', '/srv/proj'), sessionIds: ['session-A', 'session-B'] }]),
     invokeImpl,
   })
@@ -1072,6 +1074,51 @@ async function sharedDraftRelay(t, name, invokeImpl, supportsSharedDrafts = () =
 
 const allocateRequest = { workspaceId: 'W-1', openRequestId: 'open-1', agentPreset: 'coder' }
 const draftSummary = { sessionId: 'session-A', generation: 'gen-a', version: 3, summary: '草稿', updatedAt: 100, attachmentCount: 0, viewers: 1 }
+
+test('draftStash requires a filtered Core service, direct shares and exact workspace membership', async t => {
+  let service
+  const { store, calls, invoke, server } = await sharedDraftRelay(t, 'stash', undefined, undefined, () => service)
+  const handshake = async () => (await server.fetch('/_dsh/zen-remote/relay/v1/handshake', post('/h', {}, AUTH))).json()
+  const list = { action: 'list', workspaceId: 'W-1' }
+  assert.equal((await handshake()).draftStashVersion, undefined)
+  assert.equal((await invoke('draftStash', list)).status, 501)
+  const seen = []
+  service = { async draftStashAuthorized(request, signal, allows) {
+    seen.push(request)
+    assert.equal(signal.aborted, false)
+    assert.equal(allows('session-A'), true)
+    assert.equal(allows('session-B'), false)
+    if (request.action === 'upload') return { blob: { offset: request.data.length } }
+    if (request.action === 'restore') return { draft: { ...draftSummary, document: '' } }
+    if (request.action === 'check') return { draft: { ...draftSummary, sessionId: 'session-B', document: 'sensitive' } }
+    if (request.action === 'read') store.unshare('session-A', 'client')
+    return request.action === 'list' ? { items: [], total: 0 } : { document: 'sensitive' }
+  } }
+  assert.equal((await handshake()).draftStashVersion, 1)
+  store.share('session-A')
+  store.share('outside')
+  for (const change of [{ action: 'unknown' }, { sessionId: 'session-A' }, { workspaceId: 'unknown' }, { action: 'check' },
+    { action: 'stash', sessionId: 'session-B' }, { action: 'restore', sessionId: 'outside' }]) {
+    assert.equal((await invoke('draftStash', { ...list, ...change })).ok, false)
+  }
+  assert.equal(seen.length, 0)
+  assert.deepEqual((await invoke('draftStash', list)).value, { items: [], total: 0 })
+  const claim = { ...list, action: 'claim', id: 'image', requestId: 'test' }
+  await invoke('draftStash', claim)
+  await invoke('draftStash', { ...claim, action: 'finish' })
+  await invoke('draftStash', claim, { ...AUTH, 'x-zen-remote-device': 'other' })
+  assert.equal(seen[1].requestId, seen[2].requestId)
+  assert.notEqual(seen[1].requestId, seen[3].requestId)
+  const target = { ...list, sessionId: 'session-A', draftGeneration: 'gen-a', requestId: 'img', version: 1 }
+  assert.deepEqual((await invoke('draftStash', { ...target, action: 'upload', data: 'AAEC' })).value, { blob: { offset: 4 } })
+  assert.equal((await invoke('draftStash', { ...target, action: 'restore' })).value.draft.sessionId, 'session-A')
+  assert.equal((await invoke('draftStash', { ...target, action: 'check' })).status, 502)
+  assert.equal(seen[4].requestId, seen[5].requestId)
+  const late = await invoke('draftStash', { ...list, action: 'read', id: 'image' })
+  assert.equal(late.ok, false)
+  assert.equal(JSON.stringify(late).includes('sensitive'), false)
+  assert.deepEqual(calls, [])
+})
 
 test('shared draft relay refuses versioned prompts on an older Core without downgrading to ordinary send', async t => {
   const { store, calls, invoke } = await sharedDraftRelay(t, 'legacy', () => ({ accepted: true }), () => false)

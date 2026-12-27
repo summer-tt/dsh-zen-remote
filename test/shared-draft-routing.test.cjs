@@ -22,6 +22,26 @@ const summary = { sessionId: LOCAL_ID, generation: 'gen-a', version: 5, updatedA
 const draft = { ...summary, document: JSON.stringify({ text: `保留原文 ${LOCAL_ID}`, refs: [] }) }
 const send = { sessionId: VIRTUAL_ID, requestId: 'send-1', mode: 'steer', content: [{ type: 'text', text: '你好' }], draftVersion: 5, draftGeneration: 'gen-a' }
 
+test('draftStash routes by workspace, checks both ids and negotiates separately from native drafts', async t => {
+  const { relay, gateway, rpc } = setup(t)
+  const request = { action: 'stash', workspaceId, sessionId: VIRTUAL_ID, preset: agentPreset, draftGeneration: 'gen-a' }
+  assert.equal((await rpc('draftStash', request)).error.code, 'remote-unsupported')
+  relay.handshakeInfo.draftStashVersion = 1
+  for (const change of [{ sessionId: LOCAL_ID }, { workspaceId: 'work' }, { workspaceId: toVirtual(SERVER_ID, '#5~work') },
+    { sessionId: toVirtual('ffffffff', 'other') }, { preset: toVirtual('ffffffff', 'other') }]) {
+    assert.equal((await rpc('draftStash', { ...request, ...change })).ok, false)
+  }
+  assert.deepEqual(relay.invokes, [])
+  relay.invokeValue = { draft }
+  assert.deepEqual((await rpc('draftStash', request)).value.draft, { ...draft, sessionId: VIRTUAL_ID })
+  assert.deepEqual(relay.invokes[0].args.request, { ...request, workspaceId: 'work', sessionId: LOCAL_ID, preset: 'coder' })
+  const blob = { data: 'AAEC', offset: 0, total: 3 }
+  relay.invokeValue = { blob }
+  assert.deepEqual((await rpc('draftStash', { workspaceId, action: 'blob', id: 'one', blobId: 'image' })).value, { blob })
+  assert.deepEqual(relay.invokes[1].args.request, { workspaceId: 'work', action: 'blob', id: 'one', blobId: 'image' })
+  assert.deepEqual(gateway.rpcCalls, [])
+})
+
 function observedHost(t, { drafts = false, epoch = 0 } = {}) {
   const { installIntercept } = require('../lib/intercept.js')
   const { createSessionHostDirectorySource } = require('../lib/session-host-directory-source.js')
@@ -222,6 +242,14 @@ test('shared draft source translates only structured references and preserves UT
     assert.equal(refused.ok, false)
   }
   assert.equal(relay.invokes.length, 2)
+  relay.handshakeInfo.draftStashVersion = 1
+  relay.invokeValue = { document: JSON.stringify(native) }
+  const stash = await rpc('draftStash', { workspaceId, action: 'read', id: 'one' })
+  assert.deepEqual(JSON.parse(stash.value.document), remote)
+  relay.invokeValue = { draft: { ...draft, document: JSON.stringify(native) } }
+  const restored = await rpc('draftStash', { ...request, workspaceId, action: 'restore' })
+  assert.deepEqual(JSON.parse(restored.value.draft.document), remote)
+  assert.deepEqual(JSON.parse(relay.invokes[3].args.request.document), native)
 })
 
 test('shared draft source followDraft keeps frame identity on the originating Host', async t => {

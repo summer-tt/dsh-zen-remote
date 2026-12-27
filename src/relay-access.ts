@@ -100,6 +100,7 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'session/create': { fields: ['request.workspaceId'] },
   'session/allocateBlank': { fields: ['request.workspaceId'] },
   'session/listDrafts': { fields: ['request.workspaceId'], resultFilter: 'draft-list' },
+  'session/draftStash': { fields: ['request.workspaceId'], optionalFields: ['request.sessionId'] },
   'session/readDraft': { fields: ['request.sessionId'] },
   'session/writeDraft': { fields: ['request.sessionId'] },
   'session/draftBlob': { fields: ['request.sessionId'] },

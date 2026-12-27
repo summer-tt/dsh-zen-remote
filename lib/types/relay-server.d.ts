@@ -136,6 +136,8 @@ export interface RelayHandlerOptions {
     /** Whether the current SessionController enforces an exact turn on prompt admission. */
     supportsExpectedPromptTurn?: () => boolean;
     supportsSharedDrafts?: () => boolean;
+    /** Core must filter by the original Session before pagination, counting or mutation. */
+    getDraftStashService?: () => object | undefined;
     /** Whether the current SessionController implements the advanced queue RPC. */
     supportsQueueActions?: () => boolean;
     /** Advertise only when the current JobController provides the batch stream. */
