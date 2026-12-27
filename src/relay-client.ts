@@ -2663,6 +2663,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
               ...(options?.historyEvents === true ? { historyEvents: true } : {}),
             }),
             true,
+            namespace === 'session' && method === 'control' ? { 'x-zr-control-changes': '1' } : undefined,
           ),
           signal: controller.signal,
         })
