@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
+import { Context } from '@deepseek-ai/cordis'
 import { draftKey } from '../src/client/new-conversation/target.ts'
 
 const HOST = 'b9e78f8e'
@@ -78,12 +79,104 @@ test('shared draft navigation leaves ordinary new-session registration to capabl
   assert.equal(typeof previous.nativeOpen, 'function')
 })
 
+test('native allocateBlank keeps authenticated Zen session targets without mounting draft UI', async t => {
+  const fingerprint = OTHER + '1'.repeat(56)
+  const hosts = [
+    { hostId: 'local', displayName: 'Local', state: 'online', peerNodeId: '00000001' },
+    { hostId: HOST, displayName: 'Peer', state: 'online', peerNodeId: OTHER, peerFingerprint: fingerprint },
+  ]
+  let now = Date.now()
+  const { services, registrations, nativeOpen, open, dispose } = await bench(t, {
+    nativeDesktopUi: true, registrationOnly: true, allocateBlank: async () => ID,
+    readSessionHosts: () => [...hosts], clock: class extends Date { static now() { return now } },
+  })
+  assert.equal(nativeOpen, undefined)
+  assert.equal(open, undefined)
+  assert.equal(registrations.size, 0)
+  const targets = services.get('zenSessionTargets')
+  assert.ok(targets, 'native Core must still provide zenSessionTargets')
+  await targets.refresh()
+  assert.equal(targets.openAddress(OTHER, 'session', fingerprint), `zr~${HOST}~session`)
+  assert.equal(targets.openAddress(OTHER, 'session', OTHER + '2'.repeat(56)), undefined)
+  assert.equal(targets.locate('local-session', ID), `zr~${OTHER}~zen-conversation-created`)
+  assert.equal(targets.hostLabel(ID), 'Peer')
+
+  let changed = false
+  const unsubscribe = targets.subscribe(() => { changed = true })
+  hosts[1] = { ...hosts[1], state: 'revoked' }
+  now += 2000 // Advance past the directory refresh throttle.
+  await targets.refresh()
+  assert.equal(changed, true)
+  assert.equal(targets.openAddress(OTHER, 'session', fingerprint), undefined)
+  unsubscribe()
+  dispose()
+  assert.equal(services.has('zenSessionTargets'), false)
+})
+
+test('native Zen targets follow late and replacement sessionHosts services in Cordis', async t => {
+  const root = new Context()
+  t.after(() => root.fiber.dispose())
+  root.provide('sessions', { allocateBlank: async () => ID })
+  let reads = 0
+  await bench(t, { root, registrationOnly: true, readSessionHosts: () => { reads++; return [] } })
+  const targets = root.get('zenSessionTargets')
+  assert.ok(targets)
+  assert.equal(reads, 1)
+  for (const expected of [2, 3]) {
+    const directory = observable([])
+    const remove = root.provide('sessionHosts', { directory })
+    await tick()
+    assert.equal(reads, expected - 1, 'service registration alone must not duplicate a roster request')
+    directory.set([])
+    await tick()
+    assert.equal(reads, expected, 'a directory change must refresh Zen targets')
+    await remove()
+    await tick()
+    assert.equal(directory.count(), 0)
+    assert.equal(root.get('zenSessionTargets'), targets)
+  }
+})
+
+test('native Host changes invalidate Zen routes immediately and ignore stale or post-disposal replies', async t => {
+  const directory = observable([])
+  const peer = { hostId: HOST, displayName: 'Peer', state: 'online', peerNodeId: OTHER, peerFingerprint: OTHER + '1'.repeat(56) }
+  const stale = Promise.withResolvers()
+  const late = Promise.withResolvers()
+  const replies = [[peer], stale.promise, [], [peer], late.promise]
+  const { services, dispose } = await bench(t, {
+    registrationOnly: true, allocateBlank: async () => ID, directory, readSessionHosts: () => replies.shift(),
+  })
+  const targets = services.get('zenSessionTargets')
+  assert.ok(targets, 'native Core must still provide zenSessionTargets')
+  const address = () => targets.openAddress(OTHER, 'session', peer.peerFingerprint)
+  assert.equal(address(), `zr~${HOST}~session`)
+  directory.set([])
+  assert.equal(address(), undefined)
+  directory.set([])
+  await tick()
+  stale.resolve([peer])
+  await tick()
+  assert.equal(address(), undefined)
+
+  directory.set([peer])
+  await tick()
+  assert.equal(address(), `zr~${HOST}~session`)
+  directory.set([])
+  await tick()
+  assert.equal(replies.length, 0)
+  dispose()
+  assert.equal(directory.count(), 0)
+  late.resolve([peer])
+  await tick()
+  assert.equal(address(), undefined)
+})
+
 async function bench(t, {
   legacy = false, permissionOptions = [], defaultPreset, noWorkspace = false, oldHost = false, secondary = false,
   nativeDesktopUi = false, desktop = true, preference, legacyLastHost = HOST, hostsGate, skipOpen = false,
   remoteWorkspaces = async () => [], localInput, remote, catalogRequests = [], locale,
   pendingSubmission, pendingFiles = [], imageSupport = false, controlRequests,
-  lang = 'en', registrationOnly = false, allocateBlank,
+  lang = 'en', registrationOnly = false, allocateBlank, readSessionHosts, directory, clock = Date, root,
 } = {}) {
   const posts = []
   const lookups = []
@@ -92,6 +185,8 @@ async function bench(t, {
   const storage = new Map()
   if (pendingSubmission !== undefined) storage.set(PENDING, JSON.stringify(pendingSubmission))
   const registrations = new Map()
+  const services = new Map()
+  if (directory) services.set('sessionHosts', { directory })
   const effects = []
   const timers = new Map()
   const list = observable({ ids: [], byId: {} })
@@ -149,13 +244,14 @@ async function bench(t, {
       register(options) { registrations.set(options.name, options); return () => {} },
     },
     effect(register) { effects.push(register()) },
-    provide() { return () => {} },
+    provide(name, value) { services.set(name, value); return () => services.delete(name) },
     inject(names, setup) {
+      if (directory && names.includes('sessionHosts')) setup(ctx)
       if (controlRequests && names.includes('t3ModelPicker')) {
         setup({ effect: ctx.effect, get: () => ({ DraftPicker: () => null }) })
       }
     },
-    get: name => name === 'remote' ? remote : name === 'uiWorkspace' ? workspace : name === 'uiSession' ? { current: { value: mainSession === undefined ? undefined : { key: mainSession } } } : undefined,
+    get: name => name === 'remote' ? remote : name === 'uiWorkspace' ? workspace : name === 'uiSession' ? { current: { value: mainSession === undefined ? undefined : { key: mainSession } } } : services.get(name),
   }
   let timerId = 0
   const timeout = (callback) => { timers.set(++timerId, callback); return timerId }
@@ -176,7 +272,7 @@ async function bench(t, {
   browserUrl.revokeObjectURL = () => {}
   const response = value => ({ json: async () => ({ ok: true, value }) })
   runInNewContext(wiring, {
-    AbortController, AbortSignal, crypto, URL: browserUrl, setTimeout: timeout, clearTimeout: clear,
+    AbortController, AbortSignal, crypto, Date: clock, URL: browserUrl, setTimeout: timeout, clearTimeout: clear,
     FileReader: TestFileReader,
     indexedDB: memoryIndexedDb(pendingFiles),
     window: browser,
@@ -189,6 +285,7 @@ async function bench(t, {
     async fetch(url, init) {
       if (url.endsWith('/session-hosts')) {
         await hostsGate
+        if (readSessionHosts) return response(await readSessionHosts())
         return response([HOST, OTHER].map(hostId => ({
           hostId, displayName: hostId, state: 'online', supportsCreateDraft: true,
           ...(imageSupport ? { supportsCreateDraftImages: true } : {}),
@@ -221,10 +318,18 @@ async function bench(t, {
       throw new Error(`Unexpected fixture request: ${url}`)
     },
   })
+  if (root) {
+    await root.plugin({ name: 'zen-targets-fixture', inject: ['sessions'], apply(scope) {
+      api.mountNewConversation(scope, nativeDesktopUi)
+    } }).await()
+    await tick()
+    return
+  }
   const open = api.mountNewConversation(ctx, nativeDesktopUi)
-  t.after(() => { for (const dispose of effects.reverse()) dispose?.() })
+  const dispose = () => { for (const cleanup of effects.splice(0).reverse()) cleanup?.() }
+  t.after(dispose)
   await tick()
-  if (registrationOnly) return { nativeOpen }
+  if (registrationOnly) return { nativeOpen, open, services, registrations, dispose }
   const openDraft = hostId => open(`zr~${hostId}~${WORKSPACE}`)
   // `skipOpen` leaves the draft closed: a case that drives the generic desktop
   // opener itself (or needs the roster to stay pending) opens it on its own.

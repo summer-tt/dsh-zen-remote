@@ -137,9 +137,98 @@ function matchesFrozenImages(files: readonly DraftImageFile[] | undefined, ids: 
   return files !== undefined && files.length === ids.length && files.every((image, index) => image.id === ids[index])
 }
 
+const strings = () => copy(document.documentElement.lang.toLowerCase().startsWith('zh'))
+
+// Core's Host registry reports changes, but only the authenticated Zen roster
+// binds a presentation route (including legacy aliases) to a peer fingerprint.
+function mountSessionTargets(ctx: ClientContext, updateDraftHosts?: (rows: HostRow[] | undefined) => void) {
+  const listeners = new Set<() => void>()
+  let hosts: HostRow[] = []
+  let disposed = false
+  let request: { controller: AbortController; promise: Promise<void> } | undefined
+  let refreshedAt = -Infinity
+
+  function publish(rows: HostRow[] | undefined) {
+    hosts = rows?.filter(row => row.state !== 'revoked' && row.state !== 'unpaired') ?? []
+    updateDraftHosts?.(rows)
+    for (const listener of [...listeners]) listener()
+  }
+
+  async function readHosts(signal: AbortSignal) {
+    let rows: HostRow[] | undefined
+    try {
+      const response = await fetch(HOSTS, { signal, cache: 'no-store' })
+      if (response.status === 404) rows = []
+      else if (response.ok !== false) {
+        const result = await response.json() as { ok: boolean; value?: HostRow[] }
+        if (result.ok && Array.isArray(result.value) && result.value.every(row => typeof row?.hostId === 'string')) rows = result.value
+      }
+    } catch { /* A failed read withdraws the previous routes. */ }
+    if (!signal.aborted) publish(rows)
+  }
+
+  function reloadHosts(): Promise<void> {
+    if (disposed) return Promise.resolve()
+    request?.controller.abort()
+    const controller = new AbortController()
+    const promise = readHosts(controller.signal).finally(() => {
+      if (controller.signal.aborted) return
+      request = undefined
+      refreshedAt = Date.now()
+    })
+    request = { controller, promise }
+    return promise
+  }
+
+  function refreshTargetHosts(): Promise<void> {
+    return request?.promise ?? (Date.now() - refreshedAt < 1000 ? Promise.resolve() : reloadHosts())
+  }
+
+  const locateSessionTarget = (hostId: HostId, sessionId: string) => peerSessionTarget(hosts, hostId, sessionId)
+  ctx.effect(() => {
+    const unregister = ctx.provide('zenSessionTargets', {
+      locate: (composerId: string, sessionId: string) => locateSessionTarget(fromVirtual(composerId)?.serverId ?? 'local', sessionId),
+      openAddress: (peerNodeId: string, nativeSessionId: string, peerFingerprint?: string) =>
+        peerSessionOpenAddress(hosts, peerNodeId, nativeSessionId, peerFingerprint),
+      subscribe(listener: () => void) {
+        if (!disposed) listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+      hostLabel(sessionId: string) {
+        const hostId = fromVirtual(sessionId)?.serverId ?? 'local'
+        return hosts.find(row => row.hostId === hostId)?.displayName ?? (hostId === 'local' ? strings().localHost : hostId)
+      },
+      refresh: refreshTargetHosts,
+    })
+    return () => {
+      disposed = true
+      request?.controller.abort()
+      request = undefined
+      hosts = []
+      listeners.clear()
+      unregister()
+    }
+  }, 'zen-remote: session target directory')
+  if (!updateDraftHosts) {
+    // The registry can arrive after uiWorkspace or be replaced independently.
+    ctx.inject(['sessionHosts'], scope => {
+      const { directory } = scope.get('sessionHosts') as { directory: Source<unknown> }
+      scope.effect(() => directory.subscribe(() => {
+        void reloadHosts()
+        if (hosts.length) publish(undefined)
+      }), 'zen-remote: session host changes')
+    })
+    void reloadHosts()
+  }
+  return { locateSessionTarget, refreshTargetHosts, reloadHosts }
+}
+
 export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolean): ((workspaceId?: string) => boolean) | undefined {
   // The native allocator owns navigation and the first prompt on new Core versions.
-  if (typeof (ctx.sessions as { allocateBlank?: unknown })?.allocateBlank === 'function') return
+  if (typeof (ctx.sessions as { allocateBlank?: unknown })?.allocateBlank === 'function') {
+    mountSessionTargets(ctx)
+    return
+  }
   const availableStorage = browserDraftStorage()
   if (availableStorage === undefined) return
   const storage = availableStorage
@@ -261,7 +350,6 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
   let view: ReturnType<typeof source<NewConversationView>>
   let hosts: HostRow[] = []
   let generation = -1
-  let rosterRequest = 0
   let catalogRequest = 0
   let favoritesRequest = 0
   let catalog: Catalog | null = null
@@ -285,7 +373,6 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
   const textRevision = new Map<string, number>()
   // A registration response can arrive ahead of the workspace/follow upsert.
   let addedWorkspace: { hostId: HostId; workspaceId: string; label: string } | undefined
-  const strings = () => copy(document.documentElement.lang.toLowerCase().startsWith('zh'))
   const model = () => selection ?? (catalog?.default != null && matches(catalog, catalog.default) ? catalog.default : null)
   const selectedPreset = () => chosenPreset ?? presetRows.find(row => row.isDefault)?.id
 
@@ -562,18 +649,10 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     label.set(current.copy.title)
   }
 
-  async function reloadHosts() {
-    const request = ++rosterRequest
-    try {
-      let rows: HostRow[]
-      const response = await fetch(HOSTS)
-      if (response.status === 404) rows = []
-      else {
-        const result = await response.json() as { ok: boolean; value?: HostRow[] }
-        if (!result.ok || !Array.isArray(result.value)) throw new Error(strings().directoryFailed)
-        rows = result.value
-      }
-      if (disposed || request !== rosterRequest) return
+  const { locateSessionTarget, refreshTargetHosts, reloadHosts } = mountSessionTargets(ctx, rows => {
+    if (disposed) return
+    if (rows === undefined) directory.set({ phase: 'error', message: strings().directoryFailed })
+    else {
       const selectedHost = target.state.getSnapshot().hostId
       const wasOnline = hosts.some(row => row.hostId === selectedHost && row.state === 'online')
       hosts = rows
@@ -590,37 +669,11 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
           void loadPresets()
         }
       }
-    } catch {
-      if (!disposed && request === rosterRequest) directory.set({ phase: 'error', message: strings().directoryFailed })
     }
     publish()
-  }
+  })
 
-  const locateSessionTarget = (hostId: HostId, sessionId: string) => directory.getSnapshot().phase === 'ready'
-    ? peerSessionTarget(hosts, hostId, sessionId) : undefined
-  let targetHostsRequest: Promise<void> | undefined
-  let targetHostsRefreshedAt = 0
   let lastMentionRefresh = -Infinity
-  function refreshTargetHosts(): Promise<void> {
-    if (targetHostsRequest !== undefined) return targetHostsRequest
-    if (Date.now() - targetHostsRefreshedAt < 1000) return Promise.resolve()
-    targetHostsRequest = reloadHosts().finally(() => {
-      targetHostsRequest = undefined
-      targetHostsRefreshedAt = Date.now()
-    })
-    return targetHostsRequest
-  }
-  ctx.effect(() => ctx.provide('zenSessionTargets', {
-    locate: (composerId: string, sessionId: string) => locateSessionTarget(fromVirtual(composerId)?.serverId ?? 'local', sessionId),
-    openAddress: (peerNodeId: string, nativeSessionId: string, peerFingerprint?: string) => directory.getSnapshot().phase === 'ready'
-      ? peerSessionOpenAddress(hosts, peerNodeId, nativeSessionId, peerFingerprint) : undefined,
-    subscribe: (listener: () => void) => directory.subscribe(listener),
-    hostLabel: (sessionId: string) => {
-      const hostId = fromVirtual(sessionId)?.serverId ?? 'local'
-      return hosts.find(row => row.hostId === hostId)?.displayName ?? (hostId === 'local' ? strings().localHost : hostId)
-    },
-    refresh: refreshTargetHosts,
-  }), 'zen-remote: session target directory')
 
   async function loadCatalog() {
     const request = ++catalogRequest
