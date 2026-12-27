@@ -6,7 +6,7 @@ const { test } = require('node:test')
 const { createClientHandler } = require('../lib/client-routes.js')
 const { RelayError } = require('../lib/relay-client.js')
 const { createSessionHostDirectorySource } = require('../lib/session-host-directory-source.js')
-const { SESSION_HOST_DIRECTORY_ROUTE } = require('../lib/session-host-directory-wire.js')
+const { SESSION_HOST_DIRECTORY_ROUTE, parseSessionHostDirectorySnapshot } = require('../lib/session-host-directory-wire.js')
 
 const capabilities = { workspaces: true, agentPresets: true, models: false, permissions: true, connectBlank: false }
 const described = { version: 1, capabilities }
@@ -15,7 +15,7 @@ const defaultPermission = { value: 'standard', name: 'Standard' }
 const permissions = { version: 1, value: { options: [defaultPermission], defaultOptions: [defaultPermission], defaultPreset: 'standard' } }
 const caller = () => new AbortController().signal
 
-function fixture() {
+function fixture(workspaceEpochOf) {
   const entries = new Map()
   const peers = new Map()
   const calls = []
@@ -25,14 +25,14 @@ function fixture() {
     getByEntryId: id => entries.get(id),
     isVirtual: id => virtual.has(id),
   }
-  const directory = createSessionHostDirectorySource(pool, id => peers.get(id))
+  const directory = createSessionHostDirectorySource(pool, id => peers.get(id), workspaceEpochOf)
   function add(id, overrides = {}, remote = {}) {
     const pairingEpoch = '1'.repeat(32)
     const client = {
       state: 'online',
       authenticatedCredentialsIdentity: {},
       pairingEpoch,
-      handshakeInfo: { serverId: 'a51ca51c' },
+      handshakeInfo: { serverId: 'a51ca51c', sharedDraftsVersion: 1 },
       route: (_namespace, method, args) => method === 'describe' ? described : args.operation === 'permissions' ? permissions : workspace,
       invoke(namespace, method, args, signal) {
         calls.push({ id, namespace, method, args, signal })
@@ -90,8 +90,149 @@ test('shared draft directory exposes capability only after negotiation and separ
   delete entry.client.handshakeInfo.sharedDraftsVersion
   f.directory.notePoolEvent('selected')
   assert.equal(active.aborted, true)
-  assert.notEqual(current().connectBlank, true)
+  assert.equal(current().connectBlank, true)
+  assert.equal(current().nativeCreate, true)
+  assert.equal('draftScope' in current(), false)
+  assert.throws(() => f.directory.draftRoute(entry.serverId, entry.client, current().observation), { code: 'host-observation-changed' })
   assert.equal(f.calls.length, 0)
+})
+
+test('legacy Host advertises native creation only for the authenticated route and current workspace epoch', () => {
+  let epoch = 3
+  const f = fixture(() => epoch)
+  const row = f.add('old', {}, { handshakeInfo: { serverId: 'a51ca51c' } })
+  const current = () => f.directory.snapshot().hosts[0]
+  const first = current()
+  assert.deepEqual(first, {
+    hostId: 'old', label: 'Name old', phase: 'ready', observation: first.observation,
+    serverId: row.serverId, workspaceEpoch: 3, connectBlank: true, nativeCreate: true,
+  })
+  const parse = host => parseSessionHostDirectorySnapshot({ version: 1, hosts: [host] })
+  assert.deepEqual(parse(first), { version: 1, hosts: [first] })
+  for (const change of [
+    { draftScope: 'device' }, { nativeCreate: false }, { connectBlank: false }, { phase: 'offline' },
+    { serverId: 'invalid' }, { workspaceEpoch: -1 }, { workspaceEpoch: 1.5 }, { extra: true },
+  ]) assert.equal(parse({ ...first, ...change }), undefined)
+  const { nativeCreate, ...unmarked } = first
+  assert.equal(parse(unmarked), undefined)
+  epoch++
+  assert.notEqual(current().observation, first.observation)
+  assert.equal(current().workspaceEpoch, 4)
+  row.client.authenticatedCredentialsIdentity = undefined
+  assert.deepEqual(Object.keys(current()).sort(), ['hostId', 'label', 'observation', 'phase'])
+})
+
+const nativeWorkspace = {
+  workspaceId: 'work', title: 'Project', path: '/srv/project', sessionIds: ['private'],
+  createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z',
+}
+
+test('legacy workspace directory closes the selected stream after one baseline and exposes only native workspace metadata', async () => {
+  const f = fixture()
+  const streams = []
+  let closed = false
+  const items = [
+    { ...nativeWorkspace, extra: 'private' }, null, { ...nativeWorkspace, workspaceId: 'zr~deadbeef~other' },
+    { ...nativeWorkspace, workspaceId: '' }, { ...nativeWorkspace, workspaceId: 'invalid', path: 12 },
+  ]
+  f.add('other')
+  f.add('old', {}, {
+    handshakeInfo: { serverId: 'a51ca51c' },
+    async *openStream(namespace, method) {
+      streams.push([namespace, method])
+      try {
+        yield { type: 'baseline', value: { items, archivedSessionIds: ['private'], pinnedSessionIds: ['private'] } }
+        assert.fail('read past the first frame')
+      } finally { closed = true }
+    },
+  })
+  const result = await f.directory.invoke(f.address('old'), caller())
+  assert.deepEqual(streams, [['workspace', 'follow']])
+  assert.equal(closed, true)
+  assert.deepEqual(result, { version: 1, value: {
+    items: [{ ...nativeWorkspace, sessionIds: [] }], archivedSessionIds: [], pinnedSessionIds: [],
+  } })
+  assert.deepEqual(items[0].sessionIds, ['private'])
+  assert.deepEqual(f.calls, [])
+})
+
+test('legacy Host reads native presets and models with safe projections and keeps permission checks on the directory', async () => {
+  const f = fixture()
+  const preset = { id: 'coder', isDefault: true, name: 'Coder' }
+  const catalog = {
+    default: { provider: 'p', model: 'm' }, routableProviders: ['p'],
+    groups: [{ id: 'p', name: 'Provider', models: [{ id: 'm', name: 'Model' }] }], failures: [],
+  }
+  const row = f.add('old', {}, {
+    handshakeInfo: { serverId: 'a51ca51c', capabilities: ['models/catalog'] },
+    route(namespace, method) {
+      if (namespace === 'agentPresets' && method === 'list') return { presets: [
+        { ...preset, currentSessionName: 'private' }, { ...preset, id: 'zr~deadbeef~coder' }, { ...preset, id: 'broken', broken: 'private' },
+      ] }
+      if (namespace === 'models' && method === 'catalog') return { ...catalog, failures: [{ id: 'other', name: 'Other', message: 'private' }] }
+      throw new RelayError('forbidden-method', undefined, 403)
+    },
+  })
+  const read = operation => f.directory.invoke(f.address('old', operation), caller())
+  assert.deepEqual(await read('agentPresets'), { version: 1, value: { presets: [preset] } })
+  assert.deepEqual(await read('models'), { version: 1, value: catalog })
+  await assert.rejects(f.directory.invoke(f.address('old', 'permissions', { workspaceId: 'work' }), caller()), { code: 'remote-unsupported' })
+  row.client.route = () => { throw new RelayError('forbidden', undefined, 403) }
+  await assert.rejects(read('models'), { code: 'forbidden' })
+  assert.deepEqual(f.calls.map(call => `${call.namespace}/${call.method}`), [
+    'agentPresets/list', 'models/catalog', 'zenSessionHostDirectory/read', 'models/catalog',
+  ])
+})
+
+test('legacy Host without models/catalog capability goes directly to session/modelCatalog', async () => {
+  const f = fixture()
+  const catalog = { default: { provider: 'p', model: 'm' }, routableProviders: ['p'], groups: [], failures: [] }
+  f.add('old', {}, { handshakeInfo: { serverId: 'a51ca51c' }, route: () => catalog })
+  assert.deepEqual(await f.directory.invoke(f.address('old', 'models'), caller()), { version: 1, value: catalog })
+  assert.deepEqual(f.calls.map(call => `${call.namespace}/${call.method}`), ['session/modelCatalog'])
+})
+
+test('legacy workspace directory rejects missing or malformed first frames and denied streams without retry', async () => {
+  const f = fixture()
+  let opens = 0
+  const row = f.add('old', {}, { handshakeInfo: { serverId: 'a51ca51c' } })
+  for (const frame of [undefined, { type: 'pinned', value: workspace.value }, { type: 'baseline', value: { items: {} } }, new RelayError('forbidden', 'denied', 403)]) {
+    row.client.openStream = async function* () {
+      opens++
+      if (frame instanceof Error) throw frame
+      if (!frame) return
+      yield frame
+      yield { type: 'baseline', value: workspace.value }
+    }
+    await assert.rejects(f.directory.invoke(f.address('old'), caller()), { code: frame instanceof Error ? 'forbidden' : 'bad-response' })
+  }
+  assert.equal(opens, 4)
+  assert.deepEqual(f.calls, [])
+})
+
+test('legacy workspace reads discard late baselines after cancellation or reauthentication', async () => {
+  for (const cancel of [true, false]) {
+    const f = fixture()
+    const frame = Promise.withResolvers()
+    const controller = new AbortController()
+    let streamSignal
+    const row = f.add('old', {}, {
+      handshakeInfo: { serverId: 'a51ca51c' },
+      async *openStream(ns, method, args, signal) { streamSignal = signal; yield await frame.promise },
+    })
+    const published = []
+    const pending = f.directory.invoke(f.address('old'), controller.signal, value => published.push(value))
+    await new Promise(resolve => setImmediate(resolve))
+    if (cancel) controller.abort()
+    else {
+      row.client.authenticatedCredentialsIdentity = {}
+      f.directory.notePoolEvent('old')
+    }
+    frame.resolve({ type: 'baseline', value: workspace.value })
+    await assert.rejects(pending, cancel ? { name: 'AbortError' } : { code: 'host-observation-changed' })
+    assert.equal(streamSignal.aborted, true)
+    assert.deepEqual(published, [])
+  }
 })
 
 test('selected Host directory does not connect to or wait for unrelated Hosts', async () => {
@@ -105,7 +246,9 @@ test('selected Host directory does not connect to or wait for unrelated Hosts', 
   assert.equal(listing.hosts[2].label, 'a51ca51c')
   assert.equal(f.calls.length, 0)
   for (const row of listing.hosts) {
-    assert.deepEqual(Object.keys(row).sort(), ['hostId', 'label', 'observation', 'phase'])
+    const base = ['hostId', 'label', 'observation', 'phase']
+    assert.deepEqual(Object.keys(row).sort(), row.phase === 'ready'
+      ? [...base, 'serverId', 'workspaceEpoch', 'connectBlank', 'draftScope'].sort() : base)
     assert.match(row.observation, /^[0-9a-f]{32}$/u)
   }
   const pending = f.directory.invoke(f.address('test-a', 'describe'), caller())
@@ -166,21 +309,22 @@ test('pairing replacement aborts admitted reads and rejects late results even if
   assert.equal(f.calls.length, 1)
 })
 
-test('peer ready requires the currently authenticated mux; replacing a peer session expires the observation', async () => {
+for (const nodeId of ['remote', '1234abcd']) test(`peer ${nodeId} requires the authenticated mux and retires observations on replacement`, async () => {
   const f = fixture()
-  f.virtual.add('remote')
-  const entry = f.add('remote', { serverId: 'remote' })
+  f.virtual.add(nodeId)
+  const entry = f.add(nodeId, { serverId: nodeId }, nodeId === 'remote' ? { handshakeInfo: { serverId: 'a51ca51c' } } : {})
   const fingerprint = 'a'.repeat(64)
   assert.equal(f.directory.snapshot().hosts[0].phase, 'offline')
-  await assert.rejects(f.directory.invoke(f.address('remote'), caller()), { code: 'remote-offline' })
-  f.peers.set('remote', { session: Symbol(), fingerprint })
-  const active = f.address('remote')
+  await assert.rejects(f.directory.invoke(f.address(nodeId), caller()), { code: 'remote-offline' })
+  f.peers.set(nodeId, { session: Symbol(), fingerprint })
+  const active = f.address(nodeId)
+  assert.equal(f.directory.snapshot().hosts[0].connectBlank, nodeId === 'remote' ? undefined : true)
   assert.deepEqual(await f.directory.invoke(active, caller()), workspace)
-  f.peers.set('remote', { session: Symbol(), fingerprint })
+  f.peers.set(nodeId, { session: Symbol(), fingerprint })
   await assert.rejects(f.directory.invoke(active, caller()), { code: 'host-observation-changed' })
   entry.client.authenticatedCredentialsIdentity = undefined
   assert.equal(f.directory.snapshot().hosts[0].phase, 'unavailable')
-  await assert.rejects(f.directory.invoke(f.address('remote'), caller()), { code: 'remote-offline' })
+  await assert.rejects(f.directory.invoke(f.address(nodeId), caller()), { code: 'remote-offline' })
   assert.equal(f.calls.length, 1)
 })
 

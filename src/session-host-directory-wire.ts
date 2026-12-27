@@ -62,6 +62,7 @@ export interface SessionHostDirectoryHost {
   readonly serverId?: string
   readonly workspaceEpoch?: number
   readonly draftScope?: string
+  readonly nativeCreate?: true
   readonly connectBlank?: true
 }
 
@@ -348,7 +349,7 @@ export function parseSessionHostDirectorySnapshot(value: unknown): SessionHostDi
   const seen = new Set<string>()
   for (const raw of value.hosts) {
     if (!isObjectValue(raw) || !hasKeys(raw, ['hostId', 'label', 'phase', 'observation'],
-      ['serverId', 'workspaceEpoch', 'draftScope', 'connectBlank'])) return undefined
+      ['serverId', 'workspaceEpoch', 'draftScope', 'connectBlank', 'nativeCreate'])) return undefined
     const hostId = raw.hostId
     const label = raw.label
     const phase = raw.phase
@@ -363,9 +364,11 @@ export function parseSessionHostDirectorySnapshot(value: unknown): SessionHostDi
     else {
       const { serverId, workspaceEpoch, draftScope } = raw
       if (phase !== 'ready' || raw.connectBlank !== true || typeof serverId !== 'string' || !/^[a-f0-9]{8}$/u.test(serverId)
-        || typeof workspaceEpoch !== 'number' || !Number.isSafeInteger(workspaceEpoch) || workspaceEpoch < 0
-        || !isBoundedString(draftScope, 256, true)) return undefined
-      hosts.push({ hostId, label, phase, observation, serverId, workspaceEpoch, draftScope, connectBlank: true })
+        || typeof workspaceEpoch !== 'number' || !Number.isSafeInteger(workspaceEpoch) || workspaceEpoch < 0) return undefined
+      const host = { hostId, label, phase, observation, serverId, workspaceEpoch, connectBlank: true as const }
+      if (raw.nativeCreate === true && !('draftScope' in raw)) hosts.push({ ...host, nativeCreate: true })
+      else if (!('nativeCreate' in raw) && isBoundedString(draftScope, 256, true)) hosts.push({ ...host, draftScope })
+      else return undefined
     }
   }
   return { version: SESSION_HOST_DIRECTORY_VERSION, hosts }

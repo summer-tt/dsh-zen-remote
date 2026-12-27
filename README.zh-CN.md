@@ -150,7 +150,7 @@ dsh-zen-remote telemetry <on|off|status|preview>               # 开关遥测、
 // ~/.dsh/profiles/desktop/package.json
 {
   "dependencies": {
-    "dsh-zen-remote": "^3.1.2+10.0"        // 本地开发换成 "link:/path/to/dsh-zen-remote"
+    "dsh-zen-remote": "^3.1.2+10.1"        // 本地开发换成 "link:/path/to/dsh-zen-remote"
   },
   "dsh": {
     "profile": {
@@ -289,6 +289,8 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 | 配对凭证 | 浏览器长期 HttpOnly Cookie | **节点端**：Ed25519 TOFU 身份 + 临时 X25519 会话密钥<br>**客户端**：`~/.dsh/zen-remote-state.json` 中的设备令牌 |
 
 ### 会话远程开关与生命周期
+
+在 Hero 页面选择已配对的 Host 和工作区即可新建会话。旧 Host 即使不支持共享草稿，也可以通过已有的 `workspace/follow` 和 `session/create` 接口新建会话。未发送的输入只保留在当前客户端。连接变化或远端拒绝新建时，Zen 会停止操作，不会改在本机创建。
 
 开启/关闭单个会话的远程共享（也可开启 `autoShareNewSessions` 让新建会话自动共享）有四个入口：
 1. **侧边栏会话「…」菜单** →「**开启远程 / 关闭远程**」

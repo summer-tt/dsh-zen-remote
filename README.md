@@ -150,7 +150,7 @@ Add the dependency to the profile's `package.json` (`~/.dsh/profiles/desktop` fo
 // ~/.dsh/profiles/desktop/package.json
 {
   "dependencies": {
-    "dsh-zen-remote": "^3.1.2+10.0"        // for local development: "link:/path/to/dsh-zen-remote"
+    "dsh-zen-remote": "^3.1.2+10.1"        // for local development: "link:/path/to/dsh-zen-remote"
   },
   "dsh": {
     "profile": {
@@ -289,6 +289,8 @@ Choose **Desktop Client (`client`)** on a secondary DSH computer (or run `dsh-ze
 | Credential | Long-lived HttpOnly cookie | **Peer**: Ed25519 TOFU identity + ephemeral X25519 session key<br>**Client**: `Bearer` device token in `~/.dsh/zen-remote-state.json` |
 
 ### Session Sharing Controls &amp; Lifecycle
+
+To start a Session on a paired Host, choose the Host and its Workspace on the Hero. Older Hosts can use their existing `workspace/follow` and `session/create` methods even when they lack shared drafts. Their unsent input stays on the originating client. If the connection changes or the Host rejects creation, Zen leaves the request on that Host and never retries locally.
 
 Remote access is toggled per session (or automatically for new sessions when `autoShareNewSessions` is enabled) from four places:
 1. **Sidebar `"…"` menu** → **Enable / Disable remote**

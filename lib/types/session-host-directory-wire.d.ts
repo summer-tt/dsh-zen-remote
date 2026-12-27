@@ -36,6 +36,7 @@ export interface SessionHostDirectoryHost {
     readonly serverId?: string;
     readonly workspaceEpoch?: number;
     readonly draftScope?: string;
+    readonly nativeCreate?: true;
     readonly connectBlank?: true;
 }
 export interface SessionHostDirectorySnapshot {

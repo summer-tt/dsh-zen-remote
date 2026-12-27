@@ -670,7 +670,7 @@ test('409 host-observation-changed retires the observation, fences parallel old 
   }
 })
 
-test('shared draft provider binds creation to the observed Host, workspace epoch and preset', async t => {
+for (const mode of ['shared drafts', 'legacy native creation']) test(`${mode} provider binds creation to the observed Host, workspace epoch and preset`, async t => {
   const { createZenSessionHostProvider } = await load()
   const stub = createFetchStub()
   const calls = []
@@ -684,12 +684,14 @@ test('shared draft provider binds creation to the observed Host, workspace epoch
   t.after(() => { collected.unsubscribe(); handle.dispose() })
   await waitFor(() => stub.requests.length === 1)
   stub.requests[0].respond(snapshot([host('node-a', 'obs-a', {
-    serverId: '12345678', workspaceEpoch: 1, draftScope: 'device-a', connectBlank: true,
+    serverId: '12345678', workspaceEpoch: 1, connectBlank: true,
+    ...(mode === 'shared drafts' ? { draftScope: 'device-a' } : { nativeCreate: true }),
   })]))
   await waitFor(() => ['ready', 'error'].includes(collected.latest().phase))
   assert.equal(collected.latest().phase, 'ready')
   assert.equal(collected.latest().hosts[0].capabilities.connectBlank, true)
   const adapter = handle.provider.resolve('node-a')
+  assert.equal(adapter.draftScope, mode === 'shared drafts' ? 'device-a' : undefined)
   const signal = new AbortController().signal
   const request = { workspaceId: 'W1', openRequestId: 'open-1', agentPreset: 'coder' }
   assert.equal((await adapter.connectBlank(request, signal)).sessionId, sessionId)
@@ -700,6 +702,9 @@ test('shared draft provider binds creation to the observed Host, workspace epoch
   assert.equal(handle.provider.hostForWorkspace('zr~12345678~#2~W1'), undefined)
   await assert.rejects(adapter.connectBlank({ ...request, resumeSessionId: 'S2' }, signal))
   await assert.rejects(adapter.connectBlank({ ...request, workspaceId: 'zr~87654321~W1' }, signal))
+  await assert.rejects(adapter.connectBlank({ ...request, workspaceId: 'zr~12345678~#2~W1' }, signal))
+  await assert.rejects(adapter.connectBlank({ ...request, agentPreset: 'zr~87654321~coder' }, signal))
+  await assert.rejects(adapter.connectBlank(request, AbortSignal.abort()), { name: 'AbortError' })
   assert.equal(calls.length, 1)
 })
 

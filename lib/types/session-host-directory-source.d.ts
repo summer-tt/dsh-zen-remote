@@ -18,9 +18,11 @@ interface RouteIdentity {
     readonly peer: SessionHostDirectoryPeer | undefined;
     readonly workspaceEpoch: number;
     readonly drafts: boolean;
+    readonly nativeCreate: boolean;
 }
 /** An opaque per-entry observation, shared by all HTTP handler instances for this row. */
 export declare function createSessionHostDirectorySource(pool: SourcePool, livePeer: (nodeId: string) => SessionHostDirectoryPeer | undefined, workspaceEpochOf?: (serverId: string) => number): {
+    nativeCreateRoute(serverId: string, client: RouteIdentity["client"], observation: unknown, workspace: unknown, native: unknown): AbortSignal;
     draftRoute(serverId: string, client: RouteIdentity["client"], observation?: unknown): AbortSignal;
     snapshot(): SessionHostDirectorySnapshot;
     invoke(body: unknown, caller: AbortSignal, publish?: (value: unknown) => void): Promise<unknown>;

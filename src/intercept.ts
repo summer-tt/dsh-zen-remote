@@ -841,7 +841,7 @@ export interface SessionInventorySlot {
 
 export interface InstallInterceptOptions {
   raw: object
-  sessionHostDirectory?: Pick<import('./session-host-directory-source.js').SessionHostDirectorySource, 'draftRoute'>
+  sessionHostDirectory?: Pick<import('./session-host-directory-source.js').SessionHostDirectorySource, 'draftRoute' | 'nativeCreateRoute'>
   diagnostic?: ConnectionDiagnostic
   /** The local Core supplies the client that consumes the merged control stream. */
   localDshVersion?: string
@@ -6006,7 +6006,25 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       const fields = allClientFields(endpoint)
       if (fields !== undefined) restoreRegisteredFields(fields, clone)
       let draftRoute: AbortSignal | undefined
-      if (endpoint === 'session/allocateBlank' || endpoint === 'session/listDrafts' || endpoint === 'session/readDraft' ||
+      let nativeCreate: (() => AbortSignal) | undefined
+      if (endpoint === 'session/allocateBlank' && client.handshakeInfo?.sharedDraftsVersion !== 1) {
+        const directory = options.sessionHostDirectory
+        if (!directory || !isPlainObject(args) || !isPlainObject(args.request) || !isPlainObject(clone) || !isPlainObject(clone.request)) {
+          return failEnvelope(endpoint, 'remote-unsupported', copy().unsupported)
+        }
+        const address = args.request.workspaceId
+        const { workspaceId, agentPreset, hostObservation, openRequestId } = clone.request
+        if (typeof openRequestId !== 'string' || !openRequestId.trim() || 'sessionId' in clone.request || 'resumeSessionId' in clone.request
+          || (agentPreset !== undefined && (typeof agentPreset !== 'string' || !agentPreset.trim() || agentPreset.startsWith('zr~')))) {
+          return failEnvelope(endpoint, 'bad-request', copy().mismatch)
+        }
+        // Negotiate before writing. A failed allocation must never cause a second create.
+        nativeCreate = () => directory.nativeCreateRoute(serverId, client, hostObservation, address, workspaceId)
+        draftRoute = nativeCreate()
+        signal = signal ? AbortSignal.any([draftRoute, signal]) : draftRoute
+        signal.throwIfAborted()
+        clone = { request: { workspaceId, ...(agentPreset === undefined ? {} : { agentPreset }) } }
+      } else if (endpoint === 'session/allocateBlank' || endpoint === 'session/listDrafts' || endpoint === 'session/readDraft' ||
           endpoint === 'session/writeDraft' || endpoint === 'session/draftBlob' || promptRequest?.draftVersion !== undefined) {
         if (client.handshakeInfo?.sharedDraftsVersion !== 1 || !isPlainObject(clone) || !isPlainObject(clone.request)) {
           return failEnvelope(endpoint, 'remote-unsupported', copy().unsupported)
@@ -6187,14 +6205,14 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
                   generation: historyRetrieval.generation(historyNamespace),
                   payload: { client, args: clone },
                 }, { signal })
-              : await client.invoke(namespace, method, clone, signal)
+              : await client.invoke(namespace, nativeCreate ? 'create' : method, clone, signal)
             : await client.invoke(namespace, method, clone, historyRouteSignal(historyRoute, signal), historyRoute.leg,
               attestedPage ? historyRoute.shareEpoch : undefined)
         }
       } finally {
         leaveFg()
       }
-      if (draftRoute && (draftRoute.aborted || options.sessionHostDirectory?.draftRoute(serverId, client) !== draftRoute)) {
+      if (draftRoute && (signal?.aborted || (nativeCreate ? nativeCreate() : options.sessionHostDirectory?.draftRoute(serverId, client)) !== draftRoute)) {
         return failEnvelope(endpoint, 'host-observation-changed', copy().mismatch)
       }
       if (historyRoute !== undefined && !isCurrentHistoryRoute(historyRoute)) {
@@ -7583,6 +7601,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     const fields = allClientFields(endpoint)
     const virtuals = collectVirtuals(fields, args)
     if (virtuals.length === 0) {
+      // A directory observation always names a peer, even if its Workspace address was lost.
+      if (endpoint === 'session/allocateBlank' && isPlainObject(args) && isPlainObject(args.request)
+        && args.request.hostObservation !== undefined) return failEnvelope(endpoint, 'host-observation-changed', copy().mismatch)
       if (endpoint === 'session/list') {
         return mergedSessionListCall(endpoint, payload, args, signal, peer)
       }

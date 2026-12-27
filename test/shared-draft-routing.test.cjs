@@ -2,6 +2,7 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const { toVirtual } = require('../lib/virtual-id.js')
+const { RelayError } = require('../lib/relay-client.js')
 const { encodeSessionReferenceUri } = require('../lib/relay-server.js')
 const { SERVER_ID, LOCAL_ID, VIRTUAL_ID, FakeTypertGateway, createFakeRelay, install, drained } = require('./helpers/intercept-harness.cjs')
 
@@ -21,23 +22,114 @@ const summary = { sessionId: LOCAL_ID, generation: 'gen-a', version: 5, updatedA
 const draft = { ...summary, document: JSON.stringify({ text: `保留原文 ${LOCAL_ID}`, refs: [] }) }
 const send = { sessionId: VIRTUAL_ID, requestId: 'send-1', mode: 'steer', content: [{ type: 'text', text: '你好' }], draftVersion: 5, draftGeneration: 'gen-a' }
 
-test('shared draft source requires a current Host observation and rejects a late allocation after re-pairing', { timeout: 5000 }, async t => {
+function observedHost(t, { drafts = false, epoch = 0 } = {}) {
   const { installIntercept } = require('../lib/intercept.js')
   const { createSessionHostDirectorySource } = require('../lib/session-host-directory-source.js')
   const relay = createFakeRelay()
-  relay.handshakeInfo.sharedDraftsVersion = 1
+  if (drafts) relay.handshakeInfo.sharedDraftsVersion = 1
   relay.pairingEpoch = '1'.repeat(32)
   const entry = { entryId: 'remote', serverId: SERVER_ID, pairingEpoch: relay.pairingEpoch, client: relay }
+  const entries = [entry]
   const directory = createSessionHostDirectorySource({
-    entries: () => [entry], getByEntryId: id => id === entry.entryId ? entry : undefined, isVirtual: () => false,
-  }, () => undefined)
+    entries: () => entries, getByEntryId: id => entries.find(row => row.entryId === id), isVirtual: () => false,
+  }, () => undefined, () => epoch)
   const gateway = new FakeTypertGateway()
   const handle = installIntercept({ raw: gateway, relay, getServerId: () => SERVER_ID, sessionHostDirectory: directory, log() {} })
   t.after(() => { handle.uninstall(); directory.dispose() })
   const observation = directory.snapshot().hosts[0].observation
-  const allocate = extra => gateway.rpcBridge('session/allocateBlank', { args: { request: {
-    workspaceId, openRequestId: 'open-1', ...extra,
-  } } }, undefined, undefined)
+  const allocate = (extra, signal) => gateway.rpcBridge('session/allocateBlank', { args: { request: {
+    workspaceId: epoch ? toVirtual(SERVER_ID, `#${epoch}~work`) : workspaceId, openRequestId: 'open-1', ...extra,
+  } } }, signal, undefined)
+  const calls = () => relay.invokes.filter(call => call.namespace === 'session' && ['create', 'allocateBlank'].includes(call.method))
+  return { relay, gateway, entry, entries, directory, observation, allocate, calls }
+}
+
+for (const preset of [undefined, agentPreset]) test(`legacy allocation creates one native session ${preset ? 'with' : 'without'} a preset`, async t => {
+  const { relay, gateway, observation, allocate, calls } = observedHost(t, { epoch: 3 })
+  relay.invokeValues['session/create'] = { sessionId: LOCAL_ID, ...(preset ? { agentPreset: 'coder' } : {}) }
+  const result = await allocate({ hostObservation: observation, ...(preset ? { agentPreset: preset } : {}) })
+  assert.equal(result.ok, true)
+  assert.equal(result.value.sessionId, VIRTUAL_ID)
+  assert.equal(result.value.agentPreset, preset)
+  assert.deepEqual(calls().map(({ namespace, method, args }) => ({ namespace, method, args })), [{
+    namespace: 'session', method: 'create', args: { request: { workspaceId: 'work', ...(preset ? { agentPreset: 'coder' } : {}) } },
+  }])
+  assert.deepEqual(gateway.rpcCalls, [])
+})
+
+test('legacy allocation rejects stale or missing observations, caller-selected ids and foreign namespaces before creating', async t => {
+  const { gateway, observation, allocate, calls } = observedHost(t, { epoch: 3 })
+  for (const changes of [
+    { hostObservation: undefined }, { hostObservation: '0'.repeat(32) }, { sessionId: LOCAL_ID },
+    { workspaceId: 'work' }, { workspaceId }, { workspaceId: toVirtual(SERVER_ID, '#2~work') }, { workspaceId: toVirtual('ffffffff', '#3~work') },
+    { agentPreset: 'local' }, { agentPreset: toVirtual('ffffffff', 'coder') },
+  ]) {
+    assert.equal((await allocate({ hostObservation: observation, ...changes })).ok, false, JSON.stringify(changes))
+  }
+  assert.deepEqual(calls(), [])
+  assert.deepEqual(gateway.rpcCalls, [])
+})
+
+test('a legacy client without a Host directory cannot request native creation', async t => {
+  const { gateway, relay, rpc } = setup(t, false)
+  assert.equal((await rpc('allocateBlank', { workspaceId, openRequestId: 'open', hostObservation: '0'.repeat(32) })).ok, false)
+  assert.deepEqual(relay.invokes, [])
+  assert.deepEqual(gateway.rpcCalls, [])
+})
+
+for (const [reason, change] of [
+  ['offline', ({ relay }) => { relay.state = 'offline' }],
+  ['revoked', ({ relay }) => { relay.authenticatedCredentialsIdentity = undefined }],
+  ['replaced client', ({ entry }) => { entry.client = { ...entry.client } }],
+  ['ambiguous server', ({ entries, entry }) => { entries.push({ ...entry, entryId: 'other' }) }],
+  ['changed server', ({ entry }) => { entry.serverId = 'ffffffff' }],
+  ['pairing mismatch', ({ relay }) => { relay.pairingEpoch = '2'.repeat(32) }],
+]) test(`legacy allocation refuses a ${reason} route`, async t => {
+  const f = observedHost(t)
+  change(f)
+  assert.equal((await f.allocate({ hostObservation: f.observation })).ok, false)
+  assert.deepEqual(f.calls(), [])
+  assert.deepEqual(f.gateway.rpcCalls, [])
+})
+
+for (const drafts of [false, true]) test(`${drafts ? 'shared draft' : 'legacy'} allocation failures do not retry another method or local Core`, async t => {
+  const { relay, gateway, observation, allocate, calls } = observedHost(t, { drafts })
+  const errors = ['forbidden-method', 'forbidden', 'request-timeout', 'gateway/invocation-unavailable']
+  for (const code of errors) {
+    relay.invokeThrow = new RelayError(code)
+    const result = await allocate({ hostObservation: observation })
+    assert.equal(result.ok, false)
+    assert.equal(result.error.code, code)
+  }
+  assert.deepEqual(calls().map(call => call.method), errors.map(() => drafts ? 'allocateBlank' : 'create'))
+  assert.deepEqual(gateway.rpcCalls, [])
+})
+
+for (const reason of ['caller cancellation', 'pairing change']) test(`legacy allocation ignores a late create after ${reason}`, async t => {
+  const { gateway, relay, directory, observation, allocate, calls } = observedHost(t)
+  const deferred = Promise.withResolvers()
+  const controller = new AbortController()
+  relay.invokeValues['session/create'] = deferred.promise
+  const pending = allocate({ hostObservation: observation }, controller.signal)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calls().length, 1)
+  assert.equal(calls()[0].signal.aborted, false)
+  if (reason === 'caller cancellation') controller.abort()
+  else {
+    relay.authenticatedCredentialsIdentity = {}
+    directory.notePoolEvent('remote')
+  }
+  deferred.resolve({ sessionId: LOCAL_ID })
+  const result = await pending
+  assert.equal(calls()[0].signal.aborted, true)
+  assert.equal(result.ok, false)
+  assert.equal(result.value, undefined)
+  assert.equal(calls().length, 1)
+  assert.deepEqual(gateway.rpcCalls, [])
+})
+
+test('shared draft source requires a current Host observation and rejects a late allocation after re-pairing', { timeout: 5000 }, async t => {
+  const { relay, entry, directory, gateway, observation, allocate } = observedHost(t, { drafts: true })
   const invocations = () => relay.invokes.filter(call => call.method === 'allocateBlank')
   assert.equal((await allocate({})).ok, false)
   assert.equal((await allocate({ hostObservation: 'expired' })).ok, false)

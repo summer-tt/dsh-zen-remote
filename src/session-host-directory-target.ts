@@ -385,7 +385,7 @@ export function refilterSessionHostDirectoryWorkspaces(
   return { items, archivedSessionIds: archived, pinnedSessionIds: pinned }
 }
 
-function projectAgentPresetRoster(raw: unknown): SessionHostDirectoryAgentPresetRoster {
+export function projectAgentPresetRoster(raw: unknown): SessionHostDirectoryAgentPresetRoster {
   if (!isPlainObject(raw) || !Array.isArray(raw.presets)) throw errorOf('directory-failed')
   const filtered = filterDraftAgentPresets(raw)
   const presets: SessionHostDirectoryAgentPreset[] = []
@@ -401,7 +401,7 @@ function projectAgentPresetRoster(raw: unknown): SessionHostDirectoryAgentPreset
   return { presets }
 }
 
-function projectModelCatalog(raw: unknown): SessionHostDirectoryModelCatalog {
+export function projectModelCatalog(raw: unknown): SessionHostDirectoryModelCatalog {
   if (!isPlainObject(raw)
     || !isPlainObject(raw.default)
     || !Array.isArray(raw.routableProviders)

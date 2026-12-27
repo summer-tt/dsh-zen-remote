@@ -1,4 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto'
+import { invokeCatalogCompat } from './catalog-compat.js'
+import { isPlainObject } from './plain-object.js'
+import { projectAgentPresetRoster, projectModelCatalog } from './session-host-directory-target.js'
+import { virtualWorkspaceId } from './merge-streams.js'
 import { isHistoryServerId, isPairingEpoch } from './history-types.js'
 import { RelayError } from './relay-client.js'
 import type { RelayPool, RelayPoolEntryView } from './relay-pool.js'
@@ -32,6 +36,7 @@ interface RouteIdentity {
   readonly peer: SessionHostDirectoryPeer | undefined
   readonly workspaceEpoch: number
   readonly drafts: boolean
+  readonly nativeCreate: boolean
 }
 
 interface Observation {
@@ -45,7 +50,7 @@ function sameRoute(a: RouteIdentity, b: RouteIdentity): boolean {
     a.serverId === b.serverId && a.handshakeId === b.handshakeId && a.pairingEpoch === b.pairingEpoch &&
     a.pairingPending === b.pairingPending && a.credentials === b.credentials && a.virtual === b.virtual &&
     a.peer?.session === b.peer?.session && a.peer?.fingerprint === b.peer?.fingerprint &&
-    a.workspaceEpoch === b.workspaceEpoch && a.drafts === b.drafts
+    a.workspaceEpoch === b.workspaceEpoch && a.drafts === b.drafts && a.nativeCreate === b.nativeCreate
 }
 
 function parseAddress(body: unknown) {
@@ -60,6 +65,43 @@ function parseAddress(body: unknown) {
 
 function hostChanged(): RelayError {
   return new RelayError('host-observation-changed', 'The selected Host connection changed', 409)
+}
+
+/** Older relays expose an access-filtered Workspace stream. Never republish their Session lists. */
+async function nativeWorkspaces(client: RouteIdentity['client'], signal: AbortSignal) {
+  for await (const frame of client.openStream('workspace', 'follow', {}, signal)) {
+    signal.throwIfAborted()
+    if (!isPlainObject(frame) || frame.type !== 'baseline' || !isPlainObject(frame.value) || !Array.isArray(frame.value.items)) break
+    const seen = new Set<string>()
+    const items = []
+    for (const row of frame.value.items) {
+      if (!isPlainObject(row) || row.originalTitle !== undefined || row.statusLabel !== undefined) continue
+      const { workspaceId, title, path, createdAt, updatedAt } = row
+      if (typeof workspaceId !== 'string' || !workspaceId.trim() || /^(zr~|#\d+~)/u.test(workspaceId)
+        || typeof title !== 'string' || typeof path !== 'string' || typeof createdAt !== 'string' || typeof updatedAt !== 'string') continue
+      if (seen.has(workspaceId)) throw new RelayError('bad-response', 'Duplicate remote Workspace', 502)
+      seen.add(workspaceId)
+      items.push({ workspaceId, title, path, createdAt, updatedAt, sessionIds: [] })
+    }
+    return { items, archivedSessionIds: [], pinnedSessionIds: [] }
+  }
+  throw new RelayError('bad-response', 'Missing remote Workspace baseline', 502)
+}
+
+async function readDirectory(route: RouteIdentity, request: NonNullable<ReturnType<typeof parseAddress>>, signal: AbortSignal) {
+  const { client } = route
+  const version = SESSION_HOST_DIRECTORY_VERSION
+  if (route.nativeCreate && request.method === 'read') {
+    switch (request.args.operation) {
+      case 'workspaces': return { version, value: await nativeWorkspaces(client, signal) }
+      case 'agentPresets': return { version, value: projectAgentPresetRoster(await client.invoke('agentPresets', 'list', {}, signal)) }
+      case 'models': {
+        const catalog = await invokeCatalogCompat(client.invoke.bind(client), {}, signal, client.handshakeInfo?.capabilities)
+        return { version, value: projectModelCatalog(catalog.value) }
+      }
+    }
+  }
+  return client.invoke(SESSION_HOST_DIRECTORY_NAMESPACE, request.method, request.args, signal)
 }
 
 /** An opaque per-entry observation, shared by all HTTP handler instances for this row. */
@@ -93,9 +135,11 @@ export function createSessionHostDirectorySource(
       : relayState === 'connecting' || pairingPending || (relayState === 'online' && handshakeId === undefined) ? 'connecting'
       : relayState === 'offline' || (relayState === 'online' && virtual && peer === undefined) ? 'offline'
       : 'unavailable'
-    const drafts = ready && isHistoryServerId(serverId) && client.handshakeInfo?.sharedDraftsVersion === 1
-    const workspaceEpoch = drafts ? workspaceEpochOf(serverId) : 0
-    const identity = { client, relayState, phase, serverId, handshakeId, pairingEpoch, pairingPending, credentials, virtual, peer, drafts, workspaceEpoch }
+    const addressable = ready && isHistoryServerId(serverId)
+    const drafts = addressable && client.handshakeInfo?.sharedDraftsVersion === 1
+    const nativeCreate = addressable && client.handshakeInfo?.sharedDraftsVersion === undefined
+    const workspaceEpoch = addressable ? workspaceEpochOf(serverId) : 0
+    const identity = { client, relayState, phase, serverId, handshakeId, pairingEpoch, pairingPending, credentials, virtual, peer, drafts, nativeCreate, workspaceEpoch }
     const before = observations.get(entryId)
     if (before !== undefined && sameRoute(before.identity, identity)) return before
     retire(entryId)
@@ -122,11 +166,23 @@ export function createSessionHostDirectorySource(
     return current
   }
 
+  function selected(serverId: string, client: RouteIdentity['client']): Observation {
+    const matches = pool.entries().filter(entry => entry.serverId === serverId)
+    if (disposed || matches.length !== 1 || matches[0].client !== client) throw hostChanged()
+    const current = observe(matches[0])
+    if (current.identity.phase !== 'ready' || !isHistoryServerId(serverId)) throw hostChanged()
+    return current
+  }
+
   return {
+    nativeCreateRoute(serverId: string, client: RouteIdentity['client'], observation: unknown, workspace: unknown, native: unknown): AbortSignal {
+      const current = selected(serverId, client)
+      if (!current.identity.nativeCreate || observation !== current.id || typeof native !== 'string' || !native.trim()
+        || /^(zr~|#\d+~)/u.test(native) || workspace !== virtualWorkspaceId(serverId, native, current.identity.workspaceEpoch)) throw hostChanged()
+      return current.controller.signal
+    },
     draftRoute(serverId: string, client: RouteIdentity['client'], observation?: unknown): AbortSignal {
-      const matches = pool.entries().filter(entry => entry.serverId === serverId)
-      if (disposed || matches.length !== 1 || matches[0].client !== client) throw hostChanged()
-      const current = observe(matches[0])
+      const current = selected(serverId, client)
       if (!current.identity.drafts || (observation !== undefined && observation !== current.id)) throw hostChanged()
       return current.controller.signal
     },
@@ -140,7 +196,9 @@ export function createSessionHostDirectorySource(
         const label = entry.serverName?.trim() ? entry.displayName : entry.serverId ?? entry.entryId
         const { serverId, workspaceEpoch, pairingEpoch, peer, drafts, phase } = observed.identity
         const base = { hostId: entry.entryId, label: label.slice(0, 256), phase, observation: observed.id }
-        if (!drafts || !serverId) return base
+        if (phase !== 'ready' || !isHistoryServerId(serverId)) return base
+        if (observed.identity.nativeCreate) return { ...base, serverId, workspaceEpoch, connectBlank: true as const, nativeCreate: true as const }
+        if (!drafts) return base
         const draftScope = createHash('sha256').update(JSON.stringify([serverId, pairingEpoch, peer?.fingerprint])).digest('hex')
         return { ...base, serverId, workspaceEpoch, draftScope, connectBlank: true as const }
       })
@@ -157,7 +215,7 @@ export function createSessionHostDirectorySource(
       const signal = AbortSignal.any([caller, current.controller.signal])
       try {
         signal.throwIfAborted()
-        const reply = await current.identity.client.invoke(SESSION_HOST_DIRECTORY_NAMESPACE, request.method, request.args, signal)
+        const reply = await readDirectory(current.identity, request, signal)
         assertCurrent()
         signal.throwIfAborted()
         const value = request.method === 'describe'

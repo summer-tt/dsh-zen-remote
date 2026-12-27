@@ -9,7 +9,7 @@
  * fall back to legacy aggregated endpoints.
  */
 import type { DraftPermissionPolicy } from './new-conversation/draft-permissions.js';
-import { type SessionHostDirectoryDescribeResult, type SessionHostDirectoryErrorCode, type SessionHostDirectoryReadArgs, type SessionHostDirectoryReadResult, type SessionHostDirectoryWorkspaceBaseline } from './session-host-directory-wire.js';
+import { type SessionHostDirectoryAgentPresetRoster, type SessionHostDirectoryDescribeResult, type SessionHostDirectoryErrorCode, type SessionHostDirectoryModelCatalog, type SessionHostDirectoryReadArgs, type SessionHostDirectoryReadResult, type SessionHostDirectoryWorkspaceBaseline } from './session-host-directory-wire.js';
 type ReflectSource = () => {
     get(name: string): unknown;
 } | undefined;
@@ -63,6 +63,8 @@ export interface SessionHostDirectoryTarget {
  * its `await read` microtask boundary.
  */
 export declare function refilterSessionHostDirectoryWorkspaces(value: unknown, isAccessible: (sessionId: string) => boolean): SessionHostDirectoryWorkspaceBaseline | undefined;
+export declare function projectAgentPresetRoster(raw: unknown): SessionHostDirectoryAgentPresetRoster;
+export declare function projectModelCatalog(raw: unknown): SessionHostDirectoryModelCatalog;
 export declare function createSessionHostDirectoryTarget(options: SessionHostDirectoryTargetOptions): SessionHostDirectoryTarget;
 export {};
 //# sourceMappingURL=session-host-directory-target.d.ts.map
