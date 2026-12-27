@@ -193,7 +193,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
     text-overflow: ellipsis !important;
   }
 
-  [data-phase] [class$="_scroll"]:has(p) {
+  [data-phase] [class$="_scroll"]:has(p):where(:not(:has([data-composer-input]))) {
     padding-left: 20px !important;
     padding-right: 20px !important;
     font-size: 15px !important;
@@ -202,9 +202,9 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
      list items, so the container's inherited 15px is not enough. User
      messages render their text in a div whose class carries _text_
      (16px too) — cover it as well. */
-  [data-phase] [class$="_scroll"]:has(p) p,
-  [data-phase] [class$="_scroll"]:has(p) li,
-  [data-phase] [class$="_scroll"]:has(p) :is([class*="_text_"], [class$="_text"], [class*="_text "]) {
+  [data-phase] [class$="_scroll"]:has(p):where(:not(:has([data-composer-input]))) p,
+  [data-phase] [class$="_scroll"]:has(p):where(:not(:has([data-composer-input]))) li,
+  [data-phase] [class$="_scroll"]:has(p):where(:not(:has([data-composer-input]))) :is([class*="_text_"], [class$="_text"], [class*="_text "]) {
     font-size: 15px !important;
   }
 

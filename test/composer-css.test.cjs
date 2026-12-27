@@ -36,6 +36,16 @@ const phoneOf = (composer) => {
   return strip(composer.slice(start, end))
 }
 
+test('message gutters and paragraph typography exclude the Lexical composer scrollport', async () => {
+  const { LAYOUT_CSS } = await import('../src/client/styles/layout.css.ts')
+  const rules = strip(LAYOUT_CSS).split('\n').filter(line => line.includes('[class$="_scroll"]:has(p)'))
+  assert.equal(rules.length, 4)
+  for (const rule of rules) assert.ok(rule.includes(':not(:has([data-composer-input]))'), rule)
+  const phone = norm(phoneOf(await getCss()))
+  assert.ok(phone.includes('[data-composer-input] { padding-left: 12px !important; }'))
+  assert.ok(phone.includes('[data-composer-input] + [class$="_placeholder"] { left: 12px !important; }'))
+})
+
 const mediaBlock = (composer, query) => {
   const start = composer.indexOf(query)
   assert.ok(start !== -1, `missing media block: ${query}`)
