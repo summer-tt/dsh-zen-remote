@@ -196,6 +196,7 @@ export interface ClientHandlerOptions {
   getRowConfig: () => unknown
   /** This Host's configured icon, read live when publishing remote status. */
   getLocalServerIcon?: () => SelectableHostIcon | undefined
+  localServerId?: string
   /** Outbound fetch, defaulting to the global one. */
   fetchImpl?: FetchLike
   probeTimeoutMs?: number
@@ -1948,6 +1949,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             bridgedPlugins: first !== undefined ? bridgedOf(first.serverId, first.client) : [],
             servers,
             ...(peerEngine !== undefined ? { peerMode: true } : {}),
+            localServerId: peerStatus?.nodeId,
             localServerIcon,
             ...(peerStatus !== undefined && req.headers['x-zen-remote-via'] !== undefined
               ? { peerOverview: peerOverview(peerStatus) } : {}),
@@ -1959,6 +1961,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           state: remoteStatusStateOf(relay),
           versionMismatch: (relay?.compat?.different?.length ?? 0) > 0,
           serverName: relay?.handshakeInfo?.serverName ?? '',
+          localServerId: options.localServerId,
           localServerIcon,
           closed: Object.fromEntries((intercept?.closedSessions ?? []).map((record) => [record.sessionId, record.reason])),
           bridgedPlugins: (options.getPluginBridgeStatus?.() ?? [])

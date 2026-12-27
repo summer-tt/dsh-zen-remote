@@ -98,6 +98,7 @@ export interface ClientHandlerOptions {
     getRowConfig: () => unknown;
     /** This Host's configured icon, read live when publishing remote status. */
     getLocalServerIcon?: () => SelectableHostIcon | undefined;
+    localServerId?: string;
     /** Outbound fetch, defaulting to the global one. */
     fetchImpl?: FetchLike;
     probeTimeoutMs?: number;

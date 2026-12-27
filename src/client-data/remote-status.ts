@@ -68,6 +68,7 @@ export interface RemoteStatusView {
   versionMismatch: boolean
   serverName: string
   localServerIcon?: SelectableHostIcon
+  localServerId?: string
   closed: Readonly<Record<string, RemoteClosedReason>>
   /** The plugins whose bridge verdict is bridged RIGHT NOW (PB-2; sorted
    * server-side). A garbage or missing field degrades to the empty list —
@@ -133,6 +134,8 @@ export function parseRemoteStatusBody(body: unknown, now: number): RemoteStatusV
   return {
     ...parseServerStatusEntry(record),
     ...(localServerIcon === undefined ? {} : { localServerIcon }),
+    ...(typeof record.localServerId === 'string' && /^[0-9a-f]{8}$/u.test(record.localServerId)
+      ? { localServerId: record.localServerId } : {}),
     closed,
     servers,
     ...(record.peerMode === true ? { peerMode: true } : {}),

@@ -137,7 +137,8 @@ function resolveRowHost(
     const style = config.hosts.local
     const icon = style?.icon ?? statusView?.localServerIcon
     if (icon === undefined) return undefined
-    return { hostId, icon, color: style?.color ?? 'gray' }
+    const color = style?.color ?? resolveHostStyle(config, statusView?.localServerId ?? hostId).color
+    return { hostId, icon, color }
   }
   const style = config.hosts[hostId]
   const remote = statusView?.servers[hostId]
@@ -150,7 +151,7 @@ function resolveRowHost(
 function sameHostStatus(previous: RemoteStatusView | undefined, next: RemoteStatusView | undefined): boolean {
   if (previous === next) return true
   if (previous === undefined || next === undefined) return false
-  if (previous.localServerIcon !== next.localServerIcon) return false
+  if (previous.localServerIcon !== next.localServerIcon || previous.localServerId !== next.localServerId) return false
   const nextIds = Object.keys(next.servers)
   if (Object.keys(previous.servers).length !== nextIds.length) return false
   for (const id of nextIds) {
@@ -704,7 +705,7 @@ export function MobileHome({
 
   const remoteStatusNeeded = phone && hostConfig !== undefined && displayRows.some((row) => {
     const hostId = workspaceBadgeHost(hostConfig, row.id)
-    return hostId !== undefined && (hostId !== 'local' || hostConfig.hosts.local?.icon === undefined)
+    return hostId !== undefined && (hostId !== 'local' || hostConfig.hosts.local?.icon === undefined || hostConfig.hosts.local.color === undefined)
   })
   const statusStore = remoteStatusNeeded ? hostIcons?.status : undefined
   const hostStatusSource = useMemo(() => statusStore ? createHostStatusSource(statusStore) : NO_REMOTE_STATUS, [statusStore])
