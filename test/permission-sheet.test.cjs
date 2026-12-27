@@ -114,12 +114,25 @@ test('T70/UX-3 pure marking decisions', async () => {
   assert.equal(workspaceSwitchSettled(probe('S2', false), 'S1'), true)
   assert.equal(workspaceSwitchSettled(probe('S1', false), 'S1'), false)
   assert.equal(workspaceSwitchSettled(probe('S2', true), 'S1'), false)
+})
 
-  const { decideNewSessionAction } = await import('../src/client-data/new-session.ts?' + Math.random())
-  assert.deepEqual(decideNewSessionAction('w1', ['w1', 'w2']), { kind: 'start', workspaceId: 'w1' })
-  assert.deepEqual(decideNewSessionAction(undefined, []), { kind: 'start', workspaceId: undefined })
-  assert.deepEqual(decideNewSessionAction(undefined, ['only']), { kind: 'start', workspaceId: 'only' })
-  assert.deepEqual(decideNewSessionAction(undefined, ['a', 'b']), { kind: 'pick-workspace' })
+test('MobileHome opens the draft directly with only the active workspace filter', () => {
+  const home = readFileSync(join(ROOT, 'src/client/MobileHome.tsx'), 'utf8')
+  const selection = home.match(/const selectedWorkspace = ([\s\S]*?)\n  const missingSavedWorkspace/)[1]
+  const click = home.match(/data-mobile-nav="home-fab"[\s\S]*?onClick=\{([\s\S]*?)\}\s*>/)[1]
+  const script = new (require('node:vm').Script)(`const selectedWorkspace = ${selection}; (${click})()`)
+  for (const [pinned, ids, expected] of [
+    ['all', ['a', 'b'], undefined], ['all', ['only'], undefined], [null, [], undefined],
+    ['b', ['a', 'b'], 'b'], ['removed', ['a'], undefined],
+  ]) {
+    const calls = []
+    script.runInNewContext({
+      pinned, workspaces: { items: ids.map(workspaceId => ({ workspaceId })) },
+      enter: start => start(), startSession: id => calls.push(id),
+    })
+    assert.deepEqual(calls, [expected])
+  }
+  assert.match(home, /setSheet\('filter'\)/)
 })
 
 async function bootSim({ session = null, placeholder = false } = {}) {

@@ -20,7 +20,6 @@ import type { createNavStore } from './nav-store.ts'
 import type { WorkspaceFilter } from './nav-store.ts'
 import type { MobileNavKey } from './locales.ts'
 import { dotState } from './session-dot.ts'
-import { decideNewSessionAction } from '../client-data/new-session.ts'
 import { hiddenRemoteWorkspaceIds } from '../client-data/remote-workspace-visibility.ts'
 import { CLIENT_CONFIG_CHANGED_EVENT, clientConfig } from './client-config.ts'
 import { MobileHomeChips, MobileHomeChipsSheetBody } from './MobileHomeChips.tsx'
@@ -446,7 +445,7 @@ export function MobileHome({
     typeof window !== 'undefined'
     && (window as DshPwaRuntime).__DSH_PWA__?.revalidationStatus?.status === 'unreachable',
   )
-  const [sheet, setSheet] = useState<'filter' | 'chips' | 'new-session' | null>(null)
+  const [sheet, setSheet] = useState<'filter' | 'chips' | null>(null)
   const [hideInactiveRemote, setHideInactiveRemote] = useState(true)
   const [standalonePwa, setStandalonePwa] = useState(() =>
     isStandaloneDisplayMode(
@@ -1063,14 +1062,7 @@ export function MobileHome({
         data-mobile-nav="home-fab"
         aria-label={t('newSession')}
         title={t('newSession')}
-        onClick={() => {
-          const action = decideNewSessionAction(
-            selectedWorkspace?.workspaceId,
-            workspaces.items.map((item) => item.workspaceId),
-          )
-          if (action.kind === 'start') enter(() => startSession(action.workspaceId))
-          else setSheet('new-session')
-        }}
+        onClick={() => enter(() => startSession(selectedWorkspace?.workspaceId))}
       >
         <IconPlusOutlineRegular size={18} />
         <span>{t('newSession')}</span>
@@ -1112,26 +1104,6 @@ export function MobileHome({
                       writeSavedWorkspaceTitle(item.title)
                       actions.filter(item.workspaceId)
                       setSheet(null)
-                    }}
-                  >
-                    {item.title}
-                  </button>
-                ))}
-              </>
-            )}
-            {sheet === 'new-session' && (
-              <>
-                <div data-mobile-nav="home-sheet-title">{t('pickWorkspaceNew')}</div>
-                {workspaces.items.map((item) => (
-                  <button
-                    key={item.workspaceId}
-                    type="button"
-                    role="menuitem"
-                    data-mobile-nav="home-sheet-item"
-                    onClick={() => {
-                      writeSavedWorkspaceTitle(item.title)
-                      actions.filter(item.workspaceId)
-                      enter(() => startSession(item.workspaceId))
                     }}
                   >
                     {item.title}
