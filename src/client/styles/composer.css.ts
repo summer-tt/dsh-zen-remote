@@ -22,7 +22,8 @@ const SEPARATE_STOP = `button[class$="_primary"]:not(${PRIMARY_ACTION})`
 const ACTION_PAIR = `${SEPARATE_STOP} ~ ${PRIMARY_ACTION}`
 const DUAL_ACTIONS = `${TRAILING}:has(> ${ACTION_PAIR})`
 const VISIBLE_TOOLS = '[class$="_tools"]:not([hidden])'
-const CROWDED_ROW = `${ROW}:has(> ${VISIBLE_TOOLS}):has([data-slot="conversation.input.plan"] button, > ${TRAILING} > ${ACTION_PAIR})`
+const STASH = '[class$="_tools"] > [data-composer-overlay][class$="_control"]'
+const CROWDED_ROW = `${ROW}:has(> ${VISIBLE_TOOLS}):has(> ${STASH}, [data-slot="conversation.input.plan"] button, > ${TRAILING} > ${ACTION_PAIR})`
 /** DSH 0.1.7's wrapper around input.right + input.model inside `_trailing`. */
 const STD_IN_ROW = `${TRAILING} > [class$="_standardControls"]`
 const STD = `${ROW} > ${STD_IN_ROW}`
@@ -87,9 +88,9 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
 @media (max-width: 767px) {
   /* --- 1. flatten the two official groups ---
      \`_tools\` and \`_trailing\` only exist to cluster controls left/right.
-     display:contents dissolves them into \`_row\`, so the six leaf controls
+     display:contents dissolves them into \`_row\`, so the leaf controls
      become siblings in one flex line and \`order\` alone drives the layout:
-     [attach · + · permission · model] …elastic gap… [context ring · send]. */
+     [attach · + · stash · permission · model] …elastic gap… [context ring · send]. */
   ${ROW}${HAS_TOOLS} {
     justify-content: flex-start !important;
     gap: 5px !important;
@@ -115,7 +116,8 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   ${ROW} [data-mobile-nav="attach"] {
     order: 1 !important;
   }
-  ${ROW} > [class$="_tools"] > [class$="_add"] {
+  ${ROW} > [class$="_tools"] > [class$="_add"],
+  ${ROW} > ${STASH} {
     order: 2 !important;
   }
   /* DSH ≤ 0.1.5 still renders that second _add button (the standalone
