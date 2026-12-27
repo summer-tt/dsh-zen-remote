@@ -277,6 +277,8 @@ export interface RelayHandlerOptions {
   /** Whether the current SessionController enforces an exact turn on prompt admission. */
   supportsExpectedPromptTurn?: () => boolean
   supportsSharedDrafts?: () => boolean
+  /** Core must filter by the original Session before pagination, counting or mutation. */
+  getDraftStashService?: () => object | undefined
   /** Whether the current SessionController implements the advanced queue RPC. */
   supportsQueueActions?: () => boolean
   /** Advertise only when the current JobController provides the batch stream. */
@@ -1254,6 +1256,12 @@ interface EventsSubscription {
  */
 export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
   const { secret, store, gateway, serverInfo } = options
+  function stashService() {
+    const service = options.getDraftStashService?.() as {
+      draftStashAuthorized?(request: Record<string, unknown>, signal: AbortSignal, allows: (id: string) => boolean): Promise<unknown>
+    } | undefined
+    return typeof service?.draftStashAuthorized === 'function' ? service : undefined
+  }
   const sessionHostDirectory = options.sessionHostDirectory === undefined
     ? undefined
     : createSessionHostDirectoryTarget({
@@ -1745,6 +1753,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         ...(options.supportsWorkspaceAdd?.() === true ? { supportsWorkspaceAdd: true } : {}),
         ...(options.supportsJobListMany?.() === true ? { supportsJobListMany: true } : {}),
         ...(options.supportsSharedDrafts?.() === true ? { sharedDraftsVersion: 1 } : {}),
+        ...(stashService() ? { draftStashVersion: 1 } : {}),
         ...(verifiedHistory ? { supportsVerifiedHistoryWindow: true } : {}),
         ...(ordinaryDevice && options.supportsExpectedPromptTurn?.() === true ? { supportsExpectedPromptTurn: true } : {}),
         ...(ordinaryDevice && verifiedHistory && options.supportsQueueActions?.() === true ? { queueActionsVersion: 2 } : {}),
@@ -2000,8 +2009,10 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       let unsharedDuringCreation: Set<string> | undefined
       const allocate = namespace === 'session' && method === 'allocateBlank'
       const draftList = decision.filter === 'draft-list'
+      const stash = namespace === 'session' && method === 'draftStash'
+      let invokeStash: (() => Promise<unknown>) | undefined
       const draftPrompt = isPrompt && promptRequest?.draftVersion !== undefined
-      const draftOperation = allocate || draftList || draftPrompt || (namespace === 'session' &&
+      const draftOperation = stash || allocate || draftList || draftPrompt || (namespace === 'session' &&
         (method === 'readDraft' || method === 'writeDraft' || method === 'draftBlob'))
       let stopDraftWatch: (() => void) | undefined
       let authorizeDraft: (() => string | undefined) | undefined
@@ -2047,7 +2058,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           const initialEpoch = shareEpoch
           const lost = new Set<string>()
           if (draftPrompt) for (const id of referencedSessionIds(namespace, hostMethod, args)) draftReferences.add(id)
-          if (method === 'writeDraft' && typeof request.document === 'string') {
+          if ((method === 'writeDraft' || stash) && typeof request.document === 'string') {
             mapDraftReferences(request.document, id => { draftReferences.add(id); return id })
             if ([...draftReferences].some(id => !isAccessible(id))) {
               responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
@@ -2058,15 +2069,41 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           stopDraftWatch = store.subscribe(event => {
             if (event.type !== 'unshared') return
             if (allocate) lost.add(event.sessionId)
-            if ((draftSession && !isAccessible(draftSession)) || [...draftReferences].some(id => !isAccessible(id))) hangUp.abort()
+            if (stash || (draftSession && !isAccessible(draftSession)) || [...draftReferences].some(id => !isAccessible(id))) hangUp.abort()
           })
           authorizeDraft = () => {
             if (serverClosedReason !== null || authenticatedRelaySession(req) !== mux) return 'server-restart'
-            if (hangUp.signal.aborted || (draftList && initialEpoch !== shareEpoch) || [...draftReferences].some(id => !isAccessible(id)) ||
+            if (hangUp.signal.aborted || ((draftList || stash) && initialEpoch !== shareEpoch) || [...draftReferences].some(id => !isAccessible(id)) ||
                 (draftSession && (lost.has(draftSession) || !isAccessible(draftSession)))) return 'not-shared'
             return undefined
           }
-          if (allocate || draftList) {
+          if (stash) {
+            const service = stashService()
+            if (!service) {
+              responseJson(res, 501, { ok: false, error: { code: 'remote-unsupported' } })
+              return
+            }
+            const { action, workspaceId, sessionId, requestId, preset } = request
+            const target = action === 'stash' || action === 'restore' || action === 'check' || action === 'upload'
+            if (typeof action !== 'string' || (!target && !['list', 'read', 'blob', 'claim', 'finish', 'release', 'delete', 'rename'].includes(action)) ||
+                (target ? typeof sessionId !== 'string' || sessionId.startsWith('zr~') : sessionId !== undefined) ||
+                typeof workspaceId !== 'string' || /^(zr~|#\d+~)/u.test(workspaceId) ||
+                (preset !== undefined && (typeof preset !== 'string' || preset.startsWith('zr~'))) ||
+                (requestId !== undefined && (typeof requestId !== 'string' || !requestId || requestId.length > 128))) {
+              responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
+              return
+            }
+            if (requestId !== undefined) request.requestId = 'zen-' + createHash('sha256').update(JSON.stringify([device, requestId])).digest('hex')
+            const authorized = authorizeDraft
+            const allows = (id: string) => !authorized() && store.isShared(id)
+            if (!await hasWorkspace(item => item.workspaceId === workspaceId && (sessionId === undefined ||
+                (Array.isArray(item.sessionIds) && item.sessionIds.includes(sessionId))), hangUp.signal) ||
+                authorized() || (typeof sessionId === 'string' && !allows(sessionId)) || service !== stashService()) {
+              responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+              return
+            }
+            invokeStash = () => service.draftStashAuthorized!(request, hangUp.signal, allows)
+          } else if (allocate || draftList) {
             const { workspaceId, openRequestId, agentPreset } = request
             const allowed = allocate ? ['workspaceId', 'openRequestId', 'agentPreset'] : ['workspaceId']
             if (Object.keys(request).some(key => !allowed.includes(key)) || typeof workspaceId !== 'string' ||
@@ -2445,7 +2482,11 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           }
         }
         let value: unknown
-        if ((namespace === 'models' && method === 'catalog') || (namespace === 'session' && invocation.method === 'modelCatalog')) {
+        if (stash) {
+          // Never route this method through an unfiltered gateway invocation, even on an older Core.
+          if (!invokeStash) throw new Error('Missing Stash authorization')
+          value = await invokeStash()
+        } else if ((namespace === 'models' && method === 'catalog') || (namespace === 'session' && invocation.method === 'modelCatalog')) {
           const alt = namespace === 'models' ? { namespace: 'session', method: 'modelCatalog' } : { namespace: 'models', method: 'catalog' }
           try {
             value = await gateway.invoke(invocation)
@@ -2508,6 +2549,15 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             return
           }
           draftSession = id
+        } else if (stash) {
+          if (!isPlainObject(value) || (value.draft !== undefined && (!draftSession || !isPlainObject(value.draft) ||
+              value.draft.sessionId !== draftSession || typeof value.draft.document !== 'string'))) {
+            responseJson(res, 502, { ok: false, error: { code: 'bad-response' } })
+            return
+          }
+          for (const document of [value.document, isPlainObject(value.draft) ? value.draft.document : undefined]) {
+            if (typeof document === 'string') mapDraftReferences(document, id => { draftReferences.add(id); return id })
+          }
         } else if (draftList) {
           const items = isPlainObject(value) && Array.isArray(value.items) ? value.items : []
           value = { items: items.filter(row => isPlainObject(row) && typeof row.sessionId === 'string' && isAccessible(row.sessionId)) }

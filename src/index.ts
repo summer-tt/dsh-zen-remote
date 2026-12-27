@@ -1940,6 +1940,10 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             return ['allocateBlank', 'readDraft', 'writeDraft', 'listDrafts', 'draftBlob', 'followDraft']
               .every(name => typeof controller?.[name] === 'function')
           },
+          getDraftStashService() {
+            const proxy = relayCtx.reflect.get('sessionController') as Record<PropertyKey, unknown> | undefined
+            return proxy?.[symbols.original] as object | undefined
+          },
           supportsQueueActions() {
             const proxy = relayCtx.reflect.get('sessionController') as Record<PropertyKey, unknown> | undefined
             const controller = proxy?.[symbols.original] as { queueActionsVersion?: unknown } | undefined

@@ -202,6 +202,7 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'session/create': ['request.workspaceId'],
   'session/allocateBlank': ['request.workspaceId'],
   'session/listDrafts': ['request.workspaceId'],
+  'session/draftStash': ['request.workspaceId'],
   'session/readDraft': ['request.sessionId'],
   'session/writeDraft': ['request.sessionId'],
   'session/draftBlob': ['request.sessionId'],
@@ -374,6 +375,7 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
 }
 
 export const OPTIONAL_CLIENT_METHOD_FIELDS: Partial<Record<string, readonly SessionField[]>> = {
+  'session/draftStash': ['request.sessionId'],
   'subagents/prompt': ['request.parentSessionId'],
   'workspace/insertSessionBefore': ['request.beforeSessionId'],
 }
@@ -1482,6 +1484,11 @@ export function rewriteFrame(endpoint: string, frame: unknown, serverId: string,
 export function rewriteResult(endpoint: string, value: unknown, serverId: string, remoteDefault?: unknown): unknown {
   const virtualize = (id: string): string => toVirtual(serverId, id)
   if (endpoint === 'session/allocateBlank') return rewriteResult('session/create', value, serverId)
+  if (endpoint === 'session/draftStash' && isPlainObject(value)) {
+    return { ...value,
+      ...(value.draft === undefined ? {} : { draft: rewriteResult('session/readDraft', value.draft, serverId) }),
+      ...(typeof value.document === 'string' ? { document: mapDraftReferences(value.document, virtualize) } : {}) }
+  }
   if (endpoint === 'session/listDrafts' && isPlainObject(value) && Array.isArray(value.items)) {
     return { items: value.items.map(row => rewriteResult('session/readDraft', row, serverId)) }
   }
@@ -6031,20 +6038,32 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         signal = signal ? AbortSignal.any([draftRoute, signal]) : draftRoute
         signal.throwIfAborted()
         clone = { request: { workspaceId, ...(agentPreset === undefined ? {} : { agentPreset }) } }
-      } else if (endpoint === 'session/allocateBlank' || endpoint === 'session/listDrafts' || endpoint === 'session/readDraft' ||
+      } else if (endpoint === 'session/draftStash' || endpoint === 'session/allocateBlank' || endpoint === 'session/listDrafts' || endpoint === 'session/readDraft' ||
           endpoint === 'session/writeDraft' || endpoint === 'session/draftBlob' || promptRequest?.draftVersion !== undefined) {
         if (client.handshakeInfo?.sharedDraftsVersion !== 1 || !isPlainObject(clone) || !isPlainObject(clone.request)) {
           return failEnvelope(endpoint, 'remote-unsupported', copy().unsupported)
         }
         const request = clone.request
         const observation = request.hostObservation
+        if (endpoint === 'session/draftStash') {
+          if (client.handshakeInfo.draftStashVersion !== 1) return failEnvelope(endpoint, 'remote-unsupported', copy().unsupported)
+          // The Workspace alone determines the route. A native id in either slot must never piggyback on the other.
+          if (!isPlainObject(args) || !isPlainObject(args.request) || typeof request.workspaceId !== 'string' ||
+            args.request.workspaceId !== virtualWorkspaceId(serverId, request.workspaceId, generation?.workspaceEpochs.get(serverId)) ||
+            (request.sessionId !== undefined && fromVirtual(args.request.sessionId)?.serverId !== serverId)) {
+            return failEnvelope(endpoint, 'remote-mismatch', copy().mismatch)
+          }
+          const preset = fromVirtual(request.preset)
+          if (preset && preset.serverId !== serverId) return failEnvelope(endpoint, 'remote-mismatch', copy().mismatch)
+          if (preset) request.preset = preset.id
+        }
         if (endpoint === 'session/allocateBlank' && options.sessionHostDirectory && typeof observation !== 'string') {
           return failEnvelope(endpoint, 'host-observation-changed', copy().mismatch)
         }
         draftRoute = options.sessionHostDirectory?.draftRoute(serverId, client, observation)
         if (draftRoute) signal = signal ? AbortSignal.any([draftRoute, signal]) : draftRoute
         delete request.hostObservation
-        if (endpoint === 'session/writeDraft' && typeof request.document === 'string') {
+        if ((endpoint === 'session/writeDraft' || endpoint === 'session/draftStash') && typeof request.document === 'string') {
           request.document = mapDraftReferences(request.document, id => {
             const parts = fromVirtual(id)
             if (parts?.serverId !== serverId) throw new RelayError('remote-unsupported', copy().referenceNotOnServer)
