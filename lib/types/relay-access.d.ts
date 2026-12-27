@@ -42,6 +42,8 @@ export type StreamDecision = {
     allow: false;
     reason: InvokeDenyReason;
 };
+/** Only Core can derive the preference scope from the shared session. A partial model key must never reset the whole scope. */
+export declare function validPreferenceRequest(method: 'modelPreferences' | 'resetModelPreferences', request: Record<string, unknown>): boolean;
 /**
  * Decide one relayed invoke against the per-method allowlist:
  *

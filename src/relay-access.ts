@@ -88,6 +88,8 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'session/rename': { fields: ['request.sessionId'] },
   'session/selectModel': { fields: ['request.sessionId'] },
   'session/selectSessionModel': { fields: ['request.sessionId'] },
+  'session/modelPreferences': { fields: ['request.sessionId'] },
+  'session/resetModelPreferences': { fields: ['request.sessionId'] },
   'session/updateQueue': { fields: ['request.sessionId'] },
   // Distinct relay methods keep version-2 requests away from older relays.
   'session/updateQueueCompatible': { fields: ['request.sessionId'] },
@@ -368,6 +370,15 @@ export type StreamDecision =
  * "the field does not locate a session" (an empty id is garbage, not one). */
 function ownedId(value: unknown): string | undefined {
   return typeof value === 'string' && value !== '' ? value : undefined
+}
+
+/** Only Core can derive the preference scope from the shared session. A partial model key must never reset the whole scope. */
+export function validPreferenceRequest(method: 'modelPreferences' | 'resetModelPreferences', request: Record<string, unknown>): boolean {
+  const native = (id: unknown) => typeof id === 'string' && id.trim() === id && id !== '' && !id.startsWith(VIRTUAL_ID_PREFIX)
+  if (!native(request.sessionId)) return false
+  const keys = Object.keys(request)
+  if (keys.length === 1) return true
+  return method === 'resetModelPreferences' && keys.length === 3 && native(request.provider) && native(request.model)
 }
 
 /**

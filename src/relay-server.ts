@@ -70,7 +70,7 @@ import { DRAFT_MODEL_CONTROLS_METHOD, parseDraftControlsAddress, type DraftContr
 import type { ShareStore } from './share-store.js'
 import { createDeferredRewindTracker, withDeferredFork, type DeferredRewindTracker } from './share-ops.js'
 import { ensureServerIdMigrated, readStateFile, STATE_FILE_NAME, writeStateFile } from './state-store.js'
-import { decideHttpRoute, decideInvoke, decideStream, decideUploadQuery, parseEventResultBody } from './relay-access.js'
+import { decideHttpRoute, decideInvoke, decideStream, decideUploadQuery, parseEventResultBody, validPreferenceRequest } from './relay-access.js'
 import { filterJobBatchFrame } from './job-batch.js'
 import { ColdListTitles } from './cold-list-titles.js'
 import { StreamAdmission, type StreamRefusal } from './stream-admission.js'
@@ -1416,20 +1416,22 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
     }
   }
 
-  const workspaceExists = async (workspaceId: string, signal: AbortSignal): Promise<boolean> => {
+  const hasWorkspace = async (matches: (item: Record<string, unknown>) => boolean, signal: AbortSignal): Promise<boolean> => {
     try {
       const iterable = await gateway.stream(withPeer({ namespace: 'workspace', method: 'follow', args: {}, signal }, options.getPeer))
       for await (const frame of iterable) {
         if (!isPlainObject(frame) || frame.type !== 'baseline') return false
         const value = isPlainObject(frame.value) ? frame.value : undefined
         const items = value !== undefined && Array.isArray(value.items) ? value.items : []
-        return items.some((item) => isPlainObject(item) && item.workspaceId === workspaceId)
+        return items.some((item) => isPlainObject(item) && matches(item))
       }
       return false
     } catch {
       return false
     }
   }
+
+  const workspaceExists = (workspaceId: string, signal: AbortSignal) => hasWorkspace(item => item.workspaceId === workspaceId, signal)
 
   const handleSessionHostDirectoryInvoke = async (
     req: IncomingMessage,
@@ -2005,7 +2007,28 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       let authorizeDraft: (() => string | undefined) | undefined
       let draftSession: string | undefined
       const draftReferences = new Set<string>()
+      let preferencesAuthorized: (() => boolean) | undefined
       try {
+        if (namespace === 'session' && (method === 'modelPreferences' || method === 'resetModelPreferences')) {
+          if (!isPlainObject(args) || Object.keys(args).length !== 1 || !isPlainObject(args.request) ||
+              !validPreferenceRequest(method, args.request) || typeof args.request.sessionId !== 'string') {
+            responseJson(res, 400, { ok: false, error: { code: 'bad-request' } })
+            return
+          }
+          const sessionId = args.request.sessionId
+          const mux = authenticatedRelaySession(req)
+          const epoch = shareEpoch
+          // Paired devices may create in any listed workspace. Require a direct share
+          // and a current member of such a workspace before accessing its preferences.
+          preferencesAuthorized = () => !!device && (!device.startsWith('peer:') || mux !== undefined) &&
+            authenticatedRelaySession(req) === mux && !hangUp.signal.aborted && serverClosedReason === null &&
+            shareEpoch === epoch && store.isShared(sessionId)
+          if (!preferencesAuthorized() || !await hasWorkspace(item => typeof item.workspaceId === 'string' && item.workspaceId !== '' &&
+              Array.isArray(item.sessionIds) && item.sessionIds.includes(sessionId), hangUp.signal) || !preferencesAuthorized()) {
+            responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+            return
+          }
+        }
         if (draftOperation) {
           const mux = authenticatedRelaySession(req)
           if (!device || (device.startsWith('peer:') && mux === undefined)) {
@@ -2369,6 +2392,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             ...(isPlainObject(request) && typeof request.agentPreset === 'string'
               ? { agentPreset: request.agentPreset }
               : {}),
+            ...(isPlainObject(request) && request.useModelPreferences === true ? { useModelPreferences: true } : {}),
           }
         }
         if (advancedQueue || queueEditDelivery) {
@@ -2461,6 +2485,10 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             hangUp.signal.throwIfAborted()
             value = await gateway.invoke(invocation)
           }
+        }
+        if (preferencesAuthorized && !preferencesAuthorized()) {
+          responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+          return
         }
         if (readAttestedPage !== undefined && value === undefined) {
           const code = authorizeHistoryPage?.() ?? 'history-version-unavailable'

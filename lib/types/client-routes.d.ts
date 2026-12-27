@@ -196,6 +196,14 @@ export type SessionHostOperation = ({
     provider: string;
     model: string;
     reasoningEffort?: string;
+} | {
+    operation: 'modelPreferences' | 'resetModelPreferences';
+    sessionId: string;
+} | {
+    operation: 'resetModelPreferences';
+    sessionId: string;
+    provider: string;
+    model: string;
 };
 /**
  * Build the client route handler for one plugin row. The returned handler

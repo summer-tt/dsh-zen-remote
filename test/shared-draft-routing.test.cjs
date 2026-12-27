@@ -155,6 +155,14 @@ test('shared draft source requires a current Host observation and rejects a late
   assert.equal(gateway.rpcCalls.length, 0)
 })
 
+test('native session creation forwards the preference opt-in and removes caller session IDs', async t => {
+  const { gateway, relay, rpc } = setup(t)
+  relay.invokeValue = { sessionId: LOCAL_ID }
+  assert.equal((await rpc('create', { workspaceId, sessionId: 'drop', useModelPreferences: true })).ok, true)
+  assert.deepEqual(relay.invokes[0].args, { request: { workspaceId: 'work', useModelPreferences: true } })
+  assert.deepEqual(gateway.rpcCalls, [])
+})
+
 test('shared draft source allocates against exactly one Host and virtualizes the returned Session and preset', async t => {
   const { gateway, relay, rpc } = setup(t)
   relay.invokeValue = { sessionId: LOCAL_ID, agentPreset: 'coder', replayed: false }

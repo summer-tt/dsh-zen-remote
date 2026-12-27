@@ -990,6 +990,7 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
     'session/rename',
     'session/selectModel',
     'session/selectSessionModel',
+    'session/resetModelPreferences',
     'session/updateQueue',
     'session/updateQueueAdvanced',
     'session/create',

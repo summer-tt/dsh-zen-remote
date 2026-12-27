@@ -33,7 +33,7 @@ import { CONVERSATION_SEARCH_NAMESPACE, parseConversationSearchRequest, resolveS
 import { createHash } from 'node:crypto'
 import { compareBridges, isT3FavoritesBridge, parseFavoriteUpdate, T3_FAVORITES_PATH, T3_FAVORITES_PLUGIN, T3_FAVORITES_SET_PATH } from './plugin-bridge.js'
 import type { BridgeRegistry, BridgeStatus, FavoriteUpdate } from './plugin-bridge.js'
-import { RELAY_HTTP_ROUTES } from './relay-access.js'
+import { RELAY_HTTP_ROUTES, validPreferenceRequest } from './relay-access.js'
 import { relayCredentialsDigest, RelayError } from './relay-client.js'
 import type { RelayClient, RelayHttpResult } from './relay-client.js'
 import { MAX_PAIRED_SERVERS } from './relay-pool.js'
@@ -402,6 +402,8 @@ export type SessionHostOperation =
   | WorkspaceHostOperation
   | ({ operation: 'setFavorite' } & SessionHostLocator & FavoriteUpdate)
   | { operation: 'selectModel' | 'selectSessionModel'; sessionId: string; provider: string; model: string; reasoningEffort?: string }
+  | { operation: 'modelPreferences' | 'resetModelPreferences'; sessionId: string }
+  | { operation: 'resetModelPreferences'; sessionId: string; provider: string; model: string }
 
 function invokeWorkspaceHost(
   relay: RelayClient,
@@ -498,7 +500,8 @@ async function invokeSessionHost(
   const { operation, hostId, sessionId, ...input } = body
   const workspaceOperation = operation === 'listDirectories' || operation === 'createDirectory' || operation === 'createWorkspace'
   const selecting = operation === 'selectModel' || operation === 'selectSessionModel'
-  const modelOperation = operation === 'modelCatalog' || selecting || operation === 'getFavorites' || operation === 'setFavorite'
+  const preferences = operation === 'modelPreferences' || operation === 'resetModelPreferences'
+  const modelOperation = operation === 'modelCatalog' || selecting || preferences || operation === 'getFavorites' || operation === 'setFavorite'
   if (!workspaceOperation && operation !== 'workspaces' && operation !== 'agentPresets' && !modelOperation) {
     throw new ClientRouteError(400, 'bad-operation', 'Unknown session Host operation')
   }
@@ -509,8 +512,8 @@ async function invokeSessionHost(
   if ((workspaceOperation || operation === 'workspaces' || operation === 'agentPresets') && sessionId !== undefined) {
     throw new ClientRouteError(400, 'bad-request', 'This operation requires a Host ID')
   }
-  if ((hostId !== undefined && parts !== undefined) || (selecting && parts === undefined)) {
-    throw new ClientRouteError(400, 'bad-request', 'Specify exactly one target locator. Model selection requires sessionId')
+  if ((hostId !== undefined && parts !== undefined) || ((selecting || preferences) && parts === undefined)) {
+    throw new ClientRouteError(400, 'bad-request', 'Specify exactly one target locator. Model selection and preferences require sessionId')
   }
   const serverId = parts?.serverId ?? hostId
   if (serverId === 'local') throw new ClientRouteError(400, 'local-host', 'Use the local DSH or T3 route for this Host')
@@ -525,6 +528,11 @@ async function invokeSessionHost(
     : serverId
   const relay = requireSessionHostRelay(pool, routeId)
   if (workspaceOperation) return invokeWorkspaceHost(relay, operation, input, signal)
+  if (preferences) {
+    const request = { sessionId: parts?.id, ...input }
+    if (!validPreferenceRequest(operation, request)) throw new ClientRouteError(400, 'bad-request', 'Invalid model preference request')
+    return relay.invoke('session', operation, { request }, signal)
+  }
   if (selecting) {
     const { provider, model, reasoningEffort, ...extra } = input
     if (Object.keys(extra).length !== 0 || typeof provider !== 'string' || provider.trim() === '' || fromVirtual(provider) !== undefined ||

@@ -2669,6 +2669,32 @@ test('remote compact uses the paired Host, the original id and explicit capabili
   assert.equal(code(await call(input)), 'remote-connecting')
 })
 
+test('session-host sends preferences to one remote Core with native IDs and no fallback', async t => {
+  const calls = []
+  const selection = { provider: 'magpie', model: 'a', reasoningEffort: 'high', contextWindow: 500000, speed: 'fast' }
+  const value = { selection, models: [{ ...selection, source: 'history' }] }
+  const entry = makeEntry('prefs', 'abcd1234', gwUrl, 'A', { invoke: async (namespace, method, args) => {
+    calls.push({ namespace, method, args })
+    if (args.request.sessionId === 'old') throw new RelayError('forbidden-method', '', 403)
+    return value
+  } })
+  const { server, port } = await startClientServer(makeRow(), { pool: fakePool([entry]) })
+  t.after(() => closeServer(server))
+  const call = async body => JSON.parse((await request(port, { method: 'POST', path: routes.CLIENT_SESSION_HOST_ROUTE, headers: sameOrigin(port), body })).body)
+  const sessionId = toVirtual('abcd1234', 'shared')
+  const route = { provider: 'magpie', model: 'a' }
+  for (const [operation, input] of [['modelPreferences', {}], ['resetModelPreferences', route], ['resetModelPreferences', {}]]) {
+    assert.deepEqual(await call({ sessionId, operation, ...input }), { ok: true, value })
+    assert.deepEqual(calls.at(-1), { namespace: 'session', method: operation, args: { request: { sessionId: 'shared', ...input } } })
+  }
+  for (const changes of [{ sessionId: undefined, hostId: 'abcd1234' }, { hostId: 'abcd1234' }, { provider: 'magpie' },
+    { ...route, provider: toVirtual('abcd1234', 'magpie') }, { workspaceId: 'other' }, { operation: 'modelPreferences', ...route }]) {
+    assert.equal((await call({ sessionId, operation: 'resetModelPreferences', ...changes })).error.code, 'bad-request')
+  }
+  assert.equal((await call({ sessionId: toVirtual('abcd1234', 'old'), operation: 'modelPreferences' })).error.code, 'forbidden-method')
+  assert.equal(calls.length, 4)
+})
+
 test('session-host scopes reads and original-provider model selection to one paired Host', async (t) => {
   const catalog = (model) => ({
     default: { provider: 'magpie', model },

@@ -1270,13 +1270,12 @@ test('T31-fix create: the forwarded request is a WHITELIST — unknown fields ne
   const server = await startServer(parts.handler)
   try {
     // Unknown/forbidden fields (env, permissionMode, cwd, a caller-chosen
-    // sessionId) ride in like any hostile padding — the rebuild leaves only
-    // the two fields DSH's create understands, agentPreset among them when
-    // it is a string.
+    // sessionId) are dropped. The preference opt-in must be literal true.
     const args = {
       request: {
         workspaceId: 'W-1',
         agentPreset: 'coder',
+        useModelPreferences: true,
         cwd: '/client/side/path',
         sessionId: 'session-attacker',
         env: { SECRET: 'leak' },
@@ -1286,8 +1285,8 @@ test('T31-fix create: the forwarded request is a WHITELIST — unknown fields ne
     const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'create', args }, AUTH))
     assert.equal(res.status, 200)
     assert.equal(parts.calls.length, 1)
-    assert.deepEqual(parts.calls[0].args, { request: { workspaceId: 'W-1', agentPreset: 'coder' } })
-    const odd = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'create', args: { request: { workspaceId: 'W-1', agentPreset: 42, env: 'x' } } }, AUTH))
+    assert.deepEqual(parts.calls[0].args, { request: { workspaceId: 'W-1', agentPreset: 'coder', useModelPreferences: true } })
+    const odd = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'create', args: { request: { workspaceId: 'W-1', agentPreset: 42, env: 'x', useModelPreferences: 'true' } } }, AUTH))
     assert.equal(odd.status, 200)
     assert.deepEqual(parts.calls[1].args, { request: { workspaceId: 'W-1' } })
   } finally { await server.stop() }
@@ -3381,6 +3380,56 @@ test('alpha.4 environmentOption/*: defaults closed (forbidden-method), honors li
     await server.stop()
   }
 })
+test('preferences require direct sharing, workspace membership and exact native model keys', async t => {
+  const sessionId = 'member'
+  const row = WORKSPACE('W-1', '/project')
+  const route = { provider: 'magpie', model: 'm' }
+  const value = { selection: route, models: [{ ...route, source: 'default' }] }
+  const { handler, calls, store } = makeParts('preferences', { stream: workspaceStream([row]), value })
+  const server = await startServer(handler)
+  t.after(() => server.stop())
+  const invoke = (method, input = {}, auth = AUTH) => server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', {
+    namespace: 'session', method, args: { request: { sessionId, ...input } },
+  }, auth))
+  for (const method of ['modelPreferences', 'resetModelPreferences']) {
+    assert.equal((await invoke(method)).status, 403)
+    store.share(sessionId)
+    assert.equal((await invoke(method)).status, 403)
+    row.sessionIds.push(sessionId)
+    assert.equal((await invoke(method, {}, { ...AUTH, 'x-zen-remote-device': 'peer:abcd1234' })).status, 403)
+    for (const extra of [{ workspaceId: 'foreign' }, { agentPreset: 'other' }, { model: 'm' }, { provider: 'p' },
+      { provider: 'zr~abcd1234~p', model: 'm' }, { ...route, speed: 'fast' }]) assert.equal((await invoke(method, extra)).status, 400)
+    if (method === 'modelPreferences') assert.equal((await invoke(method, route)).status, 400)
+    assert.deepEqual(await (await invoke(method)).json(), { ok: true, value })
+    if (method === 'resetModelPreferences') assert.deepEqual(await (await invoke(method, route)).json(), { ok: true, value })
+    row.sessionIds.pop()
+    store.unshare(sessionId, 'server')
+  }
+  assert.deepEqual(calls.map(({ method, args }) => [method, args.request]), [
+    ['modelPreferences', { sessionId }], ['resetModelPreferences', { sessionId }], ['resetModelPreferences', { sessionId, ...route }],
+  ])
+})
+
+test('preference reads discard late results after a share is revoked and re-granted', async t => {
+  const sessionId = 'member'
+  const { handler, store } = makeParts('revoked-preferences', {
+    stream: workspaceStream([{ ...WORKSPACE('W-1', '/project'), sessionIds: [sessionId] }]),
+    invokeImpl() {
+      store.unshare(sessionId, 'server')
+      store.share(sessionId)
+      return { selection: { provider: 'p', model: 'm' }, models: [] }
+    },
+  })
+  store.share(sessionId)
+  const server = await startServer(handler)
+  t.after(() => server.stop())
+  const result = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', {
+    namespace: 'session', method: 'modelPreferences', args: { request: { sessionId } },
+  }, AUTH))
+  assert.equal(result.status, 403)
+  assert.deepEqual(await result.json(), { ok: false, error: { code: 'not-shared' } })
+})
+
 test('session-scoped raw catalog and model selection use the existing share wall', async (t) => {
   const catalog = { default: { provider: 'magpie', model: 'foo' }, groups: [], failures: ['remote diagnostics'] }
   const { handler, calls, store } = makeParts('session-host-models', { value: catalog })
