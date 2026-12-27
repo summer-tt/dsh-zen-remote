@@ -76,8 +76,15 @@ export interface SessionHostConnectBlankResult {
   readonly sessionId: string
 }
 
+export interface WorkspaceAdderProps {
+  renderTarget(open?: () => void): import('react').ReactNode
+  renderFactorySlot?: import('./new-conversation/register.ts').RenderNativeDirectoryBrowser | undefined
+  onAdded(id: string): void
+}
+
 export interface SessionHostLike {
   readonly ref: SessionHostRef
+  renderWorkspaceAdder?(props: WorkspaceAdderProps): import('react').ReactNode
   readonly draftScope?: string
   readWorkspaces(signal: AbortSignal): Promise<SessionHostDirectoryWorkspaceBaseline>
   readAgentPresets(signal: AbortSignal): Promise<SessionHostDirectoryAgentPresetRoster>
@@ -127,6 +134,7 @@ export class ZenSessionHostError extends Error {
 }
 
 export interface ZenSessionHostProviderOptions {
+  readonly renderWorkspaceAdder?: (serverId: string, signal: AbortSignal, props: WorkspaceAdderProps) => import('react').ReactNode
   readonly renderIcon?: (serverId: string) => import('react').ReactNode
   readonly fetchImpl?: FetchLike
   readonly pollMs?: number
@@ -139,6 +147,7 @@ export interface ZenSessionHostProviderHandle {
 }
 
 interface AdapterState {
+  readonly renderWorkspaceAdder: ZenSessionHostProviderOptions['renderWorkspaceAdder']
   readonly icon: SessionHostInfo['icon']
   readonly directory: SessionHostDirectoryHost
   readonly allocateBlank: ZenSessionHostProviderOptions['allocateBlank']
@@ -337,8 +346,18 @@ function createAdapter(
   const { serverId, draftScope } = state.directory
   const virtual = (id: string) => serverId ? toVirtual(serverId, id) : id
   const workspace = (id: string) => virtual(workspacePrefix(state.directory) + id)
+  const renderAdder = state.renderWorkspaceAdder
   return Object.freeze({
     ref: state.ref,
+    ...(serverId && renderAdder ? {
+      renderWorkspaceAdder: (props: WorkspaceAdderProps) => renderAdder(serverId, state.controller.signal, {
+        ...props,
+        onAdded(id) {
+          assertAdapterCurrent(state)
+          props.onAdded(workspace(id))
+        },
+      }),
+    } : {}),
     ...(draftScope ? { draftScope } : {}),
     async readWorkspaces(signal: AbortSignal) {
       const rows = await requestRead('workspaces', undefined, signal)
@@ -482,6 +501,7 @@ export function createZenSessionHostProvider(
       lastGeneration.set(entry.hostId, generation)
       const state = {
         directory: entry,
+        renderWorkspaceAdder: options.renderWorkspaceAdder,
         icon: options.renderIcon?.(entry.serverId ?? entry.hostId),
         allocateBlank: entry.connectBlank ? options.allocateBlank : undefined,
         hostId: entry.hostId,

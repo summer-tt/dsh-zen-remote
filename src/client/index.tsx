@@ -1,5 +1,5 @@
 import type { ClientContext, ConnectionLike, ConnectionStateLike, JobsLike, SessionId, WorkspaceId } from './compat/types.ts'
-import { mountNewConversation } from './new-conversation-wiring.tsx'
+import { mountNewConversation, ZenWorkspaceAdder } from './new-conversation-wiring.tsx'
 import { isDesktopShell, usesNativeDesktopUi } from './compat/desktop.ts'
 import { MobileNavToggle } from './MobileNavToggle.tsx'
 import { MobileNavOverlay } from './MobileNavOverlay.tsx'
@@ -165,6 +165,7 @@ export function apply(ctx: ClientContext): void {
   // an older Core without sessionHosts, so older compositions issue no
   // directory request; the fiber effect unregisters it on unload.
   registerZenSessionHostProvider(ctx, {
+    renderWorkspaceAdder: (hostId, signal, props) => <ZenWorkspaceAdder key={hostId} ctx={ctx} hostId={hostId} signal={signal} {...props} />,
     renderIcon: id => id !== 'local' && isSessionHostId(id)
       ? <MenuHostIcon appearance={hostAppearance} hostId={id} />
       : <HostGlyph icon="server" color="gray" size={16} />,

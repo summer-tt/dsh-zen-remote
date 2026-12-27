@@ -47,8 +47,14 @@ export interface SessionHostConnectBlankRequest {
 export interface SessionHostConnectBlankResult {
     readonly sessionId: string;
 }
+export interface WorkspaceAdderProps {
+    renderTarget(open?: () => void): import('react').ReactNode;
+    renderFactorySlot?: import('./new-conversation/register.ts').RenderNativeDirectoryBrowser | undefined;
+    onAdded(id: string): void;
+}
 export interface SessionHostLike {
     readonly ref: SessionHostRef;
+    renderWorkspaceAdder?(props: WorkspaceAdderProps): import('react').ReactNode;
     readonly draftScope?: string;
     readWorkspaces(signal: AbortSignal): Promise<SessionHostDirectoryWorkspaceBaseline>;
     readAgentPresets(signal: AbortSignal): Promise<SessionHostDirectoryAgentPresetRoster>;
@@ -83,6 +89,7 @@ export declare class ZenSessionHostError extends Error {
     constructor(code: string, message: string, cause?: unknown);
 }
 export interface ZenSessionHostProviderOptions {
+    readonly renderWorkspaceAdder?: (serverId: string, signal: AbortSignal, props: WorkspaceAdderProps) => import('react').ReactNode;
     readonly renderIcon?: (serverId: string) => import('react').ReactNode;
     readonly fetchImpl?: FetchLike;
     readonly pollMs?: number;

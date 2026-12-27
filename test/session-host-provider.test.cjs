@@ -716,6 +716,7 @@ test('shared draft provider virtualizes all directory identities and restores na
   const allocate = []
   const handle = createZenSessionHostProvider({
     fetchImpl: stub.fetchImpl, pollMs: 60_000,
+    renderWorkspaceAdder: (serverId, signal, props) => ({ serverId, signal, props }),
     allocateBlank: async request => { allocate.push(request); return 'zr~12345678~S1' },
   })
   const collected = collect(handle.provider)
@@ -727,6 +728,11 @@ test('shared draft provider virtualizes all directory identities and restores na
   await waitFor(() => collected.latest().phase === 'ready')
   const adapter = handle.provider.resolve('node-a')
   assert.equal(adapter.draftScope, 'device-a')
+  const added = []
+  const adder = adapter.renderWorkspaceAdder({ onAdded: id => added.push(id) })
+  assert.equal(adder.serverId, '12345678')
+  adder.props.onAdded('new-ws')
+  assert.deepEqual(added, ['zr~12345678~#3~new-ws'])
   const signal = new AbortController().signal
   const respond = async (pending, count, data) => {
     await waitFor(() => stub.requests.length === count)

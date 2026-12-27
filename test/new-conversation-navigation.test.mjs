@@ -83,7 +83,7 @@ test('native allocateBlank keeps authenticated Zen session targets without mount
   const fingerprint = OTHER + '1'.repeat(56)
   const hosts = [
     { hostId: 'local', displayName: 'Local', state: 'online', peerNodeId: '00000001' },
-    { hostId: HOST, displayName: 'Peer', state: 'online', peerNodeId: OTHER, peerFingerprint: fingerprint },
+    { hostId: HOST, displayName: 'Peer', state: 'online', peerNodeId: OTHER, peerFingerprint: fingerprint, supportsWorkspaceAdd: true },
   ]
   let now = Date.now()
   const { services, registrations, nativeOpen, open, dispose } = await bench(t, {
@@ -100,6 +100,9 @@ test('native allocateBlank keeps authenticated Zen session targets without mount
   assert.equal(targets.openAddress(OTHER, 'session', OTHER + '2'.repeat(56)), undefined)
   assert.equal(targets.locate('local-session', ID), `zr~${OTHER}~zen-conversation-created`)
   assert.equal(targets.hostLabel(ID), 'Peer')
+  assert.equal(targets.workspaceHost(HOST)?.displayName, 'Peer')
+  assert.equal(targets.workspaceHost(OTHER), undefined)
+  assert.equal(targets.workspaceHost('local'), undefined)
 
   let changed = false
   const unsubscribe = targets.subscribe(() => { changed = true })
@@ -107,6 +110,7 @@ test('native allocateBlank keeps authenticated Zen session targets without mount
   now += 2000 // Advance past the directory refresh throttle.
   await targets.refresh()
   assert.equal(changed, true)
+  assert.equal(targets.workspaceHost(HOST), undefined)
   assert.equal(targets.openAddress(OTHER, 'session', fingerprint), undefined)
   unsubscribe()
   dispose()
