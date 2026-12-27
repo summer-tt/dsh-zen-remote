@@ -13,6 +13,10 @@ export type SessionHostIconProps = PropsLocale<typeof NS> & {
     appearance: HostAppearanceStore;
     sessionId: string;
 };
+export declare function MenuHostIcon({ appearance, hostId }: {
+    appearance: HostAppearanceStore;
+    hostId: string;
+}): import("react").JSX.Element;
 export type SidebarSessionHostIconProps = SessionHostIconProps & PropsRuntime<'sidebar.session.row.trailing'> & {
     workspaceIdentityActive?: {
         subscribe(listener: () => void): () => void;

@@ -53,6 +53,12 @@ function useResolvedHostStyle(config: HostAppearance, hostId: string) {
   return { ...resolveHostStyle(config, hostId), icon }
 }
 
+export function MenuHostIcon({ appearance, hostId }: { appearance: HostAppearanceStore; hostId: string }) {
+  const config = useSyncExternalStore(appearance.subscribe, appearance.getSnapshot)
+  const style = useResolvedHostStyle(config, hostId)
+  return <HostGlyph {...style} size={16} />
+}
+
 function NamedHostGlyph({ hostId, config, surface, t }: {
   hostId: string
   config: HostAppearance

@@ -678,6 +678,7 @@ for (const mode of ['shared drafts', 'legacy native creation']) test(`${mode} pr
   const workspaceId = 'zr~12345678~#1~W1'
   const handle = createZenSessionHostProvider({
     fetchImpl: stub.fetchImpl, pollMs: 60_000,
+    renderIcon: id => `glyph-${id}`,
     allocateBlank: async (request, signal) => { calls.push({ request, signal }); return sessionId },
   })
   const collected = collect(handle.provider)
@@ -690,6 +691,7 @@ for (const mode of ['shared drafts', 'legacy native creation']) test(`${mode} pr
   await waitFor(() => ['ready', 'error'].includes(collected.latest().phase))
   assert.equal(collected.latest().phase, 'ready')
   assert.equal(collected.latest().hosts[0].capabilities.connectBlank, true)
+  assert.equal(collected.latest().hosts[0].icon, 'glyph-12345678')
   const adapter = handle.provider.resolve('node-a')
   assert.equal(adapter.draftScope, mode === 'shared drafts' ? 'device-a' : undefined)
   const signal = new AbortController().signal

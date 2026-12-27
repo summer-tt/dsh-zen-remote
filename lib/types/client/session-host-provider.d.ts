@@ -22,6 +22,7 @@ export interface SessionHostCapabilities {
 }
 export interface SessionHostInfo {
     readonly ref: SessionHostRef;
+    readonly icon?: import('react').ReactNode;
     readonly label: string;
     readonly phase: SessionHostDirectoryPhase;
     readonly generation: number;
@@ -82,6 +83,7 @@ export declare class ZenSessionHostError extends Error {
     constructor(code: string, message: string, cause?: unknown);
 }
 export interface ZenSessionHostProviderOptions {
+    readonly renderIcon?: (serverId: string) => import('react').ReactNode;
     readonly fetchImpl?: FetchLike;
     readonly pollMs?: number;
     readonly allocateBlank?: (request: SessionHostConnectBlankRequest & {

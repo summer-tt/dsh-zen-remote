@@ -45,6 +45,7 @@ export interface SessionHostCapabilities {
 
 export interface SessionHostInfo {
   readonly ref: SessionHostRef
+  readonly icon?: import('react').ReactNode
   readonly label: string
   readonly phase: SessionHostDirectoryPhase
   readonly generation: number
@@ -126,6 +127,7 @@ export class ZenSessionHostError extends Error {
 }
 
 export interface ZenSessionHostProviderOptions {
+  readonly renderIcon?: (serverId: string) => import('react').ReactNode
   readonly fetchImpl?: FetchLike
   readonly pollMs?: number
   readonly allocateBlank?: (request: SessionHostConnectBlankRequest & { hostObservation: string }, signal: AbortSignal) => Promise<string>
@@ -137,6 +139,7 @@ export interface ZenSessionHostProviderHandle {
 }
 
 interface AdapterState {
+  readonly icon: SessionHostInfo['icon']
   readonly directory: SessionHostDirectoryHost
   readonly allocateBlank: ZenSessionHostProviderOptions['allocateBlank']
   readonly hostId: string
@@ -380,6 +383,7 @@ function createAdapter(
 function infoOf(state: AdapterState): SessionHostInfo {
   return {
     ref: state.ref,
+    ...(state.icon === undefined ? {} : { icon: state.icon }),
     label: state.label,
     phase: state.phase,
     generation: state.generation,
@@ -478,6 +482,7 @@ export function createZenSessionHostProvider(
       lastGeneration.set(entry.hostId, generation)
       const state = {
         directory: entry,
+        icon: options.renderIcon?.(entry.serverId ?? entry.hostId),
         allocateBlank: entry.connectBlank ? options.allocateBlank : undefined,
         hostId: entry.hostId,
         generation,

@@ -41,7 +41,8 @@ import { RemoteShareMenuItem } from './RemoteShareMenu.tsx'
 import { getSharesStore } from '../client-data/shares.ts'
 import { probeClientConfigRole, registerRemoteShareUi } from './remote-share-register.ts'
 import { RemoteStatusIcon } from './RemoteStatusIcon.tsx'
-import { HostGlyph, SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover, WorkspaceHostIdentity } from './SessionHostIcon.tsx'
+import { HostGlyph, MenuHostIcon, SidebarSessionHostIcon, HeaderSessionHostIcon, SidebarSessionHostHover, WorkspaceHostIdentity } from './SessionHostIcon.tsx'
+import { isSessionHostId } from '../client-data/session-host-appearance.ts'
 import { getRemoteStatusStore } from '../client-data/remote-status.ts'
 import { registerHostAppearanceService } from './host-appearance-service.ts'
 import { RemoteComposerBanner } from './RemoteComposerBanner.tsx'
@@ -163,7 +164,11 @@ export function apply(ctx: ClientContext): void {
   // Optional Stage 2 Host Provider: the injected child fiber never mounts on
   // an older Core without sessionHosts, so older compositions issue no
   // directory request; the fiber effect unregisters it on unload.
-  registerZenSessionHostProvider(ctx)
+  registerZenSessionHostProvider(ctx, {
+    renderIcon: id => id !== 'local' && isSessionHostId(id)
+      ? <MenuHostIcon appearance={hostAppearance} hostId={id} />
+      : <HostGlyph icon="server" color="gray" size={16} />,
+  })
 
   // GW-10 网关配置引导「让手机连上来」：同样在桌面门之前注册——桌面端 App
   // 正是主服务端，wizard 恰好是它最有用的入口。部件自身三重门控：subject
