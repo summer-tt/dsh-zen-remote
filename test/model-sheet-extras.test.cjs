@@ -15,6 +15,15 @@ const getCss = async () => {
   return composerCss
 }
 
+test('Core Stash stays in the composer between commands and permission, including narrow phones', async () => {
+  const effect = read('src', 'client', 'effects', 'model-sheet-extras.ts')
+  assert.match(effect, /\[class\$="_tools"\] > \*[^'\n]*:not\(\[data-composer-overlay\]\)/)
+  const css = strip(await getCss())
+  const stash = '[class$="_tools"] > [data-composer-overlay][class$="_control"]'
+  assert.ok(css.includes(`${stash} {\n    order: 2 !important;`))
+  assert.ok(css.split('@media (max-width: 420px)')[1].includes(`:has(> ${stash},`))
+})
+
 test('4a/4b CSS contracts: opt-in hide, 26px scroller strip, fixed menu z-index 60..70, phone-only, jump-to-bottom hide', async () => {
   const composer = await getCss()
   const section = composer.slice(
