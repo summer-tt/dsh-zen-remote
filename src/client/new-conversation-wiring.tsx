@@ -1,6 +1,8 @@
 import { workspaceDisplayTitle } from '@deepseek-ai/dsh-api-workspace-controller/default-workspace'
 import { updateDraftFileReferences } from './new-conversation/completion.ts'
-import { createElement, type ComponentType } from 'react'
+import { createElement, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentType } from 'react'
+import type { WorkspaceAdderProps } from './session-host-provider.ts'
+import { NativeRemoteWorkspaceDialog } from './new-conversation/NativeRemoteWorkspaceDialog.tsx'
 import { mainSessionIdOf, type ClientContext, type SessionId } from './compat/types.ts'
 import { fromVirtual } from '../virtual-id.js'
 import { DraftTarget, draftKey, hostSelectable, hostWorkspace, nativeLocalWorkspace, type HostDirectorySnapshot, type HostId, type Source } from './new-conversation/target.ts'
@@ -141,6 +143,52 @@ const strings = () => copy(document.documentElement.lang.toLowerCase().startsWit
 
 // Core's Host registry reports changes, but only the authenticated Zen roster
 // binds a presentation route (including legacy aliases) to a peer fingerprint.
+interface WorkspaceTargets {
+  subscribe(listener: () => void): () => void
+  workspaceHost(hostId: string): HostRow | undefined
+}
+
+const noSubscription = () => () => {}
+
+export function ZenWorkspaceAdder({ ctx, hostId, signal, renderTarget, renderFactorySlot, onAdded }: WorkspaceAdderProps & {
+  ctx: ClientContext; hostId: string; signal: AbortSignal
+}) {
+  const targets = ctx.get('zenSessionTargets') as WorkspaceTargets | undefined
+  const host = useSyncExternalStore(targets?.subscribe ?? noSubscription, () => targets?.workspaceHost(hostId))
+  const available = !!host && !signal.aborted
+  const [dialog, setDialog] = useState<{ signal: AbortSignal; actions: RemoteWorkspaceActions }>()
+  const current = useRef<RemoteWorkspaceActions | undefined>(undefined)
+  useLayoutEffect(() => {
+    setDialog(undefined)
+    return () => { current.current = undefined }
+  }, [signal, available, targets])
+  const open = () => {
+    const actions = workspaceActions(hostId, () => !signal.aborted && current.current === actions && !!targets?.workspaceHost(hostId), onAdded)
+    current.current = actions
+    setDialog({ signal, actions })
+  }
+  return <>
+    {renderTarget(available ? open : undefined)}
+    {dialog?.signal === signal && available && <NativeRemoteWorkspaceDialog host={host.displayName} zh={strings().title === '新会话'}
+      renderFactorySlot={renderFactorySlot} actions={dialog.actions} available onClose={() => { current.current = undefined; setDialog(undefined) }} />}
+  </>
+}
+
+function workspaceActions(hostId: string, isCurrent: () => boolean, onAdded: (id: string, title: string) => void): RemoteWorkspaceActions {
+  const request = <T,>(operation: WorkspaceHostOperation, signal?: AbortSignal) => {
+    if (!isCurrent()) return Promise.reject(new HostRequestError('draft-changed'))
+    return call<T>(HOST, operation, signal)
+  }
+  return {
+    list: (path, signal) => request<RemoteDirectoryListing>({ operation: 'listDirectories', hostId, ...(path === undefined ? {} : { path }) }, signal),
+    createDirectory: (path, name) => request<string>({ operation: 'createDirectory', hostId, path, name }),
+    async add(path) {
+      const { workspace } = await request<{ workspace: { workspaceId: string; title: string } }>({ operation: 'createWorkspace', hostId, path })
+      if (isCurrent()) onAdded(workspace.workspaceId, workspace.title)
+    },
+  }
+}
+
 function mountSessionTargets(ctx: ClientContext, updateDraftHosts?: (rows: HostRow[] | undefined) => void) {
   const listeners = new Set<() => void>()
   let hosts: HostRow[] = []
@@ -187,6 +235,7 @@ function mountSessionTargets(ctx: ClientContext, updateDraftHosts?: (rows: HostR
   const locateSessionTarget = (hostId: HostId, sessionId: string) => peerSessionTarget(hosts, hostId, sessionId)
   ctx.effect(() => {
     const unregister = ctx.provide('zenSessionTargets', {
+      workspaceHost: (hostId: string) => hosts.find(row => row.hostId === hostId && row.state === 'online' && row.supportsWorkspaceAdd === true),
       locate: (composerId: string, sessionId: string) => locateSessionTarget(fromVirtual(composerId)?.serverId ?? 'local', sessionId),
       openAddress: (peerNodeId: string, nativeSessionId: string, peerFingerprint?: string) =>
         peerSessionOpenAddress(hosts, peerNodeId, nativeSessionId, peerFingerprint),
@@ -831,20 +880,10 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
     const navigationAtOpen = draftNavigation
     const isCurrent = () => !disposed && isOpen() && draftNavigation === navigationAtOpen &&
       target.state.getSnapshot().generation === generation && target.state.getSnapshot().hostId === hostId
-    const request = <T,>(operation: WorkspaceHostOperation, signal?: AbortSignal) => {
-      if (!isCurrent()) return Promise.reject(new HostRequestError('draft-changed'))
-      return call<T>(HOST, operation, signal)
-    }
-    return {
-      list: (path, signal) => request<RemoteDirectoryListing>({ operation: 'listDirectories', hostId, ...(path === undefined ? {} : { path }) }, signal),
-      createDirectory: (path, name) => request<string>({ operation: 'createDirectory', hostId, path, name }),
-      async add(path) {
-        const { workspace } = await request<{ workspace: { workspaceId: string; title: string } }>({ operation: 'createWorkspace', hostId, path })
-        if (!isCurrent()) return
-        addedWorkspace = { hostId, workspaceId: workspace.workspaceId, label: workspace.title }
-        selectWorkspace(workspace.workspaceId)
-      },
-    }
+    return workspaceActions(hostId, isCurrent, (workspaceId, label) => {
+      addedWorkspace = { hostId, workspaceId, label }
+      selectWorkspace(workspaceId)
+    })
   }
 
   async function openCreatedSession(
