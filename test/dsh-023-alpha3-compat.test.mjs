@@ -933,6 +933,16 @@ test('MobileHome: badge, cached chips, workspace selection and session list', as
       await mods.status.getRemoteStatusStore().refresh()
       const [localBroadcast] = renderRows({ local: row('session-local', 'Local broadcast', { updatedAt: 1 }) }, { appearance: store({}) })
       assert.equal(icon(localBroadcast.avatar).path, mods.glyphs.HOST_GLYPHS.robot)
+      assert.equal(icon(localBroadcast.avatar).color, mods.host.hostColorHex('gray'))
+
+      statusBody = { ...statusBody, localServerId: 'bbbbbbbb', localServerIcon: 'chip' }
+      await mods.status.getRemoteStatusStore().refresh()
+      const localIcon = (hosts) => icon(renderRows({ local: row('session-local', 'Local host') }, { appearance: store({ hosts }) })[0].avatar)
+      assert.equal(localIcon({}).path, mods.glyphs.HOST_GLYPHS.chip)
+      assert.equal(localIcon({}).color, icon(broadcast.avatar).color)
+      assert.equal(localIcon({ local: { icon: 'cloud' } }).color, icon(broadcast.avatar).color)
+      assert.equal(localIcon({ bbbbbbbb: { color: 'rose' } }).color, mods.host.hostColorHex('rose'))
+      assert.equal(localIcon({ local: { color: '#123456' }, bbbbbbbb: { color: 'rose' } }).color, '#123456')
 
       mockStorage.setItem(mods.cache.SESSION_LIST_CACHE_KEY, JSON.stringify({ version: 2, rows: [
         { id: 'zr~aaaaaaaa~cached', displayTitle: 'Cached remote', updatedAt: 20, workspaceIds: [], statusText: 'homeStatusDone', dot: 'done' },

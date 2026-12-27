@@ -1110,6 +1110,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     refreshGatewayDevices: () => servingGatewayDevices?.() ?? Promise.resolve(undefined),
   })
   if (servesRole(effective.values.role)) {
+    const localServerId = loadServerId(home)
     // Run before DSH's own webserver/request listener for browser QR login.
     ctx.on('webserver/request', guardRemoteConnection, { prepend: true })
     // A row that switched from client to host must not leave a stale relay
@@ -1983,7 +1984,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           // Live volatile read per request (default false).
           getAllowRemoteEnvironments: () => resolveConfig(config, readFileConfig(), process.env).values.allowRemoteEnvironments,
           serverInfo: {
-            serverId: loadServerId(home),
+            serverId: localServerId,
             // serverName is a volatile row setting ({ get() } wrapped) that
             // can change without a row restart, so it is recomputed from the
             // SAME row object apply() received at every handshake — never
@@ -2137,6 +2138,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             admit,
             getRowConfig: () => config,
             remoteStatusOnly: true,
+            localServerId,
             getLocalServerIcon,
             getServiceProbe: uploadServiceProbe(clientCtx),
             getLogSnapshot: () => ring.snapshot(),
@@ -2157,6 +2159,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         admit: noopAdmit,
         getRowConfig: () => config,
         remoteStatusOnly: true,
+        localServerId,
         getLocalServerIcon,
         getServiceProbe: uploadServiceProbe(ctx),
         getLogSnapshot: () => ring.snapshot(),
