@@ -24,6 +24,13 @@ test('Core Stash stays in the composer between commands and permission, includin
   assert.ok(css.split('@media (max-width: 420px)')[1].includes(`:has(> ${stash},`))
 })
 
+test('Hero skips the flex gap when only empty dock registrations remain', async () => {
+  const css = strip(await getCss())
+  const emptyHero = '[data-phase="hero"] [data-slot="conversation.input.dock"]:not(:has(> :not([data-slot-item]:empty)))'
+  assert.ok(css.includes(emptyHero))
+  assert.match(css.slice(css.indexOf(emptyHero)).split('}')[0], /display: none !important/)
+})
+
 test('4a/4b CSS contracts: opt-in hide, 26px scroller strip, fixed menu z-index 60..70, phone-only, jump-to-bottom hide', async () => {
   const composer = await getCss()
   const section = composer.slice(
@@ -314,6 +321,25 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
   moCallback()
   assert.equal(root.querySelector('[data-mobile-nav="composer-chips"]'), null)
   assert.equal(rightSlot.hasAttribute('data-zen-sheet-extras'), false)
+
+  // A hidden plugin anchor must stay removable by its React parent, even
+  // when a visible sibling moves to the chip strip and later hides again.
+  const anchor = new FakeNode('SPAN', { hidden: '' })
+  emptyItem.appendChild(anchor)
+  moCallback()
+  assert.equal(anchor.parentElement, emptyItem)
+  assert.equal(root.querySelector('[data-mobile-nav="composer-chips"]'), null)
+  const toggle = new FakeNode('BUTTON')
+  emptyItem.appendChild(toggle)
+  moCallback()
+  assert.equal(toggle.parentElement.getAttribute('data-mobile-nav'), 'composer-chips')
+  assert.equal(anchor.parentElement, emptyItem)
+  toggle.setAttribute('hidden', '')
+  moCallback()
+  assert.equal(toggle.parentElement, emptyItem)
+  assert.equal(root.querySelector('[data-mobile-nav="composer-chips"]'), null)
+  emptyItem.removeChild(anchor)
+  emptyItem.removeChild(toggle)
 
   // Voice activity wrappers (_activity and _activityExpanded) in _trailing must never be relocated,
   // including when active recording appends `_trailingActive` to the _trailing container class.

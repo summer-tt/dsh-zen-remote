@@ -145,7 +145,9 @@ export function installModelSheetExtras(ctx: ClientContext): void {
       for (const { node } of state.parked) {
         if (node.isConnected && !controls.includes(node)) controls.push(node)
       }
-      return controls
+      // Plugins use hidden spans as React-owned anchors. Moving one breaks
+      // parent-relative lookups and removal, and the strip forces it to 26px.
+      return controls.filter(node => !node.hasAttribute('hidden'))
     }
 
     const park = (node: Element, strip: HTMLElement, state: BarState): void => {
@@ -289,7 +291,7 @@ export function installModelSheetExtras(ctx: ClientContext): void {
     // this effect's own moves; sync is idempotent, so the extra pass is a
     // no-op.
     const observer = new MutationObserver(sync)
-    observer.observe(document.body, { childList: true, subtree: true })
+    observer.observe(document.body, { childList: true, subtree: true, attributeFilter: ['hidden'] })
     phone.addEventListener('change', sync)
     sync()
 

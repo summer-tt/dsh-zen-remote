@@ -674,6 +674,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
        is a no-op. */
     flex-shrink: 0 !important;
   }
+  [data-phase="hero"] [data-slot="conversation.input.dock"]:not(:has(> :not([data-slot-item]:empty))),
   [data-slot="conversation.input.dock"]:empty {
     display: none !important;
   }
