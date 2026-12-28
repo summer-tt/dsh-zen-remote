@@ -7583,6 +7583,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
     counters.dispatchRpc += 1
     if (endpoint === '$events/result') return forwardEventResult(payload, signal, peer)
+    // A bookmark position is stored data, not the destination of this RPC. One edit
+    // can reference multiple Hosts. Preserve the peer for Core's local owner check.
+    if (endpoint === 'bookmarks/edit') {
+      return (chainTarget.dispatchRpc as (...callArgs: unknown[]) => unknown).call(raw, endpoint, payload, signal, peer)
+    }
     // These relay methods are reached through the owner-only HTTP route, which
     // binds the chosen Host and virtualizes all three DTOs before returning them.
     if (endpoint.startsWith(`${CONVERSATION_SEARCH_NAMESPACE}/`)) {

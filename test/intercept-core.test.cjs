@@ -3067,6 +3067,45 @@ test('0.3.0-alpha.1 execHostOption/*: virtualizes handles, routes listDirectorie
   handle.uninstall()
 })
 
+test('bookmark edits keep remote anchors and mixed Host batches in the original local owner catalog', async t => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const { handle } = install(gateway, relay)
+  t.after(() => handle.uninstall())
+  const signal = new AbortController().signal
+  const peer = gateway.operatorPeer()
+  const slot = (letter, sessionId) => ({
+    key: letter === 'a' ? `a:${sessionId}` : letter, revision: 0,
+    bookmark: { letter, updatedAt: 1, position: {
+      sessionId, variant: 'main', seq: 334, turnSeq: 322, key: 'assistant:334', offset: 7, fingerprint: 'abcd1234abcd1234',
+    } },
+  })
+  const a = slot('a', VIRTUAL_ID)
+  const b = slot('B', toVirtual('abadcafe', LOCAL_ID))
+  const clear = { key: a.key, revision: 1, bookmark: null }
+  for (const changes of [[a], [a, b], [clear], [slot('a', LOCAL_ID)]]) {
+    const payload = { args: { request: { changes } } }
+    const expected = structuredClone(payload)
+    const result = await gateway.rpcBridge('bookmarks/edit', payload, signal, peer)
+    assert.equal(result.ok, true, result.error?.code)
+    const local = gateway.rpcCalls.at(-1)
+    assert.equal(local.endpoint, 'bookmarks/edit')
+    assert.equal(local.payload, payload)
+    assert.deepEqual(local.payload, expected)
+    assert.equal(local.peer, peer)
+    assert.equal(local.signal, signal)
+  }
+  const denied = { ok: false, error: { code: 'remote-access/denied' } }
+  gateway.spec.rpc = { 'bookmarks/edit': denied }
+  const delegated = { principal: { kind: 'device' } }
+  const request = { args: { request: { changes: [a] } } }
+  assert.deepEqual(await gateway.rpcBridge('bookmarks/edit', request, signal, delegated), denied)
+  assert.equal(gateway.rpcCalls.at(-1).peer, delegated)
+  assert.equal((await gateway.rpcBridge('bookmarks/other', request, signal, peer)).error.code, 'remote-unsupported')
+  assert.equal(gateway.rpcCalls.length, 5)
+  assert.deepEqual(relay.invokes, [])
+})
+
 test('bookmark validation reaches the owner of an existing remote transcript and preserves rewind status', async t => {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()
