@@ -134,6 +134,11 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
     pointer-events: none;
     background: linear-gradient(to bottom, var(--dsw-alias-bg-base), color-mix(in srgb, var(--dsw-alias-bg-base) 0%, transparent)) !important;
   }
+/* The shared tablet rule reserves 20px on the first child for the
+     drawer toggle. On phones the empty leading grid track needs no space. */
+  ${CONVERSATION_HEADER} > [data-conversation-header-leading] {
+    padding-left: 0 !important;
+  }
   /* grid-row: 1 on every item is load-bearing, not decoration (S2.1 fix for
      the "标题被挤下去" report). The three items are placed with explicit
      grid-column but arrive in DOM order crumbs(2) → headerActions(1) →
@@ -439,6 +444,7 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      default flex order 0). */
   [data-mobile-nav="header-back"] {
     order: -1;
+    flex: 0 0 44px;
     display: inline-flex;
     align-items: center;
     justify-content: center;

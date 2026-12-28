@@ -716,13 +716,8 @@ export function MobileHome({
   // is already root-scoped here (see nav-store.ts) — so it dispatches
   // GO_HOME_EVENT instead and this, the store's actual owner, applies it.
   //
-  // Both directions go through the history layer (history-nav.ts) so
-  // Android's system back gesture lands on the session→list step instead of
-  // exiting the PWA. GO_HOME_EVENT rewinds rather than setting the store: the
-  // store is only ever moved home by the layer's own close callback, so the
-  // history stack and the page stack cannot drift apart. The direct
-  // `show('home')` fallback covers a session view that was somehow entered
-  // without a layer (a restored session, a host that blocks pushState).
+  // The layer closes immediately on tap and reconciles browser history
+  // separately. Restored views may have no corresponding live layer.
   useEffect(() => {
     const onGoHome = (): void => {
       if (hasLayer(SESSION_LAYER)) popLayer(SESSION_LAYER)

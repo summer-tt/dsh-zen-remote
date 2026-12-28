@@ -14,17 +14,9 @@
  * `history.back()` from the custom gesture and was removed as "a no-op
  * against an SPA" — the no-op was the missing history entry, not `back()`.)
  *
- * Contract, and the one rule that keeps this honest: **layers close in one
- * direction only.** A surface never flips its own state to closed; it calls
- * {@link popLayer}, which rewinds history, which fires `popstate`, which runs
- * the layer's `close`. State driven from both ends drifts out of sync with
- * the history stack, and the drift shows up as a back gesture that does
- * nothing.
- *
- * Verified against the harness: DSH's own client never touches the History
- * API (`pushState`/`popstate`/`replaceState` all absent from dsh-client-
- * runtime, -ui-conversation and -ui-layout, 2026-08-20), so this is
- * uncontested ground.
+ * Each entry belongs to one live layer instance. Restored pages can still
+ * carry the previous document's depth. Never use that number to decide
+ * whether a tap should close a layer or how far to navigate.
  */
 
 export interface HistoryLayer {
@@ -32,62 +24,104 @@ export interface HistoryLayer {
   close: () => void
 }
 
-interface NavState { dshNav: number }
+interface Entry {
+  key: string
+  layer: HistoryLayer
+}
 
-let stack: HistoryLayer[] = []
+const page = Math.random().toString(36).slice(2)
+let serial = 0
 let wired = false
+const stack: Entry[] = []
+// Keep closed entries below a live dialog until the dialog also closes.
+const pushed: Entry[] = []
+let rewind: ReturnType<typeof setTimeout> | undefined
 
-function depthOf(state: unknown): number {
-  if (typeof state !== 'object' || state === null) return 0
-  const depth = (state as Partial<NavState>).dshNav
-  return typeof depth === 'number' ? depth : 0
+function keyOf(state: unknown): unknown {
+  return (state as { dshNavKey?: unknown } | null)?.dshNavKey
 }
 
-/**
- * Unwind to the depth the browser landed on, closing every layer above it.
- * A single gesture can cross more than one entry (a long swipe, or a
- * restored session), so this is a loop rather than one pop.
- */
-function onPopState(event: PopStateEvent): void {
-  const target = depthOf(event.state)
-  while (stack.length > target) {
-    const layer = stack.pop()
-    try {
-      layer?.close()
-    } catch {
-    }
-  }
-}
-
-function wire(): void {
-  if (wired) return
-  wired = true
-  window.addEventListener('popstate', onPopState)
-}
-
-export function pushLayer(layer: HistoryLayer): void {
-  wire()
-  if (stack.some((entry) => entry.id === layer.id)) return
-  stack.push(layer)
-  history.pushState({ dshNav: stack.length } satisfies NavState, '', location.href)
-}
-
-export function popLayer(id: string): void {
-  const index = stack.findIndex((entry) => entry.id === id)
+function closeEntry(entry: Entry): void {
+  const index = stack.indexOf(entry)
   if (index < 0) return
-  if (index === stack.length - 1) {
-    history.back()
-    return
-  }
-  const [layer] = stack.splice(index, 1)
+  stack.splice(index, 1)
   try {
-    layer?.close()
+    entry.layer.close()
   } catch {
   }
 }
 
+function syncHistory(): void {
+  // A new session can open before the preceding back traversal completes.
+  // Its entry must be pushed on the destination, not on the departing page.
+  if (rewind !== undefined) return
+  const top = pushed.at(-1)
+  if (top && keyOf(history.state) !== top.key) {
+    // Another router owns this entry. Do not traverse through it.
+    pushed.length = 0
+  }
+  let keep = pushed.length
+  while (keep > 0 && !stack.includes(pushed[keep - 1]!)) keep--
+  if (keep < pushed.length) {
+    const count = pushed.length - keep
+    // Some WebViews silently ignore traversal. Release the queue without
+    // retrying back (the entry could already belong to another document).
+    rewind = setTimeout(() => {
+      rewind = undefined
+      pushed.length = 0
+      syncHistory()
+    }, 1000)
+    try {
+      if (count === 1) history.back()
+      else history.go(-count)
+      return
+    } catch {
+      clearTimeout(rewind)
+      rewind = undefined
+      pushed.length = 0
+    }
+  }
+  for (const entry of stack) {
+    if (pushed.includes(entry)) continue
+    try {
+      history.pushState({ dshNavKey: entry.key }, '', location.href)
+      pushed.push(entry)
+    } catch {
+      // In-page controls still work when the browser blocks pushState.
+      return
+    }
+  }
+}
+
+function onPopState(event: PopStateEvent): void {
+  clearTimeout(rewind)
+  rewind = undefined
+  const index = pushed.findIndex(entry => entry.key === keyOf(event.state))
+  // Only close layers actually crossed. A tap has already removed its own
+  // layer, and a newly opened layer waiting to be pushed is not in this set.
+  for (const entry of pushed.splice(index + 1).reverse()) closeEntry(entry)
+  syncHistory()
+}
+
+export function pushLayer(layer: HistoryLayer): void {
+  if (!wired) {
+    window.addEventListener('popstate', onPopState)
+    wired = true
+  }
+  if (hasLayer(layer.id)) return
+  stack.push({ key: `${page}-${++serial}`, layer })
+  syncHistory()
+}
+
+export function popLayer(id: string): void {
+  const entry = stack.find(item => item.layer.id === id)
+  if (!entry) return
+  closeEntry(entry)
+  syncHistory()
+}
+
 export function hasLayer(id: string): boolean {
-  return stack.some((entry) => entry.id === id)
+  return stack.some(entry => entry.layer.id === id)
 }
 
 export function layerDepth(): number {
@@ -95,5 +129,8 @@ export function layerDepth(): number {
 }
 
 export function resetLayers(): void {
-  stack = []
+  clearTimeout(rewind)
+  rewind = undefined
+  stack.length = 0
+  pushed.length = 0
 }

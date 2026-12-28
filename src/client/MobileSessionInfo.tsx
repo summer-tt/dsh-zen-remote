@@ -325,7 +325,7 @@ export function MobileSessionInfo({
 
   if (!open) return null
 
-  // Rewind rather than flip the flag — see the one-direction rule in
+  // Let the navigation layer close the sheet once, as described in
   // history-nav.ts. Falls back to a plain close if the layer is gone (the
   // sheet was opened before this wiring existed, or pushState is unavailable).
   const close = (): void => {
