@@ -3658,8 +3658,8 @@ test('D23-5 e2e: sessionStatus/mark & sessionStatus/follow enforce share filteri
 
     remoteGate.push({ type: 'baseline', items: [sharedRec, hiddenRec] })
     assert.deepEqual(await nextFrame(), {
-      type: 'changed',
-      state: { ...sharedRec, sessionId: V('s-shared') },
+      type: 'baseline',
+      items: [localRec, { ...sharedRec, sessionId: V('s-shared') }],
     })
 
     // Live share pushes hiddenRec as changed

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { encodeServerIdZeroWidth, fromVirtual, isVirtual, toVirtual } from './virtual-id.js'
 import { isPlainObject } from './plain-object.js'
 import { compareSemver, parseSemver } from './peer/version-sync.js'
@@ -1445,10 +1446,9 @@ export interface SessionStatusMerger {
 /**
  * Merge local and remote `sessionStatus/follow` frames into a single stream
  * for ui-session-status. Each `baseline` replaces the full table, including
- * later replacements on the same connection. `changed` upserts one record. Remote baselines never
- * travel raw so local or other servers' reading state is never wiped; they fold
- * in as virtualized `changed` frames once `localSeen` is established, or emit a
- * composed `baseline` when a server shrinks or disconnects.
+ * later replacements on the same connection. `changed` upserts one record.
+ * Compose each distinct remote baseline with all other sources atomically so
+ * reconnecting does not trigger one full Client status rebuild per remote row.
  */
 export function createSessionStatusMerger(): SessionStatusMerger {
   let localSeen = false
@@ -1509,20 +1509,11 @@ export function createSessionStatusMerger(): SessionStatusMerger {
           const virtualId = toVirtual(serverId, item.sessionId)
           next.set(virtualId, { ...item, sessionId: virtualId })
         }
-        let pruned = false
-        if (prev !== undefined) {
-          for (const virtualId of prev.keys()) {
-            if (!next.has(virtualId)) {
-              pruned = true
-              break
-            }
-          }
-        }
+        // Map equality ignores row order and includes nested completion identities.
+        if (prev === undefined ? next.size === 0 : isDeepStrictEqual(prev, next)) return []
         if (next.size === 0) remoteRecords.delete(serverId)
         else remoteRecords.set(serverId, next)
-        if (!localSeen) return []
-        if (pruned) return [composedBaseline()]
-        return [...next.values()].map((state) => ({ type: 'changed', state }))
+        return localSeen ? [composedBaseline()] : []
       }
       if (frame.type === 'changed') {
         if (!isValidRecord(frame.state)) return []

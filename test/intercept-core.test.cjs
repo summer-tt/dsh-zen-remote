@@ -2483,10 +2483,11 @@ test('D23-5: sessionStatus/mark restores virtual sessionId and sessionStatus/fol
 
   await waitUntil(() => relay1.streams.length === 1 && relay2.streams.length === 1)
   relay1.streams[0].gate.push({ type: 'baseline', items: [r1Rec] })
-  assert.deepEqual(await nextFrame(), { type: 'changed', state: { ...r1Rec, sessionId: toVirtual('11111111', 's-1') } })
+  const v1 = { ...r1Rec, sessionId: toVirtual('11111111', 's-1') }
+  assert.deepEqual(await nextFrame(), { type: 'baseline', items: [lRec, v1] })
 
   relay2.streams[0].gate.push({ type: 'baseline', items: [r2Rec] })
-  assert.deepEqual(await nextFrame(), { type: 'changed', state: { ...r2Rec, sessionId: toVirtual('22222222', 's-2') } })
+  assert.deepEqual(await nextFrame(), { type: 'baseline', items: [lRec, v1, { ...r2Rec, sessionId: toVirtual('22222222', 's-2') }] })
 
   relay1.transition('unpaired')
   assert.deepEqual(await nextFrame(), {
@@ -2648,7 +2649,7 @@ test('PR78-3: mergedMultiSnapshotStream reattaches when a re-paired RelayClient 
   await waitUntil(() => relayOld.streams.length === 1)
   const rOldRec = { sessionId: 's-1', completedTurn: 1, failed: false, readTurn: 0, manualUnread: false }
   relayOld.streams[0].gate.push({ type: 'baseline', items: [rOldRec] })
-  assert.deepEqual(await nextFrame(), { type: 'changed', state: { ...rOldRec, sessionId: toVirtual('11111111', 's-1') } })
+  assert.deepEqual(await nextFrame(), { type: 'baseline', items: [{ ...rOldRec, sessionId: toVirtual('11111111', 's-1') }] })
 
   poolEntries[0] = { id: 'e2', serverId: '11111111', serverName: 'S1-new', displayName: 'S1-new', client: relayNew }
   handle.notePoolEvent()
@@ -2660,7 +2661,7 @@ test('PR78-3: mergedMultiSnapshotStream reattaches when a re-paired RelayClient 
 
   const rNewRec = { sessionId: 's-1', completedTurn: 3, failed: false, readTurn: 3, manualUnread: false }
   relayNew.streams[0].gate.push({ type: 'baseline', items: [rNewRec] })
-  assert.deepEqual(await nextFrame(), { type: 'changed', state: { ...rNewRec, sessionId: toVirtual('11111111', 's-1') } })
+  assert.deepEqual(await nextFrame(), { type: 'baseline', items: [{ ...rNewRec, sessionId: toVirtual('11111111', 's-1') }] })
 
   controller.abort()
   localGate.finish()
@@ -2744,8 +2745,8 @@ async function checkUnsupportedStream(code) {
   const activeRemote = relay.streams[relay.streams.length - 1]
   activeRemote.gate.push({ type: 'baseline', items: [upgradedRec] })
   assert.deepEqual((await iter1.next()).value, {
-    type: 'changed',
-    state: { ...upgradedRec, sessionId: toVirtual('11111111', 's-1') },
+    type: 'baseline',
+    items: [{ ...upgradedRec, sessionId: toVirtual('11111111', 's-1') }],
   })
 
   controller1.abort()
