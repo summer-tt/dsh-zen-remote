@@ -37,6 +37,7 @@ export interface DebugReportInput {
   /** The `/client/status` diagnostics body, as the status route would have
    * answered (the assembler only redacts it). */
   statusBody: Record<string, unknown>
+  streams?: Record<string, unknown>
   gatewaySummary?: Record<string, unknown>
   peerDiagnostics?: Record<string, unknown>
   hostedDiagnostics?: Record<string, unknown>
@@ -99,6 +100,7 @@ export function assembleDebugReport(input: DebugReportInput): Record<string, unk
     },
     config,
     status,
+    ...(input.streams === undefined ? {} : { streams: redactValue(input.streams, context) }),
     ...(input.gatewaySummary === undefined ? {} : { gateway: redactValue(input.gatewaySummary, context) }),
     ...(input.peerDiagnostics === undefined ? {} : { peer: redactValue(input.peerDiagnostics, context) }),
     ...(input.hostedDiagnostics === undefined ? {} : { hosted: redactValue(input.hostedDiagnostics, context) }),

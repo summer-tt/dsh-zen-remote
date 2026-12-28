@@ -289,14 +289,20 @@ test('virtual peer retries history admission when nodeId differs from relay hand
   let openAttempts = 0
   env.client.openStream = (namespace, method, ...args) => {
     openAttempts++
+    if (namespace === 'session' && method === 'follow') {
+      assert.equal('streamPressureVersion' in args[0].request, false)
+      assert.equal('streamSource' in args[0].request, false)
+    }
     if (firstAttempt && namespace === 'session' && method === 'follow') {
       firstAttempt = false
       throw new RelayError('too-many-streams', 'busy', 429)
     }
     return openStream(namespace, method, ...args)
   }
-  const stream = await browser.follow({ verifiedHistoryWindow: true, historyRouteEpoch: route.routeEpoch })
+  const stream = await browser.follow({ verifiedHistoryWindow: true, historyRouteEpoch: route.routeEpoch,
+    streamPressureVersion: 1, streamSource: 'pendingHero' })
   const iterator = stream[Symbol.asyncIterator]()
+  assert.deepEqual(await iterator.next(), { value: { type: 'stream-pressure' }, done: false })
   const opening = iterator.next()
   await waitFor(() => clock.pending === 1)
   assert.equal(openAttempts, 1)
@@ -308,6 +314,27 @@ test('virtual peer retries history admission when nodeId differs from relay hand
   assert.equal(openAttempts, 2)
   assert.equal(env.reads.filter(read => read.method === 'follow').length, 1)
   await iterator.return()
+})
+
+test('verified history returns a localized busy message after bounded retries', async t => {
+  const clock = fakeClock()
+  const env = await peerHistory(t, { clock })
+  const browser = await env.openBrowser()
+  const route = await browser.next()
+  const open = env.client.openStream.bind(env.client)
+  env.client.openStream = (namespace, method, ...args) => {
+    if (namespace === 'session' && method === 'follow') throw new RelayError('too-many-streams', 'private', 429)
+    return open(namespace, method, ...args)
+  }
+  const stream = await browser.follow({ verifiedHistoryWindow: true, historyRouteEpoch: route.routeEpoch })
+  const failed = assert.rejects(stream[Symbol.asyncIterator]().next(), {
+    code: 'too-many-streams', message: '远端订阅已满，请稍后重试', isDSHRemoteError: true,
+  })
+  for (const delay of [250, 500, 1000]) {
+    await waitFor(() => clock.pending === 1)
+    clock.advance(delay)
+  }
+  await failed
 })
 
 async function desktopReader(env) {

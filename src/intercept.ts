@@ -550,6 +550,7 @@ export type InterceptLang = MergerLang
 const INTERCEPT_COPY = {
   zh: {
     writeOffline: '服务端离线，远程会话暂时只读',
+    streamBusy: '远端订阅已满，请稍后重试',
     promptRouteMismatch: '远程会话的发送路由已变化，消息尚未提交',
     queueRouteMismatch: '远程队列的写入路由已变化，操作尚未提交',
     queueActionsUnsupported: '服务端暂不支持队列移动和图文编辑',
@@ -571,6 +572,7 @@ const INTERCEPT_COPY = {
   },
   en: {
     writeOffline: 'Server offline — remote session is temporarily read-only',
+    streamBusy: 'Remote subscriptions are at capacity. Please try again shortly.',
     promptRouteMismatch: 'The remote prompt route changed before submission',
     queueRouteMismatch: 'The remote queue route changed before submission',
     queueActionsUnsupported: 'The server does not support moving or editing queue items with attachments',
@@ -848,6 +850,7 @@ export interface SessionInventorySlot {
 }
 
 export interface InstallInterceptOptions {
+  streamDiagnostics?: import('./stream-diagnostics.js').StreamDiagnostics
   raw: object
   sessionHostDirectory?: Pick<import('./session-host-directory-source.js').SessionHostDirectorySource, 'draftRoute' | 'nativeCreateRoute'>
   diagnostic?: ConnectionDiagnostic
@@ -5825,6 +5828,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   const streamWindows = new WeakMap<AbortSignal, string>()
   const windowOf = (signal?: AbortSignal) => signal && streamWindows.get(signal)
   const recordFailure: RecordFailure = (endpoint, code, info) => {
+    if (code === 'too-many-streams' && info) options.streamDiagnostics?.refuse('reader', endpoint, info)
     if (failures.length >= MAX_FAILURES) failures.shift()
     const stream = info !== undefined || endpoint === 'job/listMany'
     const recorded = stream && !STREAM_DIAGNOSTIC_CODES.has(code) ? 'relay-error' : code
@@ -6358,7 +6362,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
    * ever sees it, so every throw on this route carries the marker. */
   function throwRecorded(endpoint: string, code: string, text: string): never {
     failEnvelope(endpoint, code, text)
-    throw new CodedStreamError(code, text)
+    throw new CodedStreamError(code, code === 'too-many-streams' ? copy().streamBusy : text)
   }
 
   /**
@@ -6540,6 +6544,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       throw new CodedStreamError(code, copy().closed)
     }
     recordFailure(endpoint, code, streamFailureInfo(error, { serverId, endpoint, windowId: windowOf(signal) }))
+    if (code === 'too-many-streams') throw new CodedStreamError(code, copy().streamBusy)
     if (!(error instanceof RelayError) || !LINK_DOWN_CODES.has(code)) {
       throw new CodedStreamError(code, messageOf(error))
     }
@@ -6566,6 +6571,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
   }
 
+  // A local hint cannot satisfy the first snapshot or advance a remote cursor.
+  const pressureFrame = Object.freeze({ type: 'stream-pressure' })
+  type Pressure = { pending: boolean }
+
   /** Retry only a refused admission. Once a frame escaped, the current stream owns continuity. */
   async function* openHistoryWithAdmissionRetry(
     serverId: string,
@@ -6574,6 +6583,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     open: () => AsyncIterable<unknown>,
     checkRoute?: () => void,
     windowId?: string,
+    pressure?: Pressure,
   ): AsyncGenerator<unknown> {
     const identity = client.historyAdmissionIdentity
     let emitted = false
@@ -6582,6 +6592,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       try {
         checkRoute?.()
         for await (const frame of open()) {
+          if (isPlainObject(frame) && frame.type === 'stream-pressure') continue
           emitted = true
           yield frame
         }
@@ -6603,6 +6614,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         const retryDelayMs = base + Math.floor(clock.random() * base)
         recordFailure('session/follow', error.code, streamFailureInfo(error, { endpoint: 'session/follow', serverId, windowId, retryDelayMs }))
         try {
+          if (pressure?.pending) {
+            pressure.pending = false
+            yield pressureFrame
+            if (signal?.aborted) return
+            if (changed.signal.aborted || !stillAdmitted()) throw error
+          }
           await delayWait(waitSignal, retryDelayMs)
         } finally {
           unsubscribe()
@@ -6624,6 +6641,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     args: unknown,
     claimed: VirtualParts[],
     signal: AbortSignal | undefined,
+    pressure: Pressure,
   ): AsyncGenerator<unknown> {
     const endpoint = 'session/follow'
     const checkRoute = () => {
@@ -6636,10 +6654,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       leaveForeground = enterForeground(route.serverId)
       const routeSignal = historyRouteSignal(route, signal)
       const stream = openHistoryWithAdmissionRetry(route.serverId, route.client, routeSignal,
-        () => route.client.openStream('session', 'follow', args, routeSignal, { historyEventLeg: route.leg }), checkRoute, windowOf(signal))
+        () => route.client.openStream('session', 'follow', args, routeSignal, { historyEventLeg: route.leg }), checkRoute, windowOf(signal), pressure)
       for await (const frame of stream) {
         if (callerAborted()) return
         checkRoute()
+        if (frame === pressureFrame) { yield frame; continue }
         if (leaveForeground !== undefined) {
           leaveForeground()
           leaveForeground = undefined
@@ -6657,7 +6676,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       const code = error instanceof RelayError ? error.code : 'internal'
       if (code === 'too-many-streams') {
         recordFailure(endpoint, code, streamFailureInfo(error, { endpoint, serverId: route.serverId, windowId: windowOf(signal) }))
-        throw new CodedStreamError(code, code)
+        throw new CodedStreamError(code, copy().streamBusy)
       }
       if (error instanceof RelayError && (code === 'unshared' || code === 'not-shared')) {
         for (const parts of claimed) {
@@ -6681,6 +6700,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     signal: AbortSignal | undefined,
     reopen: (client: RelayClient) => AsyncIterable<unknown>,
     rawAddress?: SessionAddressInput,
+    pressure?: Pressure,
   ): AsyncGenerator<unknown> {
     let client = initialClient
     let first = true
@@ -6699,8 +6719,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
                 if (!unusedOpening) return reopen(openingClient)
                 unusedOpening = false
                 return opening
-              }) : current
+              }, undefined, windowOf(signal), pressure) : current
           for await (const frame of frames) {
+            if (frame === pressureFrame) { yield frame; continue }
             if (first) {
               first = false
               reopenDelayMs = REMOTE_REOPEN_FIRST_MS
@@ -6747,6 +6768,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     rawAddress: SessionAddressInput,
     handoffInitial: ReturnType<SessionHistoryCache['takeHandoff']>,
     cachedInitial: ReturnType<SessionHistoryCache['getSnapshot']>,
+    pressure: Pressure,
   ): AsyncGenerator<unknown> {
     if (historyCache === undefined) return
     const wantsAssistantStream = isPlainObject(clone) && isPlainObject(clone.request) && clone.request.assistantStream === true
@@ -6849,7 +6871,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         const openingSignal = upstreamAbort.signal
         const upstream = openHistoryWithAdmissionRetry(serverId, openingClient, openingSignal,
           () => openingClient.openStream('session', 'follow', clone, openingSignal,
-            cachedInitial.stale ? undefined : { knownCursor: cachedInitial.cursor }), undefined, windowOf(signal))
+            cachedInitial.stale ? undefined : { knownCursor: cachedInitial.cursor }), undefined, windowOf(signal), pressure)
         iter = upstream[Symbol.asyncIterator]()
         return iter.next()
       } catch (err) {
@@ -6869,7 +6891,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         try {
           const stepPromise = pendingFirstStep ?? kickOffBg()
           pendingFirstStep = undefined
-          const firstStep = await stepPromise
+          let firstStep = await stepPromise
+          if (!firstStep.done && firstStep.value === pressureFrame && iter) {
+            yield pressureFrame
+            if (callerAborted()) return
+            firstStep = await iter.next()
+          }
           bgFirstReceived = true
           leaveFg?.()
           leaveFg = undefined
@@ -7819,7 +7846,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           },
           onFailure(serverId, error) {
             recordFailure(endpoint, 'too-many-streams', streamFailureInfo(error, { serverId, endpoint, windowId }))
-            throw new CodedStreamError('too-many-streams', 'too-many-streams')
+            throw new CodedStreamError('too-many-streams', copy().streamBusy)
           },
         })
       } catch (error) {
@@ -8067,6 +8094,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     let upstream: AsyncIterable<unknown>
     let clone: unknown
     let held: AsyncGenerator<unknown>
+    let streamSource: unknown
     try {
       clone = structuredClone(args)
       const fields = allClientFields(endpoint)
@@ -8078,6 +8106,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
 
       const followRequest = historyRequest(endpoint, clone)
+      const pressure = { pending: followRequest?.streamPressureVersion === 1 }
+      if (followRequest) {
+        streamSource = followRequest.streamSource
+        delete followRequest.streamPressureVersion
+        delete followRequest.streamSource
+      }
       // Chunk offsets belong only to the private Desktop reader, never to a renderer follow.
       if (followRequest !== undefined) delete followRequest.historyChunk
       const rawFollowAddress = followRequest?.address as SessionAddressInput | undefined
@@ -8087,12 +8121,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         const route = requireHistoryRoute(serverId, client, peer, followRequest.historyRouteEpoch)
         delete followRequest.verifiedHistoryWindow
         delete followRequest.historyRouteEpoch
-        held = forwardVerifiedFollow(route, clone, virtuals, signal)
+        held = forwardVerifiedFollow(route, clone, virtuals, signal, pressure)
       } else if (endpoint === 'session/follow' && historyCache !== undefined && followAddressValid) {
         const handoff = historyCache.takeHandoff(serverId, rawFollowAddress)
         const cached = handoff === undefined ? historyCache.getSnapshot(serverId, rawFollowAddress, { promoteToVisited: true }) : undefined
         if (handoff !== undefined || cached !== undefined) {
-          held = followSessionSwr(client, serverId, virtuals, signal, clone, rawFollowAddress, handoff, cached)
+          held = followSessionSwr(client, serverId, virtuals, signal, clone, rawFollowAddress, handoff, cached, pressure)
         } else {
           upstream = client.openStream(namespace, method, clone, signal)
           held = rewriteUpstream(
@@ -8104,6 +8138,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             signal,
             (serving) => serving.openStream(namespace, method, clone, signal),
             rawFollowAddress,
+            pressure,
           )
         }
       } else {
@@ -8128,12 +8163,16 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           signal,
           (serving) => serving.openStream(namespace, method, clone, signal),
           followAddressValid ? rawFollowAddress : undefined,
+          pressure,
         )
       }
     } catch (error) {
       if (forwardsUplink) releaseUplink(uplink)
       const code = error instanceof RelayError ? error.code : 'internal'
       throwRecorded(endpoint, code, messageOf(error))
+    }
+    if (options.streamDiagnostics && (endpoint === 'session/follow' || endpoint === 'session/followDraft')) {
+      held = options.streamDiagnostics.observe(held, endpoint, serverId, virtuals[0]?.id, windowId, streamSource, signal)
     }
     if (endpoint === 'session/follow') {
       const claimed = virtuals[0]

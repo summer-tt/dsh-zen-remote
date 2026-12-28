@@ -194,6 +194,7 @@ export interface RelayHandlerOptions {
     /** Live per-device stream limit, accepted from 1 to 128 and defaulting to 32. */
     maxStreamsPerDevice?: () => unknown;
     onStreamRefused?: (report: StreamRefusal) => void;
+    streamDiagnostics?: import('./stream-diagnostics.js').StreamDiagnostics;
     /** How long a stream's finish may wait for a backed-up write buffer to
      * drain before the response is destroyed (T43-A: a client that stopped
      * reading must not pin the viewer count and the device budget forever);

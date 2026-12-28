@@ -179,6 +179,7 @@ function makeParts(name, { shared = [], overrides = {}, heartbeatMs, endDrainTim
     secret: SECRET,
     store,
     gateway: fake.gateway,
+    streamDiagnostics: overrides.streamDiagnostics,
     supportsSharedDrafts: overrides.supportsSharedDrafts,
     serverInfo: {
       serverId: loadServerId(home),
@@ -709,7 +710,8 @@ test('invoke: session/list results keep only shared sessions, other fields ride 
 
 test('stream: 32 total, 19 ordinary streams and 13 guaranteed openings per device by default', async () => {
   const refusals = []
-  const parts = makeParts('stream-budget', { shared: ['session-a'], heartbeatMs: 60_000, onStreamRefused: report => refusals.push(report) })
+  const diagnostics = new (require('../lib/stream-diagnostics.js').StreamDiagnostics)()
+  const parts = makeParts('stream-budget', { shared: ['session-a'], heartbeatMs: 60_000, onStreamRefused: report => refusals.push(report), overrides: { streamDiagnostics: diagnostics } })
   const server = await startServer(parts.handler)
   const opens = []
   const job = { namespace: 'job', method: 'list', args: { request: { sessionId: 'session-a' } } }
@@ -746,6 +748,11 @@ test('stream: 32 total, 19 ordinary streams and 13 guaranteed openings per devic
     assert.equal(error.details.reserved, 0)
     assert.equal(refusals.length, 7, 'unauthorized attempts do not participate in admission')
     assert.deepEqual(refusals.at(-1), error.details)
+    const { active } = diagnostics.snapshot()
+    assert.equal(active.length, 32)
+    assert.ok(active.every(row => row.deviceId === error.details.deviceId && row.side === 'serving'))
+    assert.equal(new Set(active.filter(row => row.endpoint === 'job/list').map(row => row.sessionKey)).size, 1)
+    assert.equal(JSON.stringify(active).includes('session-a'), false)
     assert.equal(parts.streams.length + parts.wireOpens.length, 32)
 
     // Another device has its own budget.

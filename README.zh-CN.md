@@ -150,7 +150,7 @@ dsh-zen-remote telemetry <on|off|status|preview>               # 开关遥测、
 // ~/.dsh/profiles/desktop/package.json
 {
   "dependencies": {
-    "dsh-zen-remote": "^3.1.2+13.11"        // 本地开发换成 "link:/path/to/dsh-zen-remote"
+    "dsh-zen-remote": "^3.1.2+14.0"        // 本地开发换成 "link:/path/to/dsh-zen-remote"
   },
   "dsh": {
     "profile": {
@@ -497,6 +497,10 @@ SSH 给你一条通往 shell 的通道；`dsh-zen-remote` 共享的是 DSH 会�
 本项目已发布到 [Linux.do](https://linux.do) 平台，可以在那里发现我们、参与讨论。
 
 ## 连接诊断
+
+在本机执行 `dsh-zen-remote status --debug`，查看 `streams`。`serving` 的每一行代表一个已经获准的中继流。`reader` 记录本机的会话历史或草稿读取，包括等待准入的时间，两者分别统计。可在同一插件实例内对照脱敏窗口和会话标识、Core 提供的打开来源，以及打开、首帧、最后一帧、取消和释放的毫秒时间戳。心跳不更新数据帧时间。最多展示 256 条活跃记录和最近 96 条释放记录，`omitted` 表示未展示的活跃数量。`persistence` 为 `enabled` 时，当前 profile 的本地日志保留 24 小时内最近 128 条带详情的拒绝记录，重载后仍可查询。落盘内容仅包括计数和诊断标识等摘要。没有可写 profile 时仍可查询内存数据。
+
+当读取方声明 `streamPressureVersion: 1` 时，本机拦截器会在历史订阅首次遇到可重试的配额拒绝时发送一次 `stream-pressure` 提示。转发给远端前会移除该声明和 `streamSource`。提示不含历史数据，不推进游标，也不改变重试次数和设备上限。
 
 在 Web 服务的 stderr 或桌面版连接日志中筛选 `component=zen-remote`。插件默认跟随 Zen 的实时日志级别（默认 `info`）。启动时指定 `DSH_CONNECTION_LOG_LEVEL` 可覆盖这一设置，支持 `off`、`error`、`warn`、`info`、`debug`。没有桌面诊断 IPC 能力时，Host 会写入 stderr，由服务管理器负责保留日志。
 

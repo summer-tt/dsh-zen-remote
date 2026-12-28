@@ -442,6 +442,40 @@ test('history retries HTTP 429 before its opening snapshot', async (t) => {
   assert.equal(relay.streams.length, 2)
 })
 
+test('history pressure is local, reported once and never cached as the first snapshot', async t => {
+  const { StreamDiagnostics } = require('../lib/stream-diagnostics.js')
+  const streamDiagnostics = new StreamDiagnostics()
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const clock = fakeClock()
+  const handle = installIntercept({ raw: gateway, relay, getServerId: () => H_SERVER_ID, clock, streamDiagnostics })
+  t.after(() => handle.uninstall())
+  const request = { address: { kind: 'session', sessionId: VIRTUAL_ID }, streamPressureVersion: 1, streamSource: 'mainView' }
+  const signal = new AbortController().signal
+  const open = () => gateway.wireTap('session/follow', { args: { request } }, undefined, gateway.operatorPeer(), signal,
+    { signal, diagnosticConnectionId: '22222222-2222-4222-8222-222222222222' })
+  relay.streamThrow = new RelayError('too-many-streams', undefined, 429)
+  const it = (await open())[Symbol.asyncIterator]()
+  assert.deepEqual((await it.next()).value, { type: 'stream-pressure' })
+  const [active] = streamDiagnostics.snapshot().active
+  assert.equal(active.source, 'mainView')
+  assert.ok(active.windowKey && active.sessionKey)
+  assert.equal(active.firstFrame, undefined)
+  const snapshot = it.next()
+  await waitFor(() => clock.pending === 1)
+  clock.advance(250)
+  await waitFor(() => clock.pending === 1)
+  relay.streamThrow = undefined
+  relay.streamFrames = [{ type: 'stream-pressure' }, { type: 'snapshot', header: { id: LOCAL_ID } }]
+  clock.advance(500)
+  assert.equal((await snapshot).value.type, 'snapshot')
+  assert.equal((await it.next()).done, true)
+  assert.equal(streamDiagnostics.snapshot().active.length, 0)
+  assert.equal(streamDiagnostics.snapshot().released.length, 1)
+  assert.equal(request.streamPressureVersion, 1)
+  for (const { args } of relay.streams) assert.deepEqual(args.request, { address: { kind: 'session', sessionId: LOCAL_ID } })
+})
+
 test('history admission retry is bounded and can be aborted', async (t) => {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()
@@ -449,7 +483,7 @@ test('history admission retry is bounded and can be aborted', async (t) => {
   const { handle } = install(gateway, relay, { clock })
   t.after(() => handle.uninstall())
   relay.streamThrow = new RelayError('too-many-streams', undefined, 429)
-  const failed = assert.rejects(openHistoryForQuotaTest(gateway), { code: 'too-many-streams' })
+  const failed = assert.rejects(openHistoryForQuotaTest(gateway), { code: 'too-many-streams', message: '远端订阅已满，请稍后重试' })
   for (const ms of [250, 500, 1000]) {
     await waitFor(() => clock.pending === 1)
     clock.advance(ms)
@@ -470,10 +504,10 @@ test('history admission rejects a replacement pairing on the same client and Hos
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()
   const clock = fakeClock()
-  const { handle } = install(gateway, relay, { clock })
+  const { handle } = install(gateway, relay, { clock, lang: 'en' })
   t.after(() => handle.uninstall())
   relay.streamThrow = new RelayError('too-many-streams', undefined, 429)
-  const failed = assert.rejects(openHistoryForQuotaTest(gateway), { code: 'too-many-streams' })
+  const failed = assert.rejects(openHistoryForQuotaTest(gateway), { code: 'too-many-streams', message: /Please try again shortly/ })
   await waitFor(() => clock.pending === 1)
   relay.historyAdmissionIdentity = {}
   relay.streamThrow = undefined
@@ -1552,6 +1586,33 @@ function attachStreamSpy(relay) {
   }
   return relay
 }
+
+test('SWR preserves the first snapshot-sync after local pressure', async t => {
+  const relay = attachStreamSpy(createControllableRelay())
+  const gateway = new FakeTypertGateway()
+  const clock = fakeClock()
+  const handle = installIntercept({ raw: gateway, relay, getServerId: () => H_SERVER_ID, clock })
+  t.after(() => handle.uninstall())
+  const request = { address: { kind: 'session', sessionId: VIRTUAL_ID }, streamPressureVersion: 1 }
+  const first = consumeStream(gateway, 'session/follow', { request })
+  await waitForStream(relay, 1)
+  relay.streams[0].gate.push(makeFollowSnapshot(10, [makeFollowEvent(9), makeFollowEvent(10)]))
+  await waitUntil(() => first.seen.length === 1)
+  relay.streams[0].gate.finish()
+  await first.outcome
+  const second = consumeStream(gateway, 'session/follow', { request })
+  await waitForStream(relay, 2)
+  relay.streams[1].gate.throwNow(new RelayError('too-many-streams', undefined, 429))
+  await waitUntil(() => second.seen.length === 2 && clock.pending === 1)
+  assert.deepEqual(second.seen.map(x => x.type), ['snapshot', 'stream-pressure'])
+  clock.advance(250)
+  await waitForStream(relay, 3)
+  assert.equal(relay.streamOptions[2].opts.knownCursor, 10)
+  relay.streams[2].gate.push({ type: 'snapshot-sync', mode: 'unchanged', cursor: 10 })
+  relay.streams[2].gate.finish()
+  assert.equal(await second.outcome, 'ended-clean')
+  assert.equal(second.seen.some(x => x.type === 'snapshot-sync'), false)
+})
 
 test('T4 SWR Case A (unchanged): 0ms cached open + background snapshot-sync(unchanged) + assistantStream revision offset', async () => {
   const relay = attachStreamSpy(createControllableRelay())

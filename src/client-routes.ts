@@ -222,6 +222,7 @@ export interface ClientHandlerOptions {
    * `bridgedPlugins` list reads `[]`. */
   getPluginBridgeStatusForServer?: (serverId: string | undefined, client: RelayClient) => BridgeStatus[]
   getIntercept?: () => InterceptDiagnostics | undefined
+  getStreams?: () => Record<string, unknown>
   getSessionSync?: () => Pick<import('./intercept.js').InterceptHandle, 'sessionSyncStatus' | 'refreshSessions'> | undefined
   getFetchRouteIntercept?: () => FetchRouteInterceptDiagnostics | undefined
   getPluginRouteIntercept?: () => PluginRouteInterceptDiagnostics | undefined
@@ -1769,6 +1770,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         }
         const hostedDiagnostics = options.getHostedDiagnostics?.()
         const report = assembleDebugReport({
+          streams: options.getStreams?.(),
           meta: {
             generatedAt: new Date().toISOString(),
             pluginVersion: options.getPluginVersion?.() ?? 'unknown',

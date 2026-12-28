@@ -42,6 +42,10 @@ export class StreamAdmission {
     private readonly now: () => number = Date.now,
   ) {}
 
+  deviceKey(device: string): string {
+    return createHmac('sha256', this.salt).update(device).digest('hex').slice(0, 24)
+  }
+
   acquire(device: string, endpoint: string): Ticket {
     const configured = this.getLimit?.()
     const limit = typeof configured === 'number' && Number.isSafeInteger(configured) && configured >= 1 && configured <= MAX_LIMIT
@@ -70,7 +74,7 @@ export class StreamAdmission {
     if (streams.size + 1 + reserved - Number(usesGuarantee) > limit) {
       const details: StreamRefusal = {
         serverId: validServerId(this.serverId) ? this.serverId : '',
-        deviceId: createHmac('sha256', this.salt).update(device).digest('hex').slice(0, 24),
+        deviceId: this.deviceKey(device),
         endpoint: safeEndpoint,
         reason: streams.size >= limit ? 'device-limit' : 'reserved-capacity',
         activeStreams: streams.size, limit, reserved, streamsByEndpoint: counts,

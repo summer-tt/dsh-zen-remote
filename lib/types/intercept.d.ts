@@ -343,6 +343,7 @@ export interface SessionInventorySlot {
     dispose(): void;
 }
 export interface InstallInterceptOptions {
+    streamDiagnostics?: import('./stream-diagnostics.js').StreamDiagnostics;
     raw: object;
     sessionHostDirectory?: Pick<import('./session-host-directory-source.js').SessionHostDirectorySource, 'draftRoute' | 'nativeCreateRoute'>;
     diagnostic?: ConnectionDiagnostic;

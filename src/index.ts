@@ -107,6 +107,7 @@ import type { BridgeDeclaration, BridgeRegistry, BridgeStatus, ServerPluginEntry
 import { createPluginLoopback } from './plugin-loopback.js'
 import { createPluginTunnel } from './plugin-tunnel.js'
 import { resolveUpstreamTokenUrl } from './upstream-token.js'
+import { StreamDiagnostics } from './stream-diagnostics.js'
 import { createLogRing, createPluginLog } from './log-ring.js'
 import { randomUUID as diagnosticUUID } from 'node:crypto'
 import { createConnectionDiagnostic, reconnectContext } from './connection-diagnostics.js'
@@ -932,6 +933,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
    * historic owner of the stop — never fires). */
   const cliManagedChildren: Array<{ stop(): void }> = []
   const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+  const streamDiagnostics = new StreamDiagnostics(profileDataDir() ?? process.env.DSH_PROFILE_DIR)
+  const getStreams = () => streamDiagnostics.snapshot()
   // Resolve on each request. Reading ctx.root throws inside a Cordis plugin on newer hosts.
   const getHostService = (name: string) => reflectNow()?.get(name)
   const newConversation = new NewConversationHost({
@@ -1919,7 +1922,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             hasWorkspace: id => getWorkspaceRegistry()?.get(id) !== undefined,
           },
           maxStreamsPerDevice: () => unwrapVolatile(config.maxStreamsPerDevice),
-          onStreamRefused: report => ring.push('warn', 'stream.refused %s', JSON.stringify(report)),
+          streamDiagnostics,
+          onStreamRefused: report => {
+            streamDiagnostics.refuse('serving', report.endpoint, report)
+            ring.push('warn', 'stream.refused %s', JSON.stringify(report))
+          },
           supportsJobListMany() {
             const proxy = relayCtx.reflect.get('jobController') as Record<PropertyKey, unknown> | undefined
             const controller = proxy?.[symbols.original] as { supportsJobListMany?: unknown } | undefined
@@ -2144,6 +2151,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             getLogSnapshot: () => ring.snapshot(),
             getGatewaySummary: gatewaySummary,
             getProfileName: profileName,
+            getStreams,
             getPluginVersion: () => pluginVersion,
             lang: resolveActiveLang,
             telemetry: telemetryClient,
@@ -2165,6 +2173,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         getLogSnapshot: () => ring.snapshot(),
         getGatewaySummary: gatewaySummary,
         getProfileName: profileName,
+        getStreams,
         getPluginVersion: () => pluginVersion,
         lang: resolveActiveLang,
         telemetry: telemetryClient,
@@ -2639,6 +2648,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         return
       }
       const handle = installIntercept({
+        streamDiagnostics,
         raw,
         diagnostic,
         sessionHostDirectory,
@@ -3058,6 +3068,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       getLocalServerIcon,
       bridgeRegistry: registry,
       getIntercept: interceptDiagnostics,
+      getStreams,
       getSessionSync: () => interceptHandle,
       getFetchRouteIntercept: fetchRouteDiagnostics,
       getServiceProbe: uploadServiceProbe(probeCtx),
@@ -3188,6 +3199,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     }
     const cliIpc = acquireCliIpcServer(home, delegate)
     return () => {
+      streamDiagnostics.dispose()
       newConversation.dispose()
       telemetryClient.stop()
       watcherCheckNow = undefined

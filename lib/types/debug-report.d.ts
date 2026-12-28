@@ -33,6 +33,7 @@ export interface DebugReportInput {
     /** The `/client/status` diagnostics body, as the status route would have
      * answered (the assembler only redacts it). */
     statusBody: Record<string, unknown>;
+    streams?: Record<string, unknown>;
     gatewaySummary?: Record<string, unknown>;
     peerDiagnostics?: Record<string, unknown>;
     hostedDiagnostics?: Record<string, unknown>;

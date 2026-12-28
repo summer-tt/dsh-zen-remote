@@ -26,6 +26,7 @@ export declare class StreamAdmission {
     private readonly devices;
     private readonly salt;
     constructor(serverId: string, getLimit?: (() => unknown) | undefined, onRefusal?: ((report: StreamRefusal) => void) | undefined, now?: () => number);
+    deviceKey(device: string): string;
     acquire(device: string, endpoint: string): Ticket;
 }
 /** Only endpoint counts and bounded counters may cross from an untrusted response into diagnostics. */

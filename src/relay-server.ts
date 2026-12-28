@@ -333,6 +333,7 @@ export interface RelayHandlerOptions {
   /** Live per-device stream limit, accepted from 1 to 128 and defaulting to 32. */
   maxStreamsPerDevice?: () => unknown
   onStreamRefused?: (report: StreamRefusal) => void
+  streamDiagnostics?: import('./stream-diagnostics.js').StreamDiagnostics
   /** How long a stream's finish may wait for a backed-up write buffer to
    * drain before the response is destroyed (T43-A: a client that stopped
    * reading must not pin the viewer count and the device budget forever);
@@ -3593,7 +3594,11 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         responseJson(res, 429, { ok: false, error: { code: 'too-many-streams', details: ticket.details } })
         return
       }
+      let trace: ReturnType<import('./stream-diagnostics.js').StreamDiagnostics['start']> | undefined
+      let failed = false
       try {
+        trace = options.streamDiagnostics?.start('serving', `${namespace}/${method}`, serverInfo?.serverId,
+          decision.sessionIds.length === 1 ? decision.sessionIds[0] : undefined, undefined, undefined, admission.deviceKey(device))
         startStreamResponse(res)
 
         let clientGone = false
@@ -3602,6 +3607,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         const onClientGone = (): void => {
           if (!res.writableEnded) {
             clientGone = true
+            trace?.cancel()
             hangUp.abort()
           }
         }
@@ -3679,7 +3685,9 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             }
             if ((!tail && finished) || clientGone || res.destroyed || res.writableEnded) return
             return new Promise<void>((resolve) => {
-              if (res.write(outBytes)) {
+              const writable = res.write(outBytes)
+              if (!tail && isPlainObject(current) && current.type === 'frame') trace?.frame()
+              if (writable) {
                 resolve()
                 return
               }
@@ -3704,6 +3712,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
 
         const closeWith = (line: Record<string, unknown> | null): void => {
           if (finished) return
+          if (line?.type === 'error') failed = true
           finished = true
           clearInterval(heartbeat)
           let watchdog: ReturnType<typeof setTimeout> | undefined
@@ -4188,8 +4197,12 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             }
           }
         }
+      } catch (error) {
+        failed = true
+        throw error
       } finally {
         ticket.release()
+        trace?.release(failed)
       }
       return
     }
