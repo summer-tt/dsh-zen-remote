@@ -3067,6 +3067,36 @@ test('0.3.0-alpha.1 execHostOption/*: virtualizes handles, routes listDirectorie
   handle.uninstall()
 })
 
+test('bookmark validation reaches the owner of an existing remote transcript and preserves rewind status', async t => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const { handle } = install(gateway, relay)
+  t.after(() => handle.uninstall())
+  const endpoint = 'bookmarkValidity/check'
+  const check = sessionId => gateway.rpcBridge(endpoint, { args: { request: { sessionId, seq: 1024 } } }, undefined, undefined)
+  await check(LOCAL_ID)
+  assert.equal(relay.invokes.length, 0)
+  for (const status of ['ok', 'rewound', 'changed', 'unavailable']) {
+    relay.invokeValues[endpoint] = status
+    const result = await check(VIRTUAL_ID)
+    assert.deepEqual(relay.invokes.at(-1)?.args, { request: { sessionId: LOCAL_ID, seq: 1024 } })
+    assert.equal(result.value, status)
+  }
+  assert.equal(relay.invokes.length, 4)
+  const wrong = await check(toVirtual('abadcafe', LOCAL_ID))
+  assert.equal(wrong.ok, false)
+  assert.equal(relay.invokes.length, 4)
+  delete relay.invokeValues[endpoint]
+  for (const error of [new RelayError('offline'), new RelayError('forbidden-method', 'old host', 403), new RelayError('not-shared', 'revoked', 403)]) {
+    relay.invokeThrow = error
+    const failed = await check(VIRTUAL_ID)
+    assert.equal(failed.ok, false)
+  }
+  relay.invokeThrow = undefined
+  relay.invokeValues[endpoint] = 'ok'
+  assert.equal((await check(VIRTUAL_ID)).value, 'ok')
+})
+
 test('0.3.0-alpha.1: agentPresets/composed, sidechat/archiveUnused, terminal/handBack, and rewind/rewind rewrite ids and error details', async () => {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()

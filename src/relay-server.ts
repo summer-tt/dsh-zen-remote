@@ -1925,6 +1925,15 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       let browserPage = false
       let historyPageIds: string[] = []
       let historyPageInvalidated = false
+      // Anchor checks disclose history membership. Recheck the share at response time,
+      // even if a device revoked and re-shared the same ID during the Host read.
+      if (namespace === 'bookmarkValidity' && method === 'check') {
+        const epoch = shareEpoch
+        authorizeHistoryPage = () => {
+          if (epoch !== shareEpoch || !decideInvoke(namespace, method, args, isAccessible).allow) return 'not-shared'
+          return undefined
+        }
+      }
       if (namespace === 'session' && method === 'page') {
         const pageShareEpoch = shareEpoch
         const eventLeg = body.historyEventLeg

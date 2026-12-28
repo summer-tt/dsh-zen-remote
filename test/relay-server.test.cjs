@@ -3863,6 +3863,31 @@ test('0.3.0-rc.1: missing rewind service is reported only after checking the sha
   }
 })
 
+test('bookmark validation discards a result if its Session share is revoked in flight', async t => {
+  let revoke = false
+  let calls = 0
+  const parts = makeParts('bookmark-validation', { invokeImpl: () => {
+    calls++
+    if (revoke) parts.store.unshare('S-existing', 'manual')
+    return 'rewound'
+  } })
+  parts.store.share('S-existing')
+  const server = await startServer(parts.handler)
+  t.after(() => server.stop())
+  const path = '/_dsh/zen-remote/relay/v1/invoke'
+  const check = () => server.fetch(path, post(path, {
+    namespace: 'bookmarkValidity', method: 'check', args: { request: { sessionId: 'S-existing', seq: 286 } },
+  }, AUTH))
+  assert.deepEqual(await (await check()).json(), { ok: true, value: 'rewound' })
+  revoke = true
+  for (let i = 0; i < 2; i++) {
+    const result = await check()
+    assert.equal(result.status, 403)
+    assert.deepEqual(await result.json(), { ok: false, error: { code: 'not-shared' } })
+  }
+  assert.equal(calls, 2)
+})
+
 test('0.3.0-alpha.1 rewind/rewind: auto-shares newSessionId on success, rejects missing/empty newSessionId as gateway/internal, refuses unshared source', async () => {
   let reply = { newSessionId: 'rewound-1', sourceArchived: true }
   const parts = makeParts('rewind-relay', {

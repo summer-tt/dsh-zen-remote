@@ -189,6 +189,8 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'session/follow': ['request.address'],
   'session/page': ['request.address'],
   'session/projections': ['request.sessionId'],
+  // Only the event coordinate belongs to the remote Host. Keep the letter catalog local.
+  'bookmarkValidity/check': ['request.sessionId'],
   'session/prompt': ['request.sessionId'],
   'session/cancel': ['request.sessionId'],
   'session/rename': ['request.sessionId'],
@@ -455,6 +457,7 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   'session/modelCatalogForSession',
   'session/page',
   'session/projections',
+  'bookmarkValidity/check',
   'session/modelPreferences',
   'session/attachment',
   'skills/list',

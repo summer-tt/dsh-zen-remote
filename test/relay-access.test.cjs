@@ -976,6 +976,19 @@ test('alpha.4: sidechat/fork enforces request.sessionId while workspace/archiveA
   assert.deepEqual(decideStream('environmentOption', 'listDirectories', { handle: 'ssh-1', path: '/srv' }, yes), { allow: false, reason: 'forbidden-method' })
 })
 
+test('bookmark validation requires the requested Session share and never exposes the private catalog', () => {
+  const args = { request: { sessionId: 'S-shared', seq: 1024 } }
+  const shared = only(['S-shared'])
+  assert.deepEqual(decideInvoke('bookmarkValidity', 'check', args, shared), { allow: true })
+  assert.deepEqual(decideInvoke('bookmarkValidity', 'check', { sessionId: 'S-shared', request: { sessionId: 'S-secret', seq: 1 } }, shared), { allow: false, reason: 'not-shared' })
+  assert.deepEqual(decideInvoke('bookmarkValidity', 'check', {}, yes), { allow: false, reason: 'no-session' })
+  assert.equal(decideStream('bookmarkValidity', 'check', args, yes).allow, false)
+  for (const method of ['list', 'edit', 'follow']) {
+    assert.equal(decideInvoke('bookmarks', method, args, yes).allow, false)
+    assert.equal(decideStream('bookmarks', method, args, yes).allow, false)
+  }
+})
+
 test('0.3.0-alpha.1: execHostOption/*, rewind/rewind, sidechat/archiveUnused, agentPresets/composed, terminal/handBack and fail-closed endpoints', () => {
   for (const method of ['state', 'setSelection', 'clearSelection']) {
     assert.deepEqual(decideInvoke('execHostOption', method, { sessionId: 'S-shared' }, only(['S-shared'])), { allow: true }, method)

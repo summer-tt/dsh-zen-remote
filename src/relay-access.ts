@@ -83,6 +83,7 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'session/follow': { fields: ['request.address'], stream: true },
   'session/page': { fields: ['request.address'] },
   'session/projections': { fields: ['request.sessionId'] },
+  'bookmarkValidity/check': { fields: ['request.sessionId'] },
   'session/prompt': { fields: ['request.sessionId'] },
   'session/cancel': { fields: ['request.sessionId'] },
   'session/rename': { fields: ['request.sessionId'] },
