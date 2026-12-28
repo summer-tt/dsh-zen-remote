@@ -6,7 +6,7 @@ const assert = require('node:assert/strict')
 const test = require('node:test')
 
 /** Minimal history + popstate wiring, faithful to the ordering that matters. */
-function harness(t) {
+function harness(t, initial = null) {
   const prevWindow = Object.getOwnPropertyDescriptor(global, 'window')
   const prevLocation = Object.getOwnPropertyDescriptor(global, 'location')
   const prevHistory = Object.getOwnPropertyDescriptor(global, 'history')
@@ -18,7 +18,7 @@ function harness(t) {
     if (prevHistory === undefined) delete global.history
     else Object.defineProperty(global, 'history', prevHistory)
   })
-  const entries = [{ state: null }]
+  const entries = [{ state: initial }]
   let index = 0
   let onPop = null
   global.window = {
@@ -27,10 +27,14 @@ function harness(t) {
   }
   global.location = { href: 'https://example.test/' }
   global.history = {
+    get state() { return entries[index].state },
     pushState(state) { entries.length = index + 1; entries.push({ state }); index += 1 },
     back() {
-      if (index === 0) return
-      index -= 1
+      global.history.go(-1)
+    },
+    go(delta) {
+      if (index + delta < 0) return
+      index += delta
       onPop && onPop({ state: entries[index].state })
     },
   }
@@ -71,13 +75,13 @@ test('nested layers close top-down, one gesture each', async (t) => {
   assert.deepEqual(order, ['info', 'session'])
 })
 
-test('popLayer rewinds instead of flipping state, so the two never drift', async (t) => {
+test('popLayer closes once and reconciles history', async (t) => {
   harness(t)
   const { pushLayer, popLayer, layerDepth } = await load()
   let closed = 0
   pushLayer({ id: 'info', close: () => { closed += 1 } })
   popLayer('info')
-  assert.equal(closed, 1, 'closed exactly once, via popstate')
+  assert.equal(closed, 1, 'closed exactly once across tap and popstate')
   assert.equal(layerDepth(), 0, 'history and the stack agree')
 })
 
@@ -125,4 +129,65 @@ test('the same id is never stacked twice', async (t) => {
   pushLayer({ id: 'info', close: () => {} })
   pushLayer({ id: 'info', close: () => {} })
   assert.equal(layerDepth(), 1)
+})
+
+test('restored depth does not swallow the first tap or spend a second back', async t => {
+  const h = harness(t, { dshNav: 1 })
+  const nav = await load()
+  let closed = 0
+  nav.pushLayer({ id: 'session', close: () => closed++ })
+  nav.popLayer('session')
+  nav.popLayer('session')
+  assert.equal(closed, 1)
+  assert.equal(h.depth(), 0)
+  assert.equal(nav.layerDepth(), 0)
+})
+
+test('delayed popstate leaves the list visible and a reopened session intact', async t => {
+  const h = harness(t)
+  const nav = await load()
+  const back = history.back
+  let requests = 0
+  history.back = () => requests++
+  const closed = []
+  nav.pushLayer({ id: 'session', close: () => closed.push('old') })
+  nav.popLayer('session')
+  nav.popLayer('session')
+  assert.deepEqual(closed, ['old'])
+  assert.equal(requests, 1)
+  nav.pushLayer({ id: 'session', close: () => closed.push('new') })
+  back()
+  assert.equal(h.depth(), 1)
+  assert.deepEqual(closed, ['old'])
+  back()
+  assert.deepEqual(closed, ['old', 'new'])
+})
+
+test('archive from info leaves no obsolete session entry on the list', async t => {
+  const h = harness(t)
+  const nav = await load()
+  const closed = []
+  for (const id of ['session', 'info']) nav.pushLayer({ id, close: () => closed.push(id) })
+  nav.popLayer('session')
+  nav.popLayer('info')
+  assert.equal(h.depth(), 0)
+  assert.deepEqual(closed, ['session', 'info'])
+})
+
+test('blocked pushState and foreign history never navigate away on tap', async t => {
+  const h = harness(t)
+  const nav = await load()
+  const push = history.pushState
+  history.pushState = () => { throw new Error('blocked') }
+  let closed = 0
+  const layer = { id: 'session', close: () => closed++ }
+  nav.pushLayer(layer)
+  nav.popLayer(layer.id)
+  assert.equal(h.depth(), 0)
+  history.pushState = push
+  nav.pushLayer(layer)
+  history.pushState({ other: true })
+  nav.popLayer(layer.id)
+  assert.equal(h.depth(), 2)
+  assert.equal(closed, 2)
 })

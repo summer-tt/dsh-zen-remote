@@ -14,17 +14,9 @@
  * `history.back()` from the custom gesture and was removed as "a no-op
  * against an SPA" — the no-op was the missing history entry, not `back()`.)
  *
- * Contract, and the one rule that keeps this honest: **layers close in one
- * direction only.** A surface never flips its own state to closed; it calls
- * {@link popLayer}, which rewinds history, which fires `popstate`, which runs
- * the layer's `close`. State driven from both ends drifts out of sync with
- * the history stack, and the drift shows up as a back gesture that does
- * nothing.
- *
- * Verified against the harness: DSH's own client never touches the History
- * API (`pushState`/`popstate`/`replaceState` all absent from dsh-client-
- * runtime, -ui-conversation and -ui-layout, 2026-08-20), so this is
- * uncontested ground.
+ * Each entry belongs to one live layer instance. Restored pages can still
+ * carry the previous document's depth. Never use that number to decide
+ * whether a tap should close a layer or how far to navigate.
  */
 export interface HistoryLayer {
     id: string;
