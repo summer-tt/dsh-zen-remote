@@ -162,6 +162,8 @@ export interface PeerEngine {
         deviceName: string;
     };
     resumeFromState(): boolean;
+    /** True only when a local online hint advanced a pending gateway retry. */
+    networkRestored(): boolean;
     leaveNetwork(): Promise<PeerEngineLeaveResult>;
     dismissRevokedNotice(): void;
     setNodeDisabled(nodeId: string, disabled: boolean): void;

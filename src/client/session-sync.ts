@@ -123,6 +123,13 @@ export function startSessionSync(sessions: SessionCatalog, probeRole: ClientConf
     pendingOnline = false
   }
   function online() {
+    // Desktop and its Host share a network. A browser may be on a different one.
+    // Wake the local gateway even while the window or catalog is inactive.
+    if (window.location?.protocol === 'dsh-app:') {
+      void fetch('/_dsh/zen-remote/client/gateway-online', {
+        method: 'POST', signal: AbortSignal.timeout(3000),
+      }).catch(() => { /* The Host keeps its normal retry timer if the hint is lost. */ })
+    }
     if (document.hidden) pendingOnline = true
     else {
       arm()

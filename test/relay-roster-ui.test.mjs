@@ -8,15 +8,15 @@ import { zh, en } from '../src/client/locales.ts'
 const route = '/_dsh/zen-remote/client/session-sync'
 const serverId = 'aabbccdd'
 const minute = 60_000
-function page(t, { role = 'peer', hidden = false, status = 200, ids = [`zr~${serverId}~one`] } = {}) {
+function page(t, { role = 'peer', hidden = false, status = 200, ids = [`zr~${serverId}~one`], protocol = 'https:' } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: 100 })
-  const window = Object.assign(new EventTarget(), { setInterval, clearInterval })
+  const window = Object.assign(new EventTarget(), { setInterval, clearInterval, location: { protocol } })
   const document = Object.assign(new EventTarget(), { hidden })
   const calls = []
   const refreshes = []
   const fixture = { role, status, ids, calls, refreshes }
   const fetch = async (url, init) => {
-    calls.push({ url, body: JSON.parse(init.body), signal: init.signal })
+    calls.push({ url, body: init.body && JSON.parse(init.body), signal: init.signal, method: init.method })
     return fixture.response ?? Response.json({ ok: true, requested: 1 }, { status: fixture.status })
   }
   Object.assign(globalThis, { window, document })
@@ -38,6 +38,22 @@ function page(t, { role = 'peer', hidden = false, status = 200, ids = [`zr~${ser
     async event(name) { window.dispatchEvent(new Event(name)); await flush() },
   })
 }
+
+test('desktop sends gateway-online immediately even when hidden, independently of session sync', async t => {
+  const p = page(t, { protocol: 'dsh-app:', hidden: true })
+  const gateway = '/_dsh/zen-remote/client/gateway-online'
+  await p.event('offline')
+  await p.event('online')
+  assert.deepEqual(p.calls.map(c => [c.method, c.url]), [['POST', gateway]])
+  await p.hidden(false)
+  assert.deepEqual(p.calls.map(c => c.url), [gateway, route])
+  await p.event('online')
+  assert.equal(p.calls.filter(c => c.url === gateway && c.method === 'POST').length, 2)
+  p.stop()
+  const count = p.calls.length
+  await p.event('online')
+  assert.equal(p.calls.length, count)
+})
 
 test('foreground checks use only the lightweight POST, pause in background and dispose all listeners', async t => {
   const p = page(t)

@@ -209,6 +209,8 @@ export interface PeerEngine {
   joinNetwork(inviteUri: string, joinPermit?: string, options?: { preferredRelayId?: string | null }): Promise<{ ok: true } | { ok: false; code: string }>
   pairingIdentity(): { publicKeyHex: string; deviceName: string }
   resumeFromState(): boolean
+  /** True only when a local online hint advanced a pending gateway retry. */
+  networkRestored(): boolean
   leaveNetwork(): Promise<PeerEngineLeaveResult>
   dismissRevokedNotice(): void
   setNodeDisabled(nodeId: string, disabled: boolean): void
@@ -479,7 +481,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let wsAttempt = 0
   const diagnostic = options.diagnostic ?? (() => {})
   let activeTrace: { connectionId?: string } = {}
-  let outage: { previousConnectionId?: string; since: number; attempts: number } | undefined
+  let outage: { previousConnectionId?: string; since: number; attempts: number; fast?: { started: number; delays: number[] } } | undefined
   const traceRetry = (delayMs: number): void => {
     outage ??= { since: clock.now(), previousConnectionId: activeTrace.connectionId, attempts: 0 }
     diagnostic('gateway.retry', 'info', { ...activeTrace, attempt: ++outage.attempts, delayMs })
@@ -1082,10 +1084,11 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   const scheduleReconnect = (): void => {
     if (stopped || !wsReconnectable || wsReconnectTimer !== null) return
     const baseDelay = Math.min(wsBase * 2 ** wsAttempt, wsMax)
-    const delay = options.clock === undefined
+    const fastDelay = outage?.fast?.delays.shift()
+    const delay = fastDelay ?? (options.clock === undefined
       ? Math.max(50, Math.round(baseDelay * (0.7 + Math.random() * 0.3)))
-      : baseDelay
-    wsAttempt += 1
+      : baseDelay)
+    if (fastDelay === undefined) wsAttempt += 1
     traceRetry(delay)
     wsReconnectTimer = clock.setTimeout(() => {
       wsReconnectTimer = null
@@ -2177,6 +2180,21 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       buildMux()
       connectWs()
       return { ok: true }
+    },
+
+    networkRestored() {
+      if (stopped || !wsReconnectable || ws !== null || gatewayState !== 'offline' ||
+          wsReconnectTimer === null || !outage) return false
+      const now = clock.now()
+      // Coalesce windows and let a short DNS / routing recovery sequence finish.
+      // A later interface change can still wake a prolonged outage.
+      if (outage.fast && (outage.fast.delays.length || now - outage.fast.started < 5000)) return false
+      clock.clearTimeout(wsReconnectTimer)
+      wsReconnectTimer = null
+      outage.fast = { started: now, delays: [500, 1000, 2000] }
+      diagnostic('gateway.reconnect_requested', 'info', { attempt: outage.attempts, delayMs: 0 })
+      connectWs()
+      return true
     },
 
     resumeFromState() {

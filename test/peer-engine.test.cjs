@@ -1454,7 +1454,7 @@ async function startProbeListener() {
   return { port: sock.address().port, packets, replyNonce, close: () => new Promise((resolve) => sock.close(resolve)) }
 }
 
-async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, diagnostic } = {}) {
+async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, diagnostic, clock, wsReconnectBaseMs = 40 } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-bare-node-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const stateFile = path.join(home, 'zen-remote-state.json')
@@ -1476,7 +1476,8 @@ async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, diagnostic
     serverName: () => 'bare',
     diagnostic,
     stunProbeTimeoutMs: 120,
-    wsReconnectBaseMs: 40,
+    clock,
+    wsReconnectBaseMs,
     ...(udpProbe === undefined ? {} : { udpProbe }),
     ...(edgeRelayOrigin === undefined ? {} : { edgeRelayOrigin }),
     log: (line) => logs.push(line),
@@ -1487,6 +1488,52 @@ async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, diagnostic
 }
 
 const authorizedWelcome = (extra = {}) => ({ type: 'welcome', status: 'authorized', maxPeers: 8, peers: [], ...extra })
+
+test('gateway-online interrupts long backoff once and bounds fast retries until authorization', async (t) => {
+  const gateway = await startFakeWsGateway()
+  t.after(() => gateway.close())
+  const clock = manualClock(100_000)
+  const delays = []
+  const { engine } = await startBareNode(t, gateway, {
+    clock, wsReconnectBaseMs: 1000, udpProbe: null,
+    diagnostic(event, level, fields) { if (event === 'gateway.retry') delays.push(fields.delayMs) },
+  })
+  const fail = async (delay) => {
+    const count = delays.length
+    gateway.dropCurrentConnection()
+    await waitFor(() => delays.length === count + 1, 'retry scheduled')
+    assert.equal(delays.at(-1), delay)
+  }
+  const advance = async (delay) => {
+    const count = gateway.upgradeCount()
+    clock.advance(delay)
+    await waitFor(() => gateway.upgradeCount() === count + 1, 'next upgrade')
+  }
+  await waitFor(() => gateway.upgradeCount() === 1)
+  for (const delay of [1000, 2000, 4000, 8000, 16000]) {
+    await fail(delay)
+    await advance(delay)
+  }
+  await fail(30000)
+  clock.advance(10000)
+  assert.equal(engine.networkRestored(), true)
+  assert.equal(engine.networkRestored(), false)
+  await waitFor(() => gateway.upgradeCount() === 7, 'immediate upgrade without advancing time')
+  for (const delay of [500, 1000, 2000]) {
+    await fail(delay)
+    assert.equal(engine.networkRestored(), false, 'duplicate hint must not restart fast retries')
+    await advance(delay)
+  }
+  await fail(30000)
+  gateway.welcome = authorizedWelcome()
+  await advance(30000)
+  await waitFor(() => engine.status().gatewayState === 'authorized')
+  assert.equal(engine.networkRestored(), false)
+  await fail(1000)
+  engine.stop()
+  assert.equal(engine.networkRestored(), false)
+  assert.equal(clock.pendingCount(), 0)
+})
 
 test('diagnostics correlate gateway close and recovery without carrying IDs into a legacy socket', async (t) => {
   const gateway = await startFakeWsGateway()

@@ -1487,6 +1487,28 @@ test('PR29 network-hint: the wall order holds — GET is 405 + Allow: POST, a cr
   } finally { await closeServer(server) }
 })
 
+test('gateway-online accepts desktop and same-origin POST only and resolves the current peer engine', async t => {
+  const path = '/_dsh/zen-remote/client/gateway-online'
+  let calls = 0
+  let engine = { networkRestored: () => ++calls === 1 }
+  const { server, port } = await startClientServer(makeRow(), { getPeerEngine: () => engine })
+  t.after(() => closeServer(server))
+  const post = headers => request(port, { method: 'POST', path, headers, body: {} })
+  assert.equal((await request(port, { method: 'GET', path })).status, 405)
+  assert.equal((await post({ origin: 'http://evil.example' })).status, 403)
+  assert.equal((await post({ 'sec-fetch-site': 'cross-site' })).status, 403)
+  assert.equal(calls, 0)
+  for (const headers of [{}, sameOrigin(port)]) {
+    const res = await post(headers)
+    assert.equal(res.status, 200)
+    assert.deepEqual(JSON.parse(res.body), { ok: true, reconnected: calls === 1 })
+  }
+  assert.equal(calls, 2)
+  engine = undefined
+  assert.deepEqual(JSON.parse((await post({})).body), { ok: true, reconnected: false })
+  assert.equal(calls, 2)
+})
+
 test('PR29 network-hint: no relay client reads 503 unavailable', async () => {
   const row = makeRow()
   const { server, port } = await startClientServer(row)
