@@ -1996,15 +1996,16 @@ test('D23-5 createSessionStatusMerger(): holds until local baseline, virtualizes
   // Local changed passes through unchanged
   assert.deepEqual(m.onLocal({ type: 'changed', state: l2 }), [{ type: 'changed', state: l2 }])
 
-  // Second server baseline emits virtualized changed frames (never raw baseline)
+  // Each remote baseline replaces the merged table, retaining the other hosts.
+  const v1 = { ...r1, sessionId: toVirtual('srv-1', 's-1') }
+  const v2 = { ...r2, sessionId: toVirtual('srv-1', 's-2') }
+  const v3 = { ...r3, sessionId: toVirtual('srv-2', 's-1') }
   assert.deepEqual(m.onRemote('srv-2', { type: 'baseline', items: [r3] }), [
-    { type: 'changed', state: { ...r3, sessionId: toVirtual('srv-2', 's-1') } },
+    { type: 'baseline', items: [l1, l2, v1, v3] },
   ])
 
-  // Expanding baseline on srv-1 emits virtualized changed frames
   assert.deepEqual(m.onRemote('srv-1', { type: 'baseline', items: [r1, r2] }), [
-    { type: 'changed', state: { ...r1, sessionId: toVirtual('srv-1', 's-1') } },
-    { type: 'changed', state: { ...r2, sessionId: toVirtual('srv-1', 's-2') } },
+    { type: 'baseline', items: [l1, l2, v1, v2, v3] },
   ])
 
   // Remote changed virtualizes sessionId
@@ -2038,4 +2039,48 @@ test('D23-5 createSessionStatusMerger(): holds until local baseline, virtualizes
     },
   ])
   assert.deepEqual(m.removeServer('srv-1'), [], 'second removeServer is no-op')
+})
+
+for (const localFirst of [true, false]) {
+  test(`createSessionStatusMerger(): 1418 remote records, ${localFirst ? 'local' : 'remote'} first, one snapshot per visible change`, () => {
+    const m = createSessionStatusMerger()
+    const record = i => ({ sessionId: `s-${i}`, completedTurn: i, failed: false, readTurn: 0, manualUnread: false })
+    const local = { type: 'baseline', items: [record(0)] }
+    const expected = [...local.items]
+    const hosts = [912, 391, 86, 29].map((length, i) => ({
+      id: `srv-${i}`, items: Array.from({ length }, (_, j) => record(j)),
+    }))
+    if (localFirst) assert.deepEqual(m.onLocal(local), [local])
+    for (const { id, items } of hosts) {
+      expected.push(...items.map(item => ({ ...item, sessionId: toVirtual(id, item.sessionId) })))
+      const frames = m.onRemote(id, { type: 'baseline', items })
+      assert.equal(frames.length, localFirst ? 1 : 0)
+      if (localFirst) assert.deepEqual(frames[0], { type: 'baseline', items: expected })
+    }
+    if (!localFirst) assert.deepEqual(m.onLocal(local), [{ type: 'baseline', items: expected }])
+    for (const { id, items } of hosts) {
+      assert.equal(m.onRemote(id, { type: 'baseline', items: structuredClone(items) }).length, 0)
+      assert.equal(m.onRemote(id, { type: 'baseline', items: structuredClone(items).reverse() }).length, 0)
+    }
+  })
+}
+
+test('createSessionStatusMerger(): compare nested completion data, preserve changed, revoke and restore', () => {
+  const m = createSessionStatusMerger()
+  const initial = { sessionId: 's', completedTurn: 1, readTurn: 0, failed: false, manualUnread: false,
+    completion: { token: 'first', seq: 2, time: 10 }, completionRead: false }
+  const remote = items => m.onRemote('srv', { type: 'baseline', items })
+  const virtual = state => ({ ...state, sessionId: toVirtual('srv', 's') })
+  remote([initial])
+  m.onLocal({ type: 'baseline', items: [] })
+  assert.deepEqual(remote([structuredClone(initial)]), [])
+  const revised = { ...initial, completion: { ...initial.completion, token: 'second' } }
+  assert.deepEqual(remote([revised]), [{ type: 'baseline', items: [virtual(revised)] }])
+  const read = { ...revised, completionRead: true }
+  assert.deepEqual(m.onRemote('srv', { type: 'changed', state: read }), [{ type: 'changed', state: virtual(read) }])
+  assert.deepEqual(remote([read]), [])
+  assert.deepEqual(remote([]), [{ type: 'baseline', items: [] }])
+  assert.deepEqual(remote([]), [])
+  assert.deepEqual(remote([read]), [{ type: 'baseline', items: [virtual(read)] }])
+  assert.deepEqual(m.onRemoteGone('srv'), [{ type: 'baseline', items: [] }])
 })
