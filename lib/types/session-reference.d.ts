@@ -1,5 +1,6 @@
 /**
- * The `dsh-session:` reference discipline BOTH ends share (T41a-fix2):
+ * Both `dsh-session:` (snapshot) and `dsh-session-id:` (identity) use the
+ * same routing and share checks at both ends (T41a-fix2):
  *
  * - the CODEC — the canonical reference addresses the host's own parser
  *   accepts (dsh-session-reference lib/index.js: a Markdown mention
@@ -33,17 +34,26 @@
 export declare const SESSION_REFERENCE_URI: RegExp;
 export declare function encodeSessionReferenceUri(sessionId: string): string;
 /**
- * Decode one `dsh-session:` URI the way the host does, or `undefined` when
+ * Decode either Session URI the way the host does, or `undefined` when
  * it is not canonical. The host parser THROWS on non-canonical addresses —
  * those become gateway business errors — so an address this decoder rejects
  * can never inject anything and needs no guarding.
  */
 export declare function decodeSessionReferenceUri(uri: string): string | undefined;
+type ReferenceEdit = {
+    end: number;
+    delta: number;
+};
 /** Rewrite canonical reference IDs while preserving surrounding text and mention labels. */
-export declare function mapSessionReferenceIds(text: string, mapId: (id: string) => string | undefined): string;
+export declare function mapSessionReferenceIds(text: string, mapId: (id: string) => string | undefined, edits?: ReferenceEdit[]): string;
+/** Keep quote offsets aligned as route prefixes change reference lengths. */
+export declare function mapReferenceBlock(block: unknown, mapId: (id: string) => string | undefined, admitted?: boolean): unknown;
+/** Project native identity tags for the browser without mutating cached events. */
+export declare function mapSessionIdentityRecords(frame: unknown, virtualize: (id: string) => string): unknown;
 /** Only structured Session mentions carry routing identities. Plain text is user data.
  * Offsets and lengths are UTF-16 code units, just like String.slice. */
 export declare function mapDraftReferences(document: string, map: (id: string) => string | undefined): string;
+type TextVisitor = (text: string, block?: Record<string, unknown>) => string;
 /**
  * Apply `visit` to EVERY text of one call the host would inject through —
  * the scan rule above, in one place. The args are mutated IN PLACE where
@@ -54,6 +64,7 @@ export declare function mapDraftReferences(document: string, map: (id: string) =
  * the client to rewrite — so the two cannot disagree on where references
  * hide.
  */
-export declare function mapReferenceTexts(namespace: string, method: string, args: unknown, visit: (text: string) => string): unknown;
+export declare function mapReferenceTexts(namespace: string, method: string, args: unknown, visit: TextVisitor): unknown;
 export declare function collectReferenceTexts(namespace: string, method: string, args: unknown): string[];
+export {};
 //# sourceMappingURL=session-reference.d.ts.map

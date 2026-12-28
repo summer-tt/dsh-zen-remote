@@ -42,7 +42,7 @@ export function peerSessionOpenAddress(
 /** Match Core ui-reference's plain-text fallback and agent target format. */
 export function formatSessionTarget(label: string, locator?: string): string {
   const safeLabel = label.replace(/[\p{Cc}\p{Bidi_Control}\s]+/gu, ' ')
-    .replaceAll('[', '［').replaceAll(']', '］').replaceAll('dsh-session:', 'dsh-session꞉').trim()
+    .replaceAll('[', '［').replaceAll(']', '］').replace(/(dsh-session(?:-id)?):/gu, '$1꞉').trim()
   const target = locator === undefined ? 'DSH session target unavailable from this Host' : `DSH session target: ${locator}`
   return `@${safeLabel} [${target}]`
 }

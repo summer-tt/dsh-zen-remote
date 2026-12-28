@@ -32,7 +32,7 @@
  *   maps by kind: `session` → `sessionId`, `subagent` → `parentSessionId`;
  *   the childSessionId is already the server's own id and passes through).
  *   Results and stream frames are rewritten field by field — never by whole
- *   string replacement, event bodies keep their own ids — per the verified
+ *   string replacement, including direct user references in events — per the verified
  *   0.2.0-rc.1 wire inventory (see the per-method notes on
  *   {@link rewriteFrame} / {@link rewriteResult}).
  * - the wire shapes the host MANDATES are honored: every failure envelope
@@ -1198,8 +1198,8 @@ function restoreRegisteredFields(fields: readonly SessionField[], args: unknown)
  *
  * - `session/follow` frames are a 3-variant union: `snapshot` carries the
  *   session identity in `header.id` (and `header.parentSession` for
- *   subagent sessions); `event` and `assistant-stream` frames carry no
- *   session id outside event bodies, which are never rewritten.
+ *   subagent sessions). Direct user events can carry inline identity tags
+ *   in live frames, snapshots and `session/page` history.
  * - `job/list` frames are `{type:'rows', jobs:[…]}`, each job's `owner` is
  *   its owning session id; `job/follow` frames are `opened{job}` /
  *   `status{job}` / `output{chunks}` (0.2.0 job-controller descriptors) and
@@ -1219,7 +1219,7 @@ function restoreRegisteredFields(fields: readonly SessionField[], args: unknown)
  * - `sessionReferenceResolver/candidates` (T41a) answers one row per @
  *   candidate. The relay server keeps only rows whose session passes the
  *   share table (relay-server.ts), and the client virtualizes what travels:
- *   the row's `sessionId` and the `dsh-session:` URI inside its `mention`,
+ *   the row's `sessionId` and the Session URI inside its `mention`,
  *   so a picked candidate rides back through the follow/prompt routes as a
  *   virtual id and the prompt-text restore can decode it again.
  * - `sessionFeedback/record` (T41a) succeeds with no ids; only its
@@ -1269,26 +1269,17 @@ function mapStrings(value: unknown, map: (id: string) => string): unknown {
   return value.map((item) => (typeof item === 'string' ? map(item) : item))
 }
 
-// The `dsh-session:` codec and the shared scan rule (T41a-fix2): ONE module
+// The Session URI codec and the shared scan rule (T41a-fix2): ONE module
 // serves both ends — the relay server scans these same positions
 // (relay-server.ts), so where a reference can hide is decided in exactly
 // one place.
 import {
-  decodeSessionReferenceUri,
-  encodeSessionReferenceUri,
   mapReferenceTexts,
+  mapReferenceBlock,
   mapSessionReferenceIds,
   mapDraftReferences,
+  mapSessionIdentityRecords,
 } from './session-reference.js'
-
-function rewriteMentionUri(mention: string, target: string): string | undefined {
-  const match = /\((dsh-session:[^\s)]*)\)\s*$/.exec(mention)
-  if (match === null || match[1] === undefined) return undefined
-  if (decodeSessionReferenceUri(match[1]) === undefined) return undefined
-  const head = mention.slice(0, match.index)
-  const tail = mention.slice(match.index + match[0].length)
-  return `${head}(${encodeSessionReferenceUri(target)})${tail}`
-}
 
 /**
  * The prompt-text half of the reference discipline (T41a-fix, widened by
@@ -1313,12 +1304,19 @@ function restoreSessionReferences(
   serverId: string,
 ): { args: unknown; ok: boolean } {
   let ok = true
-  const mapped = mapReferenceTexts(namespace, method, args, (text) => mapSessionReferenceIds(text, (id) => {
+  const restore = (id: string) => {
     const parts = fromVirtual(id)
     if (parts?.serverId === serverId) return parts.id
     ok = false
     return undefined
-  }))
+  }
+  const mapped = mapReferenceTexts(namespace, method, args, (text, block) => {
+    if (!block || !Array.isArray(block.quoteRanges)) return mapSessionReferenceIds(text, restore)
+    const next = mapReferenceBlock(block, restore)
+    if (!isPlainObject(next) || typeof next.text !== 'string') return text
+    block.quoteRanges = next.quoteRanges
+    return next.text
+  })
   return { args: mapped, ok }
 }
 
@@ -1457,6 +1455,7 @@ export function rewriteFrame(endpoint: string, frame: unknown, serverId: string,
   if (endpoint === 'session/followDraft') return rewriteResult('session/readDraft', frame, serverId)
   const virtualize = (id: string): string => toVirtual(serverId, id)
   if (endpoint === 'session/follow') {
+    frame = mapSessionIdentityRecords(frame, virtualize)
     if (!isPlainObject(frame) || frame.type !== 'snapshot' || !isPlainObject(frame.header)) return frame
     const header: Record<string, unknown> = { ...frame.header }
     if (typeof header.id === 'string') header.id = virtualize(header.id)
@@ -1489,6 +1488,7 @@ export function rewriteFrame(endpoint: string, frame: unknown, serverId: string,
 
 export function rewriteResult(endpoint: string, value: unknown, serverId: string, remoteDefault?: unknown): unknown {
   const virtualize = (id: string): string => toVirtual(serverId, id)
+  if (endpoint === 'session/page') return mapSessionIdentityRecords(value, virtualize)
   if (endpoint === 'session/allocateBlank') return rewriteResult('session/create', value, serverId)
   if (endpoint === 'session/draftStash' && isPlainObject(value)) {
     return { ...value,
@@ -1515,11 +1515,7 @@ export function rewriteResult(endpoint: string, value: unknown, serverId: string
   if (endpoint === 'session/updateQueueAdvanced' && isPlainObject(value) && Array.isArray(value.editContent)) {
     return {
       ...value,
-      editContent: value.editContent.map((part: unknown) => {
-        if (!isPlainObject(part) || part.type !== 'text' || typeof part.text !== 'string') return part
-        const text = mapSessionReferenceIds(part.text, virtualize)
-        return text === part.text ? part : { ...part, text }
-      }),
+      editContent: value.editContent.map((part: unknown) => mapReferenceBlock(part, virtualize)),
     }
   }
   if (endpoint === 'rewind/rewind') {
@@ -1548,8 +1544,7 @@ export function rewriteResult(endpoint: string, value: unknown, serverId: string
       const virtual = virtualize(row.sessionId)
       let next: Record<string, unknown> = { ...row, sessionId: virtual }
       if (typeof row.mention === 'string') {
-        const rewritten = rewriteMentionUri(row.mention, virtual)
-        if (rewritten !== undefined) next = { ...next, mention: rewritten }
+        next = { ...next, mention: mapSessionReferenceIds(row.mention, () => virtual) }
       }
       return next
     })
@@ -8209,13 +8204,14 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         && candidate.cacheAuthorization.cacheRevision === scope.cacheRevision && isCurrentHistoryRoute(candidate))
       if (route?.shareEpoch === undefined) return undefined
       try {
-        const page = await route.client.invoke('session', 'page', { request: {
+        const rawPage = await route.client.invoke('session', 'page', { request: {
           address: { kind: 'session', sessionId: target.id }, throughSeq, beforeSeq,
           ...(ifVersion === undefined ? {} : { ifRemoteHistoryVersion: ifVersion }),
           ...(historyChunk === undefined ? {} : { historyChunk }),
         } }, historyRouteSignal(route, signal), route.leg, route.shareEpoch)
         signal.throwIfAborted()
         if (!isCurrentHistoryRoute(route)) return undefined
+        const page = rewriteResult('session/page', rawPage, target.serverId)
         if (isPlainObject(page) && isPlainObject(page.header)) {
           if (page.header.id !== target.id) return undefined
           return { ...page, header: { ...page.header, id } }

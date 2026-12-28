@@ -1589,6 +1589,10 @@ test('draft HTTP requests send image bytes only to the selected Host and keep ol
   assert.deepEqual(relayCalls.at(-1), ['aaaaaaaa', 'session', 'createWithFirstMessage', {
     request: { ...request, text: `@[Session](${encodeSessionReferenceUri('shared-source')})` },
   }])
+  const identity = { ...request, text: mentioned.text.replace('dsh-session:', 'dsh-session-id:') }
+  assert.equal((await submit('bbbbbbbb', identity)).status, 400)
+  assert.equal((await submit('aaaaaaaa', identity)).status, 200)
+  assert.equal(relayCalls.at(-1)[3].request.text, `@[Session](${encodeSessionReferenceUri('shared-source').replace('dsh-session:', 'dsh-session-id:')})`)
   // A screenshot above the old text JSON cap must still reach the selected relay.
   const large = { ...payload, images: [{ ...screenshot, data: 'AAAA'.repeat(600_000) }] }
   assert.equal((await submit('aaaaaaaa', large)).status, 200)

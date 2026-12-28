@@ -1913,6 +1913,68 @@ test('commands/execute strings restore /plan references; a local one refuses (T4
   handle.uninstall()
 })
 
+test('identity references keep their scheme through prompt, queue, command and candidate routing', async t => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const { handle } = install(gateway, relay)
+  t.after(() => handle.uninstall())
+  const identity = id => `dsh-session-id:${Buffer.from(JSON.stringify(id)).toString('base64url')}`
+  const mention = id => `@[DSH 交付](${identity(id)})`
+  const mixed = id => `${mention(id)} ${identity(id)} ${encodeSessionReferenceUri(id)}`
+  const rpc = (name, args) => gateway.rpcBridge(name, { args }, undefined, undefined)
+  const text = mixed(VIRTUAL_ID)
+  const quoted = id => ({ type: 'text', text: mixed(id) + ' end', quoteRanges: [{ start: mixed(id).length + 1, end: mixed(id).length + 4 }] })
+  await rpc('session/prompt', { request: { sessionId: VIRTUAL_ID, content: [quoted(VIRTUAL_ID)] } })
+  assert.deepEqual(relay.invokes[0].args.request.content[0], quoted(LOCAL_ID))
+  await rpc('session/updateQueue', { request: { sessionId: VIRTUAL_ID, action: { kind: 'edit', content: [{ type: 'text', text }] } } })
+  assert.equal(relay.invokes[1].args.request.action.content[0].text, mixed(LOCAL_ID))
+  await rpc('commands/execute', { agentId: VIRTUAL_ID, line: '/plan', extra: [text] })
+  assert.equal(relay.invokes[2].args.extra[0], mixed(LOCAL_ID))
+  for (const id of [LOCAL_ID, toVirtual('ffffffff', LOCAL_ID)]) {
+    const refused = await rpc('commands/execute', { agentId: VIRTUAL_ID, line: `/plan ${mention(id)}` })
+    assert.equal(refused.error.code, 'remote-unsupported')
+  }
+  assert.equal(relay.invokes.length, 3)
+  relay.invokeValue = [{ sessionId: LOCAL_ID, mention: mention(LOCAL_ID) }]
+  const result = await rpc('sessionReferenceResolver/candidates', { agentId: VIRTUAL_ID, query: '' })
+  assert.equal(result.value[0].mention, mention(VIRTUAL_ID))
+  const { rewriteResult } = require('../lib/intercept.js')
+  const queue = rewriteResult('session/updateQueueAdvanced', { editContent: [{ type: 'text', text: mixed(LOCAL_ID) }] }, SERVER_ID)
+  assert.equal(queue.editContent[0].text, text)
+  assert.equal(decodeSessionReferenceUri('dsh-session-id:AAAA'), undefined)
+})
+
+test('only direct user identity tags are virtualized in live events, snapshots and pages', () => {
+  const { rewriteFrame, rewriteResult } = require('../lib/intercept.js')
+  const tag = id => `<session-identity>{"label":"DSH \\u003c交付","sessionId":"${id}","hint":"No snapshot"}</session-identity>`
+  const input = `📝 ${tag(LOCAL_ID)} <session-identity>bad</session-identity> ${tag('other')} quote`
+  const expected = input.replace(tag(LOCAL_ID), tag(VIRTUAL_ID)).replace(tag('other'), tag(toVirtual(SERVER_ID, 'other')))
+  const block = text => ({ type: 'text', text, quoteRanges: [{ start: text.length - 5, end: text.length }] })
+  const event = (kind, text) => ({ type: 'event', event: { type: 'user/message', data: { source: { kind }, content: [block(text)] } } })
+  const direct = event('user', input)
+  const recall = event('session-reference', input)
+  const assistant = event('user', input)
+  assistant.event.type = 'assistant/message'
+  const records = [direct, recall, assistant]
+  const output = [event('user', expected), recall, assistant]
+  const follow = frame => rewriteFrame('session/follow', frame, SERVER_ID)
+  assert.deepEqual(follow(direct), output[0])
+  assert.deepEqual(follow({ type: 'snapshot', header: { id: LOCAL_ID }, records }).records, output)
+  assert.deepEqual(follow({ type: 'snapshot-sync', mode: 'delta', records }).records, output)
+  assert.deepEqual(rewriteResult('session/page', { records }, SERVER_ID).records, output)
+  assert.deepEqual(direct, event('user', input), 'cached source records remain native')
+  const splice = id => {
+    const uri = encodeSessionReferenceUri(id)
+    const text = `@[A](${uri.replace('dsh-session:', 'dsh-session-id:')}) @[B](${uri}) quote`
+    const inserted = [event('user', text).event.data, event('dsh-agent-message', input).event.data]
+    return { type: 'event', event: { type: 'agent/inbox/spliced', data: { target: 'next-turn', inserted } } }
+  }
+  const raw = splice(LOCAL_ID)
+  assert.deepEqual(follow(raw), splice(VIRTUAL_ID))
+  assert.deepEqual(rewriteResult('session/page', { records: [raw] }, SERVER_ID).records, [splice(VIRTUAL_ID)])
+  assert.deepEqual(raw, splice(LOCAL_ID))
+})
+
 test('both ends share ONE codec and ONE scan rule module (T41a-fix2)', () => {
   const shared = require('../lib/session-reference.js')
   const server = require('../lib/relay-server.js')

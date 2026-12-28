@@ -51,9 +51,8 @@ export declare function bareSessionOnlyCommand(text: string): string | undefined
 export declare function detectDraftCompletion(text: string, caret: number, files?: readonly DraftFileReference[]): DraftCompletionToken | null;
 /** Quote paths with spaces. A directory drill leaves any opening quote live. */
 export declare function formatDraftFileMention(candidate: DraftFileCandidate, quoted: boolean, drill?: boolean): string | undefined;
-/** Encode the same JSON string and base64url payload as DSH's session URI. */
 export declare function formatDraftSessionMention({ id, label }: Pick<DraftCompletionSession, 'id' | 'label'>): string;
-/** Explicit snapshot URIs take precedence over stored file metadata. */
+/** Both native reference modes take precedence over stored file metadata. */
 export declare function draftNativeSessionReferenceSpans(text: string): {
     offset: number;
     length: number;

@@ -217,11 +217,12 @@ for (const [method, input, nativeInput, result, expected] of [
   assert.deepEqual(request, { ...input, ...extra })
 })
 
-test('shared draft source translates only structured references and preserves UTF-16 ranges in both directions', async t => {
+for (const scheme of ['dsh-session:', 'dsh-session-id:']) test(`shared draft translates structured ${scheme} references and preserves UTF-16 ranges in both directions`, async t => {
   const { relay, rpc } = setup(t)
-  const prefix = `📝 原文 ${encodeSessionReferenceUri(LOCAL_ID)} `
+  const encode = id => encodeSessionReferenceUri(id).replace('dsh-session:', scheme)
+  const prefix = `📝 原文 ${encode(LOCAL_ID)} `
   function document(id) {
-    const ref = `@[会话](${encodeSessionReferenceUri(id)})`
+    const ref = `@[会话](${encode(id)})`
     const text = prefix + ref + ' 与 @file'
     return { draft: { text, references: [
       { offset: prefix.length, length: ref.length, source: 'reference', appearance: 'session', label: '会话', ref, clipboardText: ref },

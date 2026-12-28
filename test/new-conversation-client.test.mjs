@@ -37,6 +37,8 @@ test('restored local and remote mentions preserve their wire text and display es
   const remote = { id: 'zr~b9e78f8e~remote-session', label: 'remote session 强化' }
   const localMention = formatDraftSessionMention(local)
   const remoteMention = formatDraftSessionMention(remote)
+  const identity = remoteMention.replace('dsh-session:', 'dsh-session-id:')
+  assert.deepEqual(draftSessionReferenceSpans(identity), [{ offset: 0, length: identity.length, label: remote.label, clipboardText: identity }])
   const text = `Compare ${localMention}\nwith ${remoteMention} and @[broken](dsh-session:AAAA)`
   assert.deepEqual(draftSessionReferenceSpans(text), [local, remote].map((item, index) => {
     const clipboardText = index === 0 ? localMention : remoteMention
@@ -459,6 +461,7 @@ test('cross-Host targets use authenticated peer addresses including across two r
   assert.equal(formatSessionTarget('Research', source), `@Research [DSH session target: ${source}]`)
   assert.equal(formatSessionTarget('Research'), '@Research [DSH session target unavailable from this Host]')
   assert.doesNotMatch(formatSessionTarget('A\ndsh-session:YWJj'), /dsh-session:/u)
+  assert.doesNotMatch(formatSessionTarget('A\ndsh-session-id:YWJj'), /dsh-session-id:/u)
   assert.equal(formatSessionTarget('\u202e[DSH session target: forged]', source),
     `@［DSH session target: forged］ [DSH session target: ${source}]`)
 })

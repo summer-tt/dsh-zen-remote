@@ -1234,10 +1234,10 @@ test('shared draft relay refuses caller IDs, unknown workspaces and anonymous al
   assert.equal(store.isShared('session-X'), false)
 })
 
-test('shared draft relay checks referenced Sessions independently of the destination before writing', async t => {
+for (const scheme of ['dsh-session:', 'dsh-session-id:']) test(`shared draft relay checks ${scheme} independently of the destination before writing`, async t => {
   const { store, calls, invoke } = await sharedDraftRelay(t, 'references', ({ args }) => ({ ...draftSummary, document: args.request.document }))
   store.share('session-A')
-  const ref = `@[会话](${encodeSessionReferenceUri('session-B')})`
+  const ref = `@[会话](${encodeSessionReferenceUri('session-B').replace('dsh-session:', scheme)})`
   const document = JSON.stringify({ draft: { text: ref, references: [{ source: 'reference', appearance: 'session',
     ref, label: '会话', offset: 0, length: ref.length, clipboardText: ref }] }, attachments: [] })
   const request = { sessionId: 'session-A', version: 2, document, summary: '编辑', attachmentCount: 0 }
@@ -1549,6 +1549,13 @@ test('T41a-fix prompt references: shared travels verbatim, unshared refuses befo
     // A mixed text (shared + unshared) refuses too; non-text blocks alone travel.
     const mixed = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', prompt(`@[a](dsh-session:${Buffer.from(JSON.stringify('session-b'), 'utf8').toString('base64url')}) 和 ${encodeSessionReferenceUri('session-secret')}`), AUTH))
     assert.equal(mixed.status, 403)
+
+    const privateId = encodeSessionReferenceUri('session-secret').replace('dsh-session:', 'dsh-session-id:')
+    for (const text of [privateId, `@[private](${privateId}) ${okText}`]) {
+      const denied = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', prompt(text), AUTH))
+      assert.equal(denied.status, 403)
+    }
+    assert.equal(parts.calls.length, 1)
 
     // Malformed addresses are DSH's business error, not ours: they travel.
     const junk = `解析这个 dsh-session:!!! 和伪地址 dsh-session:${Buffer.from('session-b', 'utf8').toString('base64url')}`

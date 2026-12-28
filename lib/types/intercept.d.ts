@@ -32,7 +32,7 @@
  *   maps by kind: `session` → `sessionId`, `subagent` → `parentSessionId`;
  *   the childSessionId is already the server's own id and passes through).
  *   Results and stream frames are rewritten field by field — never by whole
- *   string replacement, event bodies keep their own ids — per the verified
+ *   string replacement, including direct user references in events — per the verified
  *   0.2.0-rc.1 wire inventory (see the per-method notes on
  *   {@link rewriteFrame} / {@link rewriteResult}).
  * - the wire shapes the host MANDATES are honored: every failure envelope

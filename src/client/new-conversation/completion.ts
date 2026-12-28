@@ -82,7 +82,7 @@ export function detectDraftCompletion(text: string, caret: number, files: readon
     // A completed quoted path or a canonical Session mention is already an
     // insertion, even when placed by paste instead of by this menu.
     const start = caret - at[1].length
-    if (quoted === null && (at[2].startsWith('"') || /^@\[(?:\\.|[^\\\]])*\]\(dsh-session:[A-Za-z0-9_-]+\)/u.test(text.slice(start)))) return null
+    if (quoted === null && (at[2].startsWith('"') || /^@\[(?:\\.|[^\\\]])*\]\(dsh-session(?:-id)?:[A-Za-z0-9_-]+\)/u.test(text.slice(start)))) return null
     const tail = text.slice(caret)
     const suffix = quoted === null
       ? (/^\S*/u.exec(tail)?.[0] ?? '').replace(/[.,;:!?，。；：！？]+$/u, '').length
@@ -113,23 +113,26 @@ export function formatDraftFileMention(candidate: DraftFileCandidate, quoted: bo
 }
 
 /** Encode the same JSON string and base64url payload as DSH's session URI. */
-export function formatDraftSessionMention({ id, label }: Pick<DraftCompletionSession, 'id' | 'label'>): string {
+function sessionPayload(id: string): string {
   const bytes = new TextEncoder().encode(JSON.stringify(id))
-  const payload = btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''))
+  return btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''))
     .replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '')
-  return `@[${label.replace(/[\\\]]/gu, '\\$&')}](dsh-session:${payload})`
 }
 
-/** Explicit snapshot URIs take precedence over stored file metadata. */
+export function formatDraftSessionMention({ id, label }: Pick<DraftCompletionSession, 'id' | 'label'>): string {
+  return `@[${label.replace(/[\\\]]/gu, '\\$&')}](dsh-session:${sessionPayload(id)})`
+}
+
+/** Both native reference modes take precedence over stored file metadata. */
 export function draftNativeSessionReferenceSpans(text: string) {
-  return Array.from(text.matchAll(/@\[((?:\\[\\\]]|[^\\\]\n])*)\]\(dsh-session:([A-Za-z0-9_-]+)\)/gu)).flatMap(match => {
+  return Array.from(text.matchAll(/@\[((?:\\[\\\]]|[^\\\]\n])*)\]\(dsh-session(?:-id)?:([A-Za-z0-9_-]+)\)/gu)).flatMap(match => {
     const [clipboardText, encodedLabel, payload] = match
     if (encodedLabel === undefined || payload === undefined) return []
     try {
       const bytes = Uint8Array.from(atob(payload.replaceAll('-', '+').replaceAll('_', '/')), char => char.charCodeAt(0))
       const id: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
       const label = encodedLabel.replace(/\\([\\\]])/gu, '$1')
-      if (typeof id !== 'string' || id === '' || formatDraftSessionMention({ id, label }) !== clipboardText) return []
+      if (typeof id !== 'string' || id === '' || sessionPayload(id) !== payload) return []
       return [{ offset: match.index, length: clipboardText.length, label, clipboardText }]
     } catch {
       return []

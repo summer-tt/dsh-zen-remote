@@ -12,7 +12,7 @@ import { DRAFT_SKILL_CANDIDATES_METHOD, draftSkillRows, draftSkillsUnsupported, 
 import { DRAFT_MODEL_CONTROLS_METHOD, parseDraftControlsAddress, parseDraftModelControls, type DraftControlsAddress, type DraftModelControls } from './new-conversation/model-controls.js'
 import type { RelayPool } from './relay-pool.js'
 import { RelayError } from './relay-client.js'
-import { SESSION_REFERENCE_URI, decodeSessionReferenceUri, encodeSessionReferenceUri } from './session-reference.js'
+import { mapSessionReferenceIds } from './session-reference.js'
 import { fromVirtual, toVirtual } from './virtual-id.js'
 import { MAX_DRAFT_REQUEST_BYTES } from './upload-limits.js'
 
@@ -47,16 +47,12 @@ async function bodyOf(req: IncomingMessage): Promise<Record<string, unknown>> {
 }
 
 function translatedPrompt(text: string, hostId: string): string {
-  for (const match of text.matchAll(SESSION_REFERENCE_URI)) {
-    const uri = match[1] ?? match[2]
-    const id = decodeSessionReferenceUri(uri)
-    if (id === undefined) continue
+  return mapSessionReferenceIds(text, id => {
     const virtual = fromVirtual(id)
-    if (virtual === undefined && hostId === 'local') continue
+    if (virtual === undefined && hostId === 'local') return id
     if (virtual === undefined || virtual.serverId !== hostId) throw new NewConversationError(400, 'remote-mismatch', 'The draft references a different Host')
-    text = text.replaceAll(uri, encodeSessionReferenceUri(virtual.id))
-  }
-  return text
+    return virtual.id
+  })
 }
 
 async function submitRemote(options: Options, hostId: string, request: NewConversationRequest): Promise<{ sessionId: string }> {
