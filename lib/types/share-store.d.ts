@@ -29,6 +29,8 @@ export interface ShareStoreOptions {
     now?: () => number;
 }
 export interface ShareStore {
+    /** Continuity of the persisted sharing grants, independent of transport restarts. */
+    historyEpoch(): string;
     /** Enable remote for a session. True when newly shared; false when it was
      * already shared (sharedAt stays put, lastActivityAt refreshes to now). */
     share(sessionId: string): boolean;

@@ -1328,6 +1328,37 @@ test('T43: the ladder walks 1/2/5/10/30/30s and resets to 1s after a success', a
   } finally { await relay.stop() }
 })
 
+test('Host restart retries an established connection every second with jitter for one minute, then backs off', async t => {
+  const clock = fakeClock()
+  let available = true
+  const client = createRelayClient({
+    getServerUrl: () => 'https://peer.invalid', getToken: () => 'test', clock,
+    fetchImpl: async () => available ? Response.json(HANDSHAKE_OK()[1]) : Response.json({ ok: false }, { status: 503 }),
+  })
+  t.after(() => client.stop())
+  await client.connect()
+  clock.advance(120_000)
+  available = false
+  clock.setRandom(0.5)
+  await assert.rejects(client.connect(), { code: 'offline' })
+  const start = clock.now()
+  const retry = async () => {
+    assert.notEqual(client.nextRetryAt, null)
+    clock.advance(client.nextRetryAt - clock.now())
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  while (clock.now() - start < 60_000) {
+    assert.equal(client.nextRetryAt - clock.now(), 1100, `elapsed ${clock.now() - start} ms`)
+    await retry()
+  }
+  for (let i = 0; i < 6; i++) await retry()
+  assert.equal(client.nextRetryAt - clock.now(), 33_000)
+  available = true
+  await retry()
+  assert.equal(client.state, 'online')
+  assert.equal(client.nextRetryAt, null)
+})
+
 test('T43: the jitter adds 0–20% to each wait', async () => {
   const relay = await startFakeRelay()
   const clock = fakeClock()
