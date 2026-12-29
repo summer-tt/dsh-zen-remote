@@ -366,6 +366,8 @@ Host plugins can inject `zenRemote` and return the disposer from `ctx.effect(() 
 
 The handshake advertises live registrations. Peers without a matching operation retain the existing native route. Conflicting declarations and stale negotiated calls fail without retry. These callbacks apply only to negotiated calls. Keep access control in Zen and the target Host because older clients can still use native routes.
 
+On a local Client with `sessionHosts`, inject `zenSessionHostAdapters` version 1 and register a synchronous factory using `scope.effect(() => service.register(factory))`. Zen owns the single Provider, directory subscription, icons and workspace picker. The factory receives one target's native catalog reader, scoped ID converters, optional allocator and lifetime signal. Preserve the target reference, draft scope and picker. Disposal restores the built-in adapter and cancels outstanding work without resending writes. LAN shells and older Clients without this service retain their existing behavior.
+
 ---
 
 ## 5. Mobile PWA &amp; Lock-Screen Push
