@@ -444,6 +444,8 @@ export function normalizeDeclaration(input: unknown): NormalizedDeclaration {
  * conditional code. Exported as a TYPE only — no Context augmentation, so
  * nothing here leaks into compositions without this plugin. */
 export interface ZenRemoteService {
+  /** Register a negotiated policy for native relay operations. Dispose on unload. */
+  registerRelay(extension: import('./relay-extensions.js').RelayExtension): () => void
   readonly supportsHostLocator: true
   readonly agentSessions: AgentSessionsService
   /** Register this process's bridge declaration. Throws on an illegal

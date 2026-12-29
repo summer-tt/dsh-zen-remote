@@ -2054,6 +2054,25 @@ test('T59: the periodic info refresh folds the current Host identity and device 
   } finally { await relay.stop() }
 })
 
+test('relay extensions refresh the advertised generation and disappear without reconnecting', async t => {
+  const clock = fakeClock()
+  const relay = await startFakeRelay()
+  t.after(() => relay.stop())
+  const { client } = makeClient(relay.port, { clock, infoRefreshMs: 30_000 })
+  const offer = { plugin: 'remote-enhance', operation: 'allocateBlank', version: 1, generation: '1'.repeat(32) }
+  const payload = { ok: true, relayProtocol: 1, serverId: 'abcd1234', serverName: 'fixture', dshVersion: '9.9.9-test', fingerprints: {}, relayExtensions: [offer] }
+  relay.scenario.handshake = () => [200, payload]
+  await client.connect()
+  assert.deepEqual(client.handshakeInfo.relayExtensions, [offer])
+  offer.generation = '2'.repeat(32)
+  clock.advance(30_000)
+  await waitFor(() => client.handshakeInfo.relayExtensions?.[0].generation === offer.generation)
+  delete payload.relayExtensions
+  clock.advance(30_000)
+  await waitFor(() => client.handshakeInfo.relayExtensions === undefined)
+  assert.equal(client.state, 'online')
+})
+
 test('PB-2: the info refresh folds a changed plugins table — a consent flip needs no reconnect', async () => {
   const clock = fakeClock()
   const relay = await startFakeRelay()

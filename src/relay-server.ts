@@ -277,6 +277,7 @@ export interface RelayHandlerOptions {
   /** Whether the current SessionController enforces an exact turn on prompt admission. */
   supportsExpectedPromptTurn?: () => boolean
   supportsSharedDrafts?: () => boolean
+  relayExtensions?: import('./relay-extensions.js').RelayExtensions
   /** Core must filter by the original Session before pagination, counting or mutation. */
   getDraftStashService?: () => object | undefined
   /** Whether the current SessionController implements the advanced queue RPC. */
@@ -1746,6 +1747,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         ok: true,
         relayProtocol: RELAY_PROTOCOL,
         serverId: serverInfo.serverId,
+        relayExtensions: options.relayExtensions?.offers(),
         ...readServerIdentity(),
         dshVersion: serverInfo.dshVersion,
         ...(options.createWithFirstMessage === undefined ? {} : { supportsCreateDraft: true, supportsCreateDraftImages: true, supportsDraftSessionReferences: true }),
@@ -1860,8 +1862,15 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       const body = await readBodyOrRespond(req, res, MAX_INVOKE_BODY_BYTES)
       if (body === undefined) return
       const namespace = body.namespace
-      const method = body.method
-      const args = body.args
+      const wireMethod = body.method
+      const extension = typeof wireMethod === 'string' && wireMethod.startsWith('ext.') && typeof namespace === 'string'
+        ? options.relayExtensions?.target(namespace, wireMethod, body.args, false) : undefined
+      if (typeof wireMethod === 'string' && wireMethod.startsWith('ext.') && !extension) {
+        responseJson(res, 403, { ok: false, error: { code: 'remote-unsupported' } })
+        return
+      }
+      const method = extension?.method ?? wireMethod
+      const args = extension?.args ?? body.args
       if (
         typeof namespace !== 'string' ||
         namespace === '' ||
@@ -2014,6 +2023,11 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       }
       res.on('close', onClientGone)
       if (res.destroyed) onClientGone()
+      const retireExtension = () => {
+        hangUp.abort()
+        res.destroy()
+      }
+      extension?.signal.addEventListener('abort', retireExtension, { once: true })
       const isFork = (namespace === 'session' || namespace === 'sidechat') && method === 'fork'
       const isRewind = namespace === 'rewind' && method === 'rewind'
       let unsharedDuringCreation: Set<string> | undefined
@@ -2030,6 +2044,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       const draftReferences = new Set<string>()
       let preferencesAuthorized: (() => boolean) | undefined
       try {
+        if (extension?.signal.aborted) return retireExtension()
         if (namespace === 'session' && (method === 'modelPreferences' || method === 'resetModelPreferences')) {
           if (!isPlainObject(args) || Object.keys(args).length !== 1 || !isPlainObject(args.request) ||
               !validPreferenceRequest(method, args.request) || typeof args.request.sessionId !== 'string') {
@@ -2717,6 +2732,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         }
       } finally {
         stopDraftWatch?.()
+        extension?.signal.removeEventListener('abort', retireExtension)
         res.off('close', onClientGone)
         for (const id of historyPageIds) {
           const pending = pendingHistoryPages.get(id)
@@ -3508,8 +3524,15 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       const body = await readBodyOrRespond(req, res)
       if (body === undefined) return
       const namespace = body.namespace
-      const method = body.method
-      const args = body.args
+      const wireMethod = body.method
+      const extension = typeof wireMethod === 'string' && wireMethod.startsWith('ext.') && typeof namespace === 'string'
+        ? options.relayExtensions?.target(namespace, wireMethod, body.args, true) : undefined
+      if (typeof wireMethod === 'string' && wireMethod.startsWith('ext.') && !extension) {
+        responseJson(res, 403, { ok: false, error: { code: 'remote-unsupported' } })
+        return
+      }
+      const method = extension?.method ?? wireMethod
+      const args = extension?.args ?? body.args
       if (
         typeof namespace !== 'string' ||
         namespace === '' ||
@@ -4067,13 +4090,14 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           )
         }
         openStreamKills.add(killThisStream)
+        extension?.signal.addEventListener('abort', killThisStream, { once: true })
         tableUnsubscribers.add(unsubscribe)
 
         const firstInaccessible = decision.sessionIds.find((id) => !isAccessible(id))
         const restartReason = serverClosedReason
 
         try {
-          if (restartReason !== null) {
+          if (restartReason !== null || extension?.signal.aborted) {
             killThisStream()
           } else if (firstInaccessible !== undefined) {
             hangUp.abort()
@@ -4178,6 +4202,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           if (eventsSub?.historyService !== undefined) hangUp.abort()
           companionAbort?.abort()
           openStreamKills.delete(killThisStream)
+          extension?.signal.removeEventListener('abort', killThisStream)
           clearInterval(heartbeat)
           unsubscribe()
           tableUnsubscribers.delete(unsubscribe)

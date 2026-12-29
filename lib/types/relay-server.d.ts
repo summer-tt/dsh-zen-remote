@@ -136,6 +136,7 @@ export interface RelayHandlerOptions {
     /** Whether the current SessionController enforces an exact turn on prompt admission. */
     supportsExpectedPromptTurn?: () => boolean;
     supportsSharedDrafts?: () => boolean;
+    relayExtensions?: import('./relay-extensions.js').RelayExtensions;
     /** Core must filter by the original Session before pagination, counting or mutation. */
     getDraftStashService?: () => object | undefined;
     /** Whether the current SessionController implements the advanced queue RPC. */
