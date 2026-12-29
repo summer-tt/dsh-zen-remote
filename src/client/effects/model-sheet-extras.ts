@@ -32,6 +32,21 @@ const EXTRAS_SELECTOR = [
 
 const VISION_SELECTOR = '[data-vision-router-mode-toggle]'
 
+// CSS module suffixes are shared by unrelated views (including directory
+// suggestions). Only accept named input slots or the toolbar's own groups.
+function isToolbarExtra(node: Element): boolean {
+  if (node.closest('[data-trigger-menu]')) return false
+  const parent = node.parentElement
+  if (!parent) return false
+  const slot = (parent.hasAttribute('data-slot-item') ? parent.parentElement : parent)?.getAttribute('data-slot')
+  if (slot === 'conversation.input.left' || slot === 'conversation.input.right') return true
+
+  const row = parent.closest('[class$="_row"]')
+  if (!row || !row.querySelector(':scope > [class$="_tools"]')) return false
+  const group = parent.matches('[class$="_standardControls"]') ? parent.parentElement : parent
+  return group === row || group?.parentElement === row
+}
+
 /**
  * On the input.right CONTAINER while the effect manages any of its children,
  * and on the strip itself. It is the styling hook for both halves in
@@ -141,7 +156,7 @@ export function installModelSheetExtras(ctx: ClientContext): void {
     const bars = new Map<Element, BarState>()
 
     const collect = (bar: Element, state: BarState): Element[] => {
-      const controls = Array.from(bar.querySelectorAll(EXTRAS_SELECTOR))
+      const controls = Array.from(bar.querySelectorAll(EXTRAS_SELECTOR)).filter(isToolbarExtra)
       for (const { node } of state.parked) {
         if (node.isConnected && !controls.includes(node)) controls.push(node)
       }
@@ -221,7 +236,13 @@ export function installModelSheetExtras(ctx: ClientContext): void {
 
     const syncBar = (bar: Element, state: BarState): boolean => {
       state.parked = state.parked.filter(({ node, placeholder }) => {
-        if (node.isConnected) return true
+        if (node.isConnected && isInside(bar, placeholder)) return true
+        // A slot can unmount while its control is still connected in the strip.
+        if (node.parentElement?.getAttribute('data-mobile-nav') === 'composer-chips') {
+          if (placeholder.parentNode) placeholder.parentNode.insertBefore(node, placeholder)
+          else node.remove()
+        }
+        node.removeAttribute(EXTRA)
         placeholder.remove()
         return false
       })

@@ -135,10 +135,19 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
       if (this.parentNode) this.parentNode.removeChild(this)
     }
     matches(sel) {
+      if (sel === '[class$="_standardControls"]') return this.attrs.class?.endsWith('_standardControls')
       if (sel === '[data-vision-router-mode-toggle]') return 'data-vision-router-mode-toggle' in this.attrs
       return false
     }
+    closest(sel) {
+      for (let el = this; el; el = el.parentElement) {
+        if (sel === '[data-trigger-menu]' && el.hasAttribute('data-trigger-menu')) return el
+        if (sel === '[class$="_row"]' && el.attrs.class?.endsWith('_row')) return el
+      }
+      return null
+    }
     querySelector(sel) {
+      if (sel === ':scope > [class$="_tools"]') return this.children.find(el => el.attrs.class?.endsWith('_tools')) ?? null
       for (const c of this.children) {
         if (matchesSimple(c, sel)) return c
         const nested = c.querySelector(sel)
@@ -348,6 +357,7 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
   assert.ok(extrasSrc.includes(':not([class*="_trailing "])'), 'EXTRAS_SELECTOR must spare _trailing _trailingActive from _row > *')
 
   const row = new FakeNode('DIV', { class: 'abc_row' })
+  row.appendChild(new FakeNode('DIV', { class: 'abc_tools' }))
   const trailing = new FakeNode('DIV', { class: 'abc_trailing' })
   const activityIdle = new FakeNode('DIV', { class: 'abc_activity' })
   const activityExpanded = new FakeNode('DIV', { class: 'abc_activityExpanded' })
@@ -363,6 +373,41 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
   assert.equal(primary.parentElement, trailing)
   assert.equal(trailing.parentElement, row)
   assert.equal(root.querySelector('[data-mobile-nav="composer-chips"]'), null)
+
+  // Keep directory hints in the menu across filtering, cancellation and reopening.
+  const chip = trailing.appendChild(new FakeNode('BUTTON'))
+  for (const attrs of [{ 'data-trigger-menu': '' }, {}, { 'data-trigger-menu': '' }]) {
+    const menu = bar.appendChild(new FakeNode('DIV', attrs))
+    const option = menu.appendChild(new FakeNode('BUTTON', { role: 'option' }))
+    const hints = option.appendChild(new FakeNode('SPAN', { class: 'menu_trailing' }))
+    for (const tag of ['SPAN', 'KBD', 'SPAN']) hints.appendChild(new FakeNode(tag))
+    if (menu.hasAttribute('data-trigger-menu')) {
+      const nested = menu.appendChild(new FakeNode('DIV', { class: 'menu_row' }))
+      nested.appendChild(new FakeNode('DIV', { class: 'menu_tools' }))
+      nested.appendChild(new FakeNode('BUTTON'))
+    }
+    moCallback()
+    assert.equal(hints.children.filter(el => el.tagName !== '#comment').length, 3)
+    assert.equal(chip.parentElement.getAttribute('data-mobile-nav'), 'composer-chips')
+    assert.equal(chip.parentElement.children.length, 1)
+    option.remove()
+    menu.appendChild(new FakeNode('BUTTON', { role: 'option' }))
+    moCallback()
+    menu.remove()
+    moCallback()
+    assert.equal(chip.parentElement.children.length, 1)
+  }
+  const temporary = rightSlot.appendChild(new FakeNode('DIV', { 'data-slot-item': '' }))
+  const stale = temporary.appendChild(new FakeNode('BUTTON'))
+  moCallback()
+  assert.equal(stale.parentElement, chip.parentElement)
+  temporary.remove()
+  moCallback()
+  assert.equal(stale.isConnected, false)
+  assert.equal(stale.hasAttribute('data-zen-composer-extra'), false)
+  assert.equal(chip.parentElement.children.length, 1)
+  chip.remove()
+  moCallback()
 
   // Active voice recording: _trailing gains `_trailingActive` while a chip sits in input.right.
   trailing.setAttribute('class', 'abc_trailing abc_trailingActive')
