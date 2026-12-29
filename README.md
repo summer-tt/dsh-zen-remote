@@ -150,7 +150,7 @@ Add the dependency to the profile's `package.json` (`~/.dsh/profiles/desktop` fo
 // ~/.dsh/profiles/desktop/package.json
 {
   "dependencies": {
-    "dsh-zen-remote": "^3.1.2+14.5"        // for local development: "link:/path/to/dsh-zen-remote"
+    "dsh-zen-remote": "^3.1.2+15.0"        // for local development: "link:/path/to/dsh-zen-remote"
   },
   "dsh": {
     "profile": {
@@ -357,6 +357,14 @@ Third-party DSH plugins whose session panels query their own backend routes on D
 4. **Fail-Closed Guarantee**: any failure (`not-on-server`, `version-mismatch`, `declaration-mismatch`, `consent-off`, `route-denied`, `bad-query`, `offline`, etc.) returns a uniform `503` (`x-zen-remote: unbridged`) — remote panels **never** fall back to local machine data.
 
 See the full specification in [Plugin Bridge Guide](docs/plugin-bridge.md).
+
+### Session relay extensions
+
+Host plugins can inject `zenRemote` and return the disposer from `ctx.effect(() => ctx.zenRemote.registerRelay(extension))`. A `RelayExtension` declares a plugin name, a positive integer protocol version and a nonempty list of operations from `allocateBlank`, `readDraft`, `writeDraft`, `listDrafts`, `draftBlob`, `draftStash` and `followDraft`. One registration owns each operation. Duplicate registrations fail atomically. Disposal cancels active requests and streams for that registration.
+
+`accept(operation, args, side)` must return `true` synchronously for both `source` and `target`. It receives a detached native request. An optional `codec` supplies synchronous `encode(operation, nativeArgs)` and `decode(operation, wireArgs)` functions returning JSON objects. Change the version when changing the wire representation. Zen validates decoded arguments using the native operation's permissions and maps response IDs. Plugins cannot select arbitrary Core methods.
+
+The handshake advertises live registrations. Peers without a matching operation retain the existing native route. Conflicting declarations and stale negotiated calls fail without retry. These callbacks apply only to negotiated calls. Keep access control in Zen and the target Host because older clients can still use native routes.
 
 ---
 

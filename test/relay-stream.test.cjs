@@ -181,6 +181,7 @@ function makeParts(name, { shared = [], overrides = {}, heartbeatMs, endDrainTim
     gateway: fake.gateway,
     streamDiagnostics: overrides.streamDiagnostics,
     supportsSharedDrafts: overrides.supportsSharedDrafts,
+    relayExtensions: overrides.relayExtensions,
     serverInfo: {
       serverId: loadServerId(home),
       serverName: () => currentServerName,
@@ -638,6 +639,26 @@ for (const shared of [false, true]) test(`shared draft relay protects references
     await open.done
     assert.equal(open.lines.at(-1).type, 'error')
   } finally { await server.stop() }
+})
+
+test('disposing a negotiated draft subscription closes its upstream and rejects the stale generation', { timeout: 5000 }, async t => {
+  const { RelayExtensions } = require('../lib/relay-extensions.js')
+  const relayExtensions = new RelayExtensions()
+  const off = relayExtensions.register({ plugin: 'remote-enhance', version: 1, operations: ['followDraft'], accept: () => true })
+  const parts = makeParts('extension-follow', { shared: ['session-a'], overrides: { relayExtensions, supportsSharedDrafts: () => true } })
+  const server = await startServer(parts.handler)
+  t.after(() => server.stop())
+  const method = `ext.${relayExtensions.offers()[0].generation}.followDraft`
+  const body = { namespace: 'session', method, args: { request: { sessionId: 'session-a' } } }
+  const open = await openStream(server, body)
+  assert.equal(open.status, 200)
+  assert.equal(parts.streams[0].call.method, 'followDraft')
+  off()
+  await open.done
+  assert.equal(parts.streams[0].aborted, true)
+  const retry = await server.fetch('/_dsh/zen-remote/relay/v1/stream', post('/s', body, AUTH))
+  assert.equal(retry.status, 403)
+  assert.equal(parts.streams.length, 1)
 })
 
 test('shared draft relay followDraft ends at revocation and denies a reconnect', async () => {

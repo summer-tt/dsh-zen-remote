@@ -46,6 +46,7 @@
  */
 
 import { createHash } from 'node:crypto'
+import { parseRelayOffers, type RelayOffers } from './relay-extensions.js'
 import { promisify } from 'node:util'
 import { gunzip } from 'node:zlib'
 
@@ -234,6 +235,7 @@ export interface RelayHandshake {
   supportsVerifiedHistoryWindow?: true
   supportsExpectedPromptTurn?: true
   sharedDraftsVersion?: 1
+  relayExtensions?: RelayOffers
   draftStashVersion?: 1
   queueActionsVersion?: 2
   supportsAsyncCompact?: true
@@ -1334,6 +1336,8 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     const queueActionsVersion = payload.queueActionsVersion === 2 ? 2 : undefined
     if (queueActionsVersion !== previous.queueActionsVersion) changed = true
     const sharedDraftsVersion = payload.sharedDraftsVersion === 1 ? 1 : undefined
+    const relayExtensions = parseRelayOffers(payload.relayExtensions)
+    if (JSON.stringify(relayExtensions) !== JSON.stringify(previous.relayExtensions)) changed = true
     if (sharedDraftsVersion !== previous.sharedDraftsVersion) changed = true
     const draftStashVersion = payload.draftStashVersion === 1 ? 1 : undefined
     if (draftStashVersion !== previous.draftStashVersion) changed = true
@@ -1346,6 +1350,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       supportsExpectedPromptTurn: _previousPromptSupport,
       queueActionsVersion: _previousQueueVersion,
       sharedDraftsVersion: _previousDraftVersion,
+      relayExtensions: _previousExtensions,
       draftStashVersion: _previousStashVersion,
       supportsAsyncCompact: _previousCompactSupport,
       ...previousInfo
@@ -1357,6 +1362,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       ...(supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
       ...(queueActionsVersion === 2 ? { queueActionsVersion } : {}),
       ...(sharedDraftsVersion === 1 ? { sharedDraftsVersion } : {}),
+      ...(relayExtensions && { relayExtensions }),
       ...(draftStashVersion === 1 ? { draftStashVersion } : {}),
       ...(supportsAsyncCompact === true ? { supportsAsyncCompact: true } : {}),
       serverName,
@@ -1738,6 +1744,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         ...(payload.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
         ...(payload.queueActionsVersion === 2 ? { queueActionsVersion: 2 } : {}),
         ...(payload.sharedDraftsVersion === 1 ? { sharedDraftsVersion: 1 } : {}),
+        ...(payload.relayExtensions !== undefined && { relayExtensions: parseRelayOffers(payload.relayExtensions) }),
         ...(payload.draftStashVersion === 1 ? { draftStashVersion: 1 } : {}),
         ...(payload.supportsAsyncCompact === true ? { supportsAsyncCompact: true } : {}),
         // T59: the gateway's record of THIS device's name, when the server

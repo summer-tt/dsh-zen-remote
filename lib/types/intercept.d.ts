@@ -346,6 +346,7 @@ export interface InstallInterceptOptions {
     streamDiagnostics?: import('./stream-diagnostics.js').StreamDiagnostics;
     raw: object;
     sessionHostDirectory?: Pick<import('./session-host-directory-source.js').SessionHostDirectorySource, 'draftRoute' | 'nativeCreateRoute'>;
+    relayExtensions?: import('./relay-extensions.js').RelayExtensions;
     diagnostic?: ConnectionDiagnostic;
     /** The local Core supplies the client that consumes the merged control stream. */
     localDshVersion?: string;

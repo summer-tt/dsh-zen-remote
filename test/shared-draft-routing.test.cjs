@@ -6,11 +6,11 @@ const { RelayError } = require('../lib/relay-client.js')
 const { encodeSessionReferenceUri } = require('../lib/relay-server.js')
 const { SERVER_ID, LOCAL_ID, VIRTUAL_ID, FakeTypertGateway, createFakeRelay, install, drained } = require('./helpers/intercept-harness.cjs')
 
-function setup(t, supported = true) {
+function setup(t, supported = true, relayExtensions) {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()
   if (supported) relay.handshakeInfo.sharedDraftsVersion = 1
-  const { handle } = install(gateway, relay)
+  const { handle } = install(gateway, relay, { relayExtensions })
   t.after(() => handle.uninstall())
   const rpc = (method, request) => gateway.rpcBridge(`session/${method}`, { args: { request } }, undefined, undefined)
   return { gateway, relay, rpc }
@@ -18,6 +18,65 @@ function setup(t, supported = true) {
 
 const workspaceId = toVirtual(SERVER_ID, 'work')
 const agentPreset = toVirtual(SERVER_ID, 'coder')
+const { RelayExtensions, parseRelayOffers } = require('../lib/relay-extensions.js')
+const policy = { plugin: 'remote-enhance', version: 1, operations: ['allocateBlank'], accept: () => true }
+
+test('relay registration is atomic, disposable and bound to one generation', () => {
+  const registry = new RelayExtensions()
+  const off = registry.register(policy)
+  assert.throws(() => registry.register({ ...policy, operations: ['readDraft', 'allocateBlank'] }))
+  assert.throws(() => registry.register({ ...policy, operations: ['prompt'] }))
+  assert.throws(() => registry.register({ ...policy, operations: ['readDraft', 'readDraft'] }))
+  const offers = registry.offers()
+  assert.equal(offers.length, 1)
+  assert.equal(parseRelayOffers([...offers, ...offers]), undefined)
+  assert.equal(parseRelayOffers([{ ...offers[0], generation: 'bad' }]), undefined)
+  const live = registry.source('session', 'allocateBlank', {}, parseRelayOffers(offers))
+  assert.equal(registry.target('session', live.method, {}, true), undefined)
+  off()
+  assert.equal(live.signal.aborted, true)
+  registry.register(policy)
+  off()
+  assert.equal(registry.offers().length, 1)
+  assert.equal(registry.target('session', live.method, {}, false), undefined)
+  registry.dispose()
+  assert.equal(registry.offers(), undefined)
+  assert.throws(() => registry.register(policy))
+})
+
+test('negotiated allocation keeps native fields, virtual result and never repeats an uncertain write', async t => {
+  const registry = new RelayExtensions()
+  const remote = new RelayExtensions()
+  remote.register(policy)
+  const seen = []
+  const off = registry.register({ ...policy, accept(op, args, side) {
+    seen.push([op, args.request.workspaceId, side]); args.request.workspaceId = 'ignored'; return true
+  } })
+  const { relay, rpc, gateway } = setup(t, true, registry)
+  const request = { workspaceId, agentPreset, openRequestId: 'open-1' }
+  relay.invokeValue = { sessionId: LOCAL_ID, replayed: false }
+  assert.equal((await rpc('allocateBlank', request)).ok, true)
+  assert.equal(relay.invokes[0].method, 'allocateBlank')
+  relay.handshakeInfo.relayExtensions = remote.offers().map(row => ({ ...row, version: 2 }))
+  assert.equal((await rpc('allocateBlank', request)).ok, false)
+  assert.equal(relay.invokes.length, 1)
+  relay.handshakeInfo.relayExtensions = remote.offers()
+  assert.equal((await rpc('allocateBlank', request)).value.sessionId, VIRTUAL_ID)
+  const call = relay.invokes[1]
+  assert.equal(remote.target('session', call.method, call.args, false).method, 'allocateBlank')
+  assert.equal(call.args.request.workspaceId, 'work')
+  assert.deepEqual(seen, [['allocateBlank', 'work', 'source']])
+  const pending = Promise.withResolvers()
+  relay.invokeValue = pending.promise
+  const waiting = rpc('allocateBlank', { ...request, openRequestId: 'open-2' })
+  await new Promise(resolve => setImmediate(resolve))
+  off()
+  pending.resolve({ sessionId: LOCAL_ID, replayed: false })
+  assert.equal((await waiting).ok, false)
+  assert.equal(relay.invokes[2].signal.aborted, true)
+  assert.equal(relay.invokes.length, 3)
+  assert.deepEqual(gateway.rpcCalls, [])
+})
 const summary = { sessionId: LOCAL_ID, generation: 'gen-a', version: 5, updatedAt: 32, summary: '你好', attachmentCount: 0, viewers: 2 }
 const draft = { ...summary, document: JSON.stringify({ text: `保留原文 ${LOCAL_ID}`, refs: [] }) }
 const send = { sessionId: VIRTUAL_ID, requestId: 'send-1', mode: 'steer', content: [{ type: 'text', text: '你好' }], draftVersion: 5, draftGeneration: 'gen-a' }

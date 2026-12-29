@@ -156,6 +156,7 @@ function install(raw, relay, overrides = {}) {
   const handle = installIntercept({
     raw,
     relay,
+    relayExtensions: overrides.relayExtensions,
     getServerId: overrides.getServerId ?? (() => SERVER_ID),
     ...(overrides.getCurrentSession !== undefined ? { getCurrentSession: overrides.getCurrentSession } : {}),
     ...(overrides.clock !== undefined ? { clock: overrides.clock } : {}),

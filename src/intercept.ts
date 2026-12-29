@@ -853,6 +853,7 @@ export interface InstallInterceptOptions {
   streamDiagnostics?: import('./stream-diagnostics.js').StreamDiagnostics
   raw: object
   sessionHostDirectory?: Pick<import('./session-host-directory-source.js').SessionHostDirectorySource, 'draftRoute' | 'nativeCreateRoute'>
+  relayExtensions?: import('./relay-extensions.js').RelayExtensions
   diagnostic?: ConnectionDiagnostic
   /** The local Core supplies the client that consumes the merged control stream. */
   localDshVersion?: string
@@ -6223,6 +6224,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           // A later route close must not erase an acknowledgement of a queue mutation.
           value = await client.invoke(namespace, relayMethod, clone, signal, queueRoute.leg)
         } else {
+          const operation = nativeCreate ? 'create' : method
+          const extension = options.relayExtensions?.source(namespace, operation, clone, client.handshakeInfo?.relayExtensions)
+          if (extension === false) return failEnvelope(endpoint, 'remote-unsupported', copy().unsupported)
+          if (extension) signal = signal ? AbortSignal.any([signal, extension.signal]) : extension.signal
           value = historyRoute === undefined
             ? historyPageCacheable && historyRetrieval !== undefined && historyNamespace !== undefined && historyPageParams !== undefined
               ? await historyRetrieval.fetchPage({
@@ -6233,9 +6238,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
                   generation: historyRetrieval.generation(historyNamespace),
                   payload: { client, args: clone },
                 }, { signal })
-              : await client.invoke(namespace, nativeCreate ? 'create' : method, clone, signal)
+              : await client.invoke(namespace, extension?.method ?? operation, extension?.args ?? clone, signal)
             : await client.invoke(namespace, method, clone, historyRouteSignal(historyRoute, signal), historyRoute.leg,
               attestedPage ? historyRoute.shareEpoch : undefined)
+          if (extension?.signal.aborted) return failEnvelope(endpoint, 'remote-unsupported', copy().unsupported)
         }
       } finally {
         leaveFg()
@@ -8094,6 +8100,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       clone = structuredClone(args)
       const fields = allClientFields(endpoint)
       if (fields !== undefined) restoreRegisteredFields(fields, clone)
+      const extension = options.relayExtensions?.source(namespace, method, clone, client.handshakeInfo?.relayExtensions)
+      if (extension === false) throw new RelayError('remote-unsupported', copy().unsupported)
+      if (extension) signal = signal ? AbortSignal.any([signal, extension.signal]) : extension.signal
+      const wireMethod = extension?.method ?? method
+      const wireArgs = extension?.args ?? clone
       if (endpoint === 'session/followDraft') {
         if (client.handshakeInfo?.sharedDraftsVersion !== 1) throw new RelayError('remote-unsupported', copy().unsupported)
         const route = options.sessionHostDirectory?.draftRoute(serverId, client)
@@ -8148,7 +8159,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
                 ...(normalizedWindow !== undefined ? { uplinkWindow: normalizedWindow } : {}),
               },
             )
-          : client.openStream(namespace, method, clone, signal)
+          : client.openStream(namespace, wireMethod, wireArgs, signal)
         held = rewriteUpstream(
           endpoint,
           client,
@@ -8156,7 +8167,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           serverId,
           virtuals,
           signal,
-          (serving) => serving.openStream(namespace, method, clone, signal),
+          (serving) => serving.openStream(namespace, wireMethod, wireArgs, signal),
           followAddressValid ? rawFollowAddress : undefined,
           pressure,
         )

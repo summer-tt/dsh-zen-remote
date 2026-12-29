@@ -94,6 +94,8 @@ import { createRelayHandler, loadServerId, RELAY_PREFIX, resolveDshVersion } fro
 import { compareSemver, parseSemver, sanitizeConsoleOrigin } from './peer/version-sync.js'
 import type { RelayGateway, RelayHandler } from './relay-server.js'
 import { createBridgeRegistry, compareBridges } from './plugin-bridge.js'
+import { RelayExtensions } from './relay-extensions.js'
+export type { RelayExtension, RelayOperation } from './relay-extensions.js'
 import { createWizardHandler, WIZARD_ROUTE_PREFIX } from './wizard/routes.js'
 import type { WizardHandlerOptions } from './wizard/routes.js'
 import { createCaddyManager } from './wizard/caddy-process.js'
@@ -805,10 +807,12 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     warn: (text) => { logWarn('dsh-zen-remote plugin bridge: %s', text) },
   })
   bridgeRegistry = registry
+  const relayExtensions = new RelayExtensions()
   let peerEngineForAgentSessions: PeerEngine | undefined
   const agentSessionsRpc = createAgentSessionsRpc(() => peerEngineForAgentSessions, ctx, logWarn)
   try {
     const service: ZenRemoteService = {
+      registerRelay: extension => relayExtensions.register(extension),
       supportsHostLocator: true,
       agentSessions: agentSessionsRpc.service,
       bridge: (declaration: BridgeDeclaration) => registry.register(declaration),
@@ -819,6 +823,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   }
   ctx.effect(() => () => {
     if (bridgeRegistry === registry) bridgeRegistry = undefined
+    relayExtensions.dispose()
     return agentSessionsRpc.dispose()
   }, 'dsh-zen-remote: plugin bridge registry disposal')
   // Register adapters for installed packages. A plugin's own declaration takes precedence.
@@ -1911,6 +1916,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         const pluginLoopback = createPluginLoopback({ getTarget: getLoopbackTarget, getTokenUrl, loopbackSecret: pluginLoopbackSecret })
         const pluginConsent = effectivePluginConsent
         const handler = createRelayHandler({
+          relayExtensions,
           secret: relaySecret,
           store,
           diagnostic,
@@ -2648,6 +2654,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         return
       }
       const handle = installIntercept({
+        relayExtensions,
         streamDiagnostics,
         raw,
         diagnostic,

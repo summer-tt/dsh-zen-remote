@@ -44,6 +44,7 @@
  * the status route; listeners additionally hear about it through the same
  * notification channel the state changes use.
  */
+import { type RelayOffers } from './relay-extensions.js';
 import type { RelayCompatVerdict } from './fingerprint.js';
 import { type SelectableHostIcon } from './host-icons.js';
 import type { ServerPluginEntry } from './plugin-bridge.js';
@@ -107,6 +108,7 @@ export interface RelayHandshake {
     supportsVerifiedHistoryWindow?: true;
     supportsExpectedPromptTurn?: true;
     sharedDraftsVersion?: 1;
+    relayExtensions?: RelayOffers;
     draftStashVersion?: 1;
     queueActionsVersion?: 2;
     supportsAsyncCompact?: true;
