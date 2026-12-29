@@ -84,6 +84,9 @@ export interface WorkspaceAdderProps {
 
 export interface SessionHostLike {
   readonly ref: SessionHostRef
+  /** Optional synchronous vetoes on Zen-validated virtual IDs. Do not re-enter the Registry. */
+  ownsWorkspace?(id: string): boolean
+  ownsSession?(id: string): boolean
   renderWorkspaceAdder?(props: WorkspaceAdderProps): import('react').ReactNode
   readonly draftScope?: string
   readWorkspaces(signal: AbortSignal): Promise<SessionHostDirectoryWorkspaceBaseline>
@@ -584,7 +587,10 @@ export function createZenSessionHostProvider(
       }
       const previous = states.get(entry.hostId)
       if (previous !== undefined && previous.retired && previous.observation === entry.observation) continue
-      if (previous !== undefined && previous.observation === entry.observation) {
+      if (previous !== undefined && previous.observation === entry.observation
+          && previous.directory.serverId === entry.serverId
+          && previous.directory.workspaceEpoch === entry.workspaceEpoch
+          && previous.directory.draftScope === entry.draftScope) {
         previous.label = entry.label
         previous.phase = entry.phase
         nextStates.set(entry.hostId, previous)
@@ -741,11 +747,27 @@ export function createZenSessionHostProvider(
   function ownerOf(id: string, workspace: boolean): string | undefined {
     const parts = fromVirtual(id)
     if (!parts?.id) return undefined
-    const matches = [...states.values()].filter(state => !state.retired && state.directory.serverId === parts.serverId)
-    const owner = matches[0]
-    if (!owner || matches.length !== 1) return undefined
-    try { nativeId(owner.directory, id, workspace) } catch { return undefined }
-    return owner.hostId
+    let owner: AdapterState | undefined
+    for (const state of states.values()) {
+      if (state.retired || state.directory.serverId !== parts.serverId) continue
+      if (owner) return undefined
+      owner = state
+    }
+    if (!owner) return undefined
+    try {
+      nativeId(owner.directory, id, workspace)
+      const adapter = owner.adapter
+      const check = workspace ? adapter.ownsWorkspace : adapter.ownsSession
+      if (check !== undefined) {
+        if (snapshot.phase !== 'ready' || owner.phase !== 'ready' || typeof check !== 'function') return undefined
+        if (check.call(adapter, id) !== true) return undefined
+      }
+      // A synchronous callback can unregister its own factory before returning.
+      if (owner.retired || states.get(owner.hostId) !== owner) return undefined
+      return owner.hostId
+    } catch {
+      return undefined
+    }
   }
 
   const provider: SessionHostProviderLike = {

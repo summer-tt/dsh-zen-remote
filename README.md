@@ -368,6 +368,8 @@ The handshake advertises live registrations. Peers without a matching operation 
 
 On a local Client with `sessionHosts`, inject `zenSessionHostAdapters` version 1 and register a synchronous factory using `scope.effect(() => service.register(factory))`. Zen owns the single Provider, directory subscription, icons and workspace picker. The factory receives one target's native catalog reader, scoped ID converters, optional allocator and lifetime signal. Preserve the target reference, draft scope and picker. Disposal restores the built-in adapter and cancels outstanding work without resending writes. LAN shells and older Clients without this service retain their existing behavior.
 
+An adapter can narrow ownership with `ownsWorkspace(id)` and `ownsSession(id)`. Zen first matches a unique server and validates the virtual ID, including the Workspace epoch. A supplied method receives the complete virtual ID and must synchronously return `true` while the target is current. Failure, ambiguous identity and expired registrations leave the ID unclaimed. Omit either method to keep Zen's built-in checks for that ID type. Avoid calling the Registry from these methods because it may already be resolving ownership.
+
 ---
 
 ## 5. Mobile PWA &amp; Lock-Screen Push

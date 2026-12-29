@@ -54,6 +54,9 @@ export interface WorkspaceAdderProps {
 }
 export interface SessionHostLike {
     readonly ref: SessionHostRef;
+    /** Optional synchronous vetoes on Zen-validated virtual IDs. Do not re-enter the Registry. */
+    ownsWorkspace?(id: string): boolean;
+    ownsSession?(id: string): boolean;
     renderWorkspaceAdder?(props: WorkspaceAdderProps): import('react').ReactNode;
     readonly draftScope?: string;
     readWorkspaces(signal: AbortSignal): Promise<SessionHostDirectoryWorkspaceBaseline>;

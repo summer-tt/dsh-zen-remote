@@ -120,3 +120,79 @@ for (const early of [true, false]) test(`real remote-enhance ${early ? 'before' 
   assert.equal(subscriptions, 0)
   assert.equal(adapter(), undefined)
 })
+
+test('real adapter loses ownership and in-flight results on withdrawal and reconnects at the new epoch', async t => {
+  const { createZenSessionHostProvider } = await import('../../src/client/session-host-provider.ts')
+  const root = new Context()
+  const pending = Promise.withResolvers()
+  let hosts = []
+  let failure = false
+  const handle = createZenSessionHostProvider({ pollMs: 60_000, async fetchImpl(url, init) {
+    if (init.method === 'POST') return pending.promise
+    if (failure) throw new Error('offline')
+    return Response.json({ ok: true, value: { version: 1, hosts } })
+  } })
+  const { provider } = handle
+  const current = () => provider.resolve('node')
+  let stop = () => {}
+  t.after(async () => { stop(); await root.fiber.dispose(); handle.dispose() })
+  root.provide('sessionHosts', {
+    forWorkspace: id => provider.resolve(provider.hostForWorkspace(id)),
+    forSession: id => provider.resolve(provider.hostForSession(id)),
+  })
+  root.provide('zenSessionHostAdapters', handle.adapters)
+  const plugin = loadPlugin(root)
+  await plugin.await()
+  const peer = { hostId: 'node', label: 'node', phase: 'ready', observation: 'obs' }
+  const remote = { ...peer, serverId: '12345678', workspaceEpoch: 4, draftScope: 'paired', connectBlank: true }
+  const workspace = 'zr~12345678~#4~work'
+  const session = 'zr~12345678~s'
+  async function refresh(entries) {
+    stop()
+    hosts = entries
+    stop = provider.hosts.subscribe(() => {})
+    await tick()
+  }
+  await refresh([remote])
+  const active = current()
+  const enhanced = typeof active.ownsSession === 'function'
+  assert.equal(typeof active.ownsWorkspace === 'function', enhanced)
+  if (process.env.EXPECT_OWNERSHIP) assert.equal(enhanced, process.env.EXPECT_OWNERSHIP === 'yes')
+  t.diagnostic(`adapter ownership methods: ${enhanced ? 'present' : 'absent'}`)
+  assert.equal(provider.hostForWorkspace(workspace), 'node')
+  assert.equal(provider.hostForSession(session), 'node')
+  failure = true
+  await refresh([remote])
+  assert.equal(provider.hosts.getSnapshot().phase, 'error')
+  assert.equal(provider.hostForSession(session), enhanced ? undefined : 'node')
+  failure = false
+  await refresh([remote])
+  assert.equal(provider.hostForSession(session), 'node')
+  const read = current().readWorkspaces(new AbortController().signal)
+  await refresh([peer])
+  assert.equal(provider.hostForWorkspace(workspace), undefined)
+  assert.equal(provider.hostForSession(session), undefined)
+  if (enhanced) assert.equal(active.ownsSession(session), false)
+  pending.resolve(Response.json({ ok: true, value: { version: 1, value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } } }))
+  await assert.rejects(read, { code: 'session-host/target-changed' })
+  await refresh([{ ...remote, workspaceEpoch: 5, draftScope: 'repaired' }])
+  assert.equal(provider.hostForWorkspace(workspace), undefined)
+  assert.equal(provider.hostForWorkspace('zr~12345678~#5~work'), 'node')
+  assert.equal(provider.hostForSession(session), 'node')
+  assert.equal(current().draftScope, 'repaired')
+  const repaired = current()
+  await refresh([{ ...remote, workspaceEpoch: 5, draftScope: 'rotated' }])
+  assert.equal(current().draftScope, 'rotated')
+  assert.notEqual(current(), repaired)
+  if (enhanced) assert.equal(repaired.ownsSession(session), false)
+  const rotated = current()
+  await refresh([{ ...remote, workspaceEpoch: 6, draftScope: 'rotated' }])
+  assert.notEqual(current(), rotated)
+  assert.equal(provider.hostForWorkspace('zr~12345678~#5~work'), undefined)
+  const live = current()
+  await plugin.dispose()
+  if (enhanced) assert.equal(live.ownsWorkspace('zr~12345678~#6~work'), false)
+  assert.equal(provider.hostForWorkspace('zr~12345678~#6~work'), 'node')
+  await refresh([])
+  assert.equal(provider.hostForSession(session), undefined)
+})

@@ -900,6 +900,82 @@ test('old Core without sessionHosts never mounts the Provider and issues zero di
   assert.equal(stub.requests.some(request => request.url === ROUTE), false)
 })
 
+test('only a unique Zen-validated target can narrow ownership with a synchronous boolean', async t => {
+  const { createZenSessionHostProvider } = await load()
+  const stub = createFetchStub()
+  const handle = createZenSessionHostProvider({ fetchImpl: stub.fetchImpl, pollMs: 60_000 })
+  const { provider } = handle
+  let collected = collect(provider)
+  t.after(() => { collected.unsubscribe(); handle.dispose() })
+  const meta = { serverId: '12345678', workspaceEpoch: 4, connectBlank: true, draftScope: 'paired' }
+  const current = host('a', 'obs', meta)
+  const workspace = 'zr~12345678~#4~work'
+  const session = 'zr~12345678~session'
+  stub.requests[0].respond(snapshot([current]))
+  await waitFor(() => collected.latest().phase === 'ready')
+  const fallback = provider.resolve('a')
+  const calls = []
+  let decision = true
+  const off = handle.adapters.register(target => ({ ...fallback, ref: target.ref,
+    ownsWorkspace(id) { calls.push([this.ref.hostId, 'workspace', id]); return decision },
+    ownsSession(id) { calls.push([this.ref.hostId, 'session', id]); return decision },
+  }))
+  for (const invalid of ['work', 'zr~11111111~#4~work', 'zr~12345678~#3~work', 'zr~12345678~#4~',
+    'zr~12345678~#4~#4~work', 'zr~12345678~#4~zr~12345678~work']) {
+    assert.equal(provider.hostForWorkspace(invalid), undefined)
+  }
+  for (const invalid of ['session', 'zr~12345678~', 'zr~12345678~zr~12345678~session']) {
+    assert.equal(provider.hostForSession(invalid), undefined)
+  }
+  assert.deepEqual(calls, [])
+  assert.equal(provider.hostForWorkspace(workspace), 'a')
+  assert.equal(provider.hostForSession(session), 'a')
+  assert.deepEqual(calls, [['a', 'workspace', workspace], ['a', 'session', session]])
+  for (decision of [false, undefined, null, 1, 'true', Promise.resolve(true)]) {
+    assert.equal(provider.hostForWorkspace(workspace), undefined)
+    assert.equal(provider.hostForSession(session), undefined)
+  }
+  decision = true
+  const before = calls.length
+  collected.unsubscribe()
+  collected = collect(provider)
+  stub.requests.at(-1).respond(snapshot([current, host('b', 'other', meta)]))
+  await waitFor(() => collected.latest().hosts?.length === 2)
+  assert.equal(provider.hostForWorkspace(workspace), undefined)
+  assert.equal(provider.hostForSession(session), undefined)
+  assert.equal(calls.length, before)
+  off()
+  assert.equal(provider.hostForWorkspace(workspace), undefined)
+})
+
+test('missing ownership methods preserve legacy behavior, thrown checks and self-removal refuse ownership', async t => {
+  const { createZenSessionHostProvider } = await load()
+  const stub = createFetchStub()
+  const handle = createZenSessionHostProvider({ fetchImpl: stub.fetchImpl, pollMs: 60_000 })
+  const { provider } = handle
+  const collected = collect(provider)
+  t.after(() => { collected.unsubscribe(); handle.dispose() })
+  stub.requests[0].respond(snapshot([host('a', 'obs', {
+    serverId: '12345678', workspaceEpoch: 0, connectBlank: true, nativeCreate: true,
+  })]))
+  await waitFor(() => collected.latest().phase === 'ready')
+  const legacy = provider.resolve('a')
+  const workspace = 'zr~12345678~work'
+  const session = 'zr~12345678~session'
+  const remove = handle.adapters.register(target => ({ ...legacy, ref: target.ref,
+    ownsWorkspace() { throw new Error('stale') },
+  }))
+  assert.equal(provider.hostForWorkspace(workspace), undefined)
+  assert.equal(provider.hostForSession(session), 'a')
+  remove()
+  const off = handle.adapters.register(target => ({ ...legacy, ref: target.ref,
+    ownsSession() { off(); return true },
+  }))
+  assert.equal(provider.hostForWorkspace(workspace), 'a')
+  assert.equal(provider.hostForSession(session), undefined)
+  assert.equal(provider.hostForSession(session), 'a')
+})
+
 test('factory rollback leaves the current adapter live and stale removal cannot displace a successor', async t => {
   const { createZenSessionHostProvider } = await load()
   const stub = createFetchStub()
