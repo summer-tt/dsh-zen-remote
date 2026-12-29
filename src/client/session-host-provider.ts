@@ -369,6 +369,20 @@ function createAdapter(
   const { serverId, draftScope } = state.directory
   const virtual = (id: string) => serverId ? toVirtual(serverId, id) : id
   const workspace = (id: string) => virtual(workspacePrefix(state.directory) + id)
+  async function forwardBlank(
+    allocate: NonNullable<AdapterState['allocateBlank']>,
+    workspaceId: string, openRequestId: string, agentPreset: string | undefined,
+    lifetime: AbortSignal, cancellation: 'target-first' | 'first-abort',
+  ): Promise<string> {
+    const id = await allocate({ workspaceId, openRequestId, hostObservation: state.observation,
+      ...(agentPreset !== undefined && { agentPreset }) }, lifetime)
+    if (cancellation === 'target-first') assertAdapterCurrent(state)
+    lifetime.throwIfAborted()
+    const parts = fromVirtual(id)
+    if (!parts?.id || parts.serverId !== serverId) throw invalidResultError('Session belongs to another Host')
+    return id
+  }
+
   const renderAdder = state.renderWorkspaceAdder
   const base = {
     ref: state.ref,
@@ -400,12 +414,7 @@ function createAdapter(
         }
         const lifetime = AbortSignal.any([signal, state.controller.signal])
         lifetime.throwIfAborted()
-        const result = await allocate({ workspaceId, openRequestId, hostObservation: state.observation,
-          ...(agentPreset !== undefined && { agentPreset }) }, lifetime)
-        lifetime.throwIfAborted()
-        const parts = fromVirtual(result)
-        if (parts?.serverId !== serverId || !parts.id) throw invalidResultError('Session belongs to another Host')
-        return result
+        return forwardBlank(allocate, workspaceId, openRequestId, agentPreset, lifetime, 'first-abort')
       } }),
     }))
     if (adapter?.ref !== state.ref || adapter.draftScope !== base.draftScope ||
@@ -445,14 +454,10 @@ function createAdapter(
       if (request.resumeSessionId !== undefined || !request.openRequestId?.trim()) throw invalidRequestError('Expected an independent Session allocation')
       const lifetime = AbortSignal.any([signal, state.controller.signal])
       lifetime.throwIfAborted()
-      const id = await state.allocateBlank({ workspaceId: workspace(nativeId(state.directory, request.workspaceId, true)),
-        openRequestId: request.openRequestId, hostObservation: state.observation,
-        ...(request.agentPreset === undefined ? {} : { agentPreset: virtual(nativeId(state.directory, request.agentPreset)) }),
-      }, lifetime)
-      assertAdapterCurrent(state)
-      lifetime.throwIfAborted()
-      if (fromVirtual(id)?.serverId !== serverId || !fromVirtual(id)?.id) throw invalidResultError('Session belongs to another Host')
-      return { sessionId: id }
+      const workspaceId = workspace(nativeId(state.directory, request.workspaceId, true))
+      const agentPreset = request.agentPreset === undefined ? undefined : virtual(nativeId(state.directory, request.agentPreset))
+      const sessionId = await forwardBlank(state.allocateBlank, workspaceId, request.openRequestId, agentPreset, lifetime, 'target-first')
+      return { sessionId }
     },
   })
 }

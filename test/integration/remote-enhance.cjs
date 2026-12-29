@@ -17,6 +17,47 @@ function loadPlugin(root) {
   return root.plugin(plugin)
 }
 
+for (const path of ['native', 'factory', 'plugin']) for (const first of ['caller', 'target']) {
+  test(`${path} keeps cancellation priority when ${first} aborts first and allocation returns late`, async t => {
+    const { createZenSessionHostProvider } = await import('../../src/client/session-host-provider.ts')
+    const root = new Context()
+    const pending = Promise.withResolvers()
+    const calls = []
+    const host = { hostId: 'node', label: 'node', observation: 'obs', phase: 'ready', serverId: '12345678',
+      draftScope: 'paired', workspaceEpoch: 4, connectBlank: true }
+    const handle = createZenSessionHostProvider({ pollMs: 60_000,
+      allocateBlank(request, signal) { calls.push({ request, signal }); return pending.promise },
+      fetchImpl: async () => Response.json({ ok: true, value: { version: 1, hosts: [host] } }),
+    })
+    const stop = handle.provider.hosts.subscribe(() => {})
+    t.after(async () => { stop(); handle.dispose(); await root.fiber.dispose() })
+    await tick()
+    let target
+    root.provide('zenSessionHostAdapters', { version: 1, register(factory) {
+      return handle.adapters.register(value => { target = value; return factory(value) })
+    } })
+    const plugin = path === 'native' ? undefined : loadPlugin(root)
+    if (plugin) await plugin.await()
+    const adapter = handle.provider.resolve('node')
+    const controller = new AbortController()
+    const callerError = new DOMException('cancelled by waiter', 'AbortError')
+    const req = { workspaceId: 'zr~12345678~#4~work', agentPreset: 'zr~12345678~preset', openRequestId: 'one' }
+    const result = path === 'factory' ? target.allocateBlank(req, controller.signal) : adapter.connectBlank(req, controller.signal)
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0].request, { ...req, hostObservation: 'obs' })
+    if (first === 'caller') controller.abort(callerError)
+    if (plugin) await plugin.dispose()
+    else await loadPlugin(root).await()
+    assert.notEqual(handle.provider.resolve('node'), adapter)
+    if (first === 'target') controller.abort(callerError)
+    assert.equal(calls[0].signal.aborted, true)
+    pending.resolve('zr~12345678~late')
+    if (path === 'native' || first === 'target') await assert.rejects(result, { code: 'session-host/target-changed' })
+    else await assert.rejects(result, error => error === callerError)
+    assert.equal(calls.length, 1)
+  })
+}
+
 for (const early of [true, false]) test(`real remote-enhance ${early ? 'before' : 'after'} Zen: stable provider, one subscription and no repeated writes`, { timeout: 5000 }, async t => {
   const { registerZenSessionHostProvider } = await import('../../src/client/session-host-provider.ts')
   const root = new Context()
