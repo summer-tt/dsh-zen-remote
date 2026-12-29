@@ -25,6 +25,7 @@ import type { AdminAdmission } from './admin-routes.js';
 import type { RelayPool } from './relay-pool.js';
 import type { PeerEngine } from './peer/engine.js';
 import type { RelayClient } from './relay-client.js';
+export type { RelayExtension, RelayOperation } from './relay-extensions.js';
 import type { BridgeRegistry } from './plugin-bridge.js';
 import { DEFAULT_MAX_UPLOAD_BYTES } from './upload-limits.js';
 export type { BridgeDeclaration, ZenRemoteService } from './plugin-bridge.js';

@@ -83,6 +83,7 @@ function makeParts(name, overrides = {}) {
     ...(overrides.compressFrame !== undefined ? { compressFrame: overrides.compressFrame } : {}),
     ...(overrides.supportsAsyncCompact !== undefined ? { supportsAsyncCompact: overrides.supportsAsyncCompact } : {}),
     supportsSharedDrafts: overrides.supportsSharedDrafts,
+    relayExtensions: overrides.relayExtensions,
     getDraftStashService: overrides.getDraftStashService,
     ...(overrides.getConversationSearch ? { getConversationSearch: overrides.getConversationSearch } : {}),
   })
@@ -1054,8 +1055,9 @@ const workspaceStream = (workspaces) => async (call) => {
   return (async function* () { yield { type: 'rows', jobs: [] } })()
 }
 
-async function sharedDraftRelay(t, name, invokeImpl, supportsSharedDrafts = () => true, getDraftStashService) {
+async function sharedDraftRelay(t, name, invokeImpl, supportsSharedDrafts = () => true, getDraftStashService, relayExtensions) {
   const parts = makeParts(`shared-draft-${name}`, {
+    relayExtensions,
     supportsSharedDrafts,
     getDraftStashService,
     stream: workspaceStream([{ ...WORKSPACE('W-1', '/srv/proj'), sessionIds: ['session-A', 'session-B'] }]),
@@ -1073,6 +1075,32 @@ async function sharedDraftRelay(t, name, invokeImpl, supportsSharedDrafts = () =
 }
 
 const allocateRequest = { workspaceId: 'W-1', openRequestId: 'open-1', agentPreset: 'coder' }
+test('negotiated relay allocation reuses workspace ACL and cannot restore revoked history access', async t => {
+  const { RelayExtensions } = require('../lib/relay-extensions.js')
+  const registry = new RelayExtensions()
+  let replayed = false
+  const { store, invoke, calls, server } = await sharedDraftRelay(t, 'extension', async () => ({ sessionId: 'session-1', replayed }), undefined, undefined, registry)
+  const handshake = async () => (await server.fetch('/_dsh/zen-remote/relay/v1/handshake', post('/h', {}, AUTH))).json()
+  assert.equal((await handshake()).relayExtensions, undefined)
+  const off = registry.register({ plugin: 'remote-enhance', version: 1, operations: ['allocateBlank'],
+    accept: (op, args, side) => side === 'target' && args.request.openRequestId !== 'deny' })
+  const [offer] = (await handshake()).relayExtensions
+  const method = `ext.${offer.generation}.allocateBlank`
+  assert.equal((await invoke(method, { ...allocateRequest, workspaceId: 'missing' })).ok, false)
+  assert.equal((await invoke(method, { ...allocateRequest, openRequestId: 'deny' })).ok, false)
+  assert.equal(calls.length, 0)
+  assert.equal((await invoke(method, allocateRequest)).ok, true)
+  assert.equal(calls[0].method, 'allocateBlank')
+  assert.equal(store.isShared('session-1'), true)
+  replayed = true
+  store.unshare('session-1', 'manual')
+  assert.equal((await invoke(method, allocateRequest)).ok, false)
+  assert.equal(store.isShared('session-1'), false)
+  off()
+  assert.equal((await handshake()).relayExtensions, undefined)
+  assert.equal((await invoke(method, allocateRequest)).ok, false)
+  assert.equal(calls.length, 2)
+})
 const draftSummary = { sessionId: 'session-A', generation: 'gen-a', version: 3, summary: '草稿', updatedAt: 100, attachmentCount: 0, viewers: 1 }
 
 test('draftStash requires a filtered Core service, direct shares and exact workspace membership', async t => {
@@ -1152,6 +1180,38 @@ test('shared draft relay allocates a real shared Session, scopes retries to the 
   assert.equal(denied.ok, false)
   assert.equal(store.isShared('session-1'), false)
   assert.equal(JSON.stringify(denied).includes('session-1'), false)
+})
+
+test('extension codec decodes before native ACL checks and disposal fences late allocation', { timeout: 5000 }, async t => {
+  const { RelayExtensions } = require('../lib/relay-extensions.js')
+  const registry = new RelayExtensions()
+  const entered = Promise.withResolvers()
+  const result = Promise.withResolvers()
+  const { store, invoke, calls } = await sharedDraftRelay(t, 'codec', ({ signal }) => {
+    entered.resolve(signal)
+    return result.promise
+  }, undefined, undefined, registry)
+  const off = registry.register({ plugin: 'remote-enhance', version: 3, operations: ['allocateBlank'], accept: () => true,
+    codec: {
+      encode: (_, args) => ({ request: { payload: args.request } }),
+      decode: (_, args) => {
+        if (!args.request.payload) throw new Error('missing payload')
+        return { request: args.request.payload }
+      },
+    },
+  })
+  const route = registry.source('session', 'allocateBlank', { request: allocateRequest }, registry.offers())
+  assert.equal((await invoke(route.method, allocateRequest)).status, 403)
+  assert.equal((await invoke(route.method, { payload: { ...allocateRequest, workspaceId: 'other' } })).status, 403)
+  assert.equal(calls.length, 0)
+  const pending = assert.rejects(invoke(route.method, route.args.request))
+  const signal = await entered.promise
+  off()
+  assert.equal(signal.aborted, true)
+  result.resolve({ sessionId: 'session-A', replayed: false })
+  await pending
+  assert.equal(calls.length, 1)
+  assert.equal(store.isShared('session-A'), false)
 })
 
 test('shared draft relay never shares a late allocation after disconnect, including on replay', { timeout: 5000 }, async t => {

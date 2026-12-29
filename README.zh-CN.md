@@ -150,7 +150,7 @@ dsh-zen-remote telemetry <on|off|status|preview>               # 开关遥测、
 // ~/.dsh/profiles/desktop/package.json
 {
   "dependencies": {
-    "dsh-zen-remote": "^3.1.2+14.2"        // 本地开发换成 "link:/path/to/dsh-zen-remote"
+    "dsh-zen-remote": "^3.1.2+15.0"        // 本地开发换成 "link:/path/to/dsh-zen-remote"
   },
   "dsh": {
     "profile": {
@@ -357,6 +357,14 @@ DSH `0.3.0-rc.1` 移除了实验性消息回溯。只有仍提供 `rewind` 服�
 4. **Fail-Closed 隔离**：任何校验不通过（`not-on-server`、`version-mismatch`、`declaration-mismatch`、`consent-off`、`route-denied`、`bad-query`、`offline` 等）一律返回统一的 `503`（`x-zen-remote: unbridged`），绝不静默落回本机数据。
 
 完整接入与字段规范见 [插件桥开发文档](docs/plugin-bridge.md)。
+
+### Session relay 扩展
+
+Host 插件注入 `zenRemote` 后，用 `ctx.effect(() => ctx.zenRemote.registerRelay(extension))` 注册。`RelayExtension` 声明插件名、正整数协议版本和非空的操作列表。支持 `allocateBlank`、`readDraft`、`writeDraft`、`listDrafts`、`draftBlob`、`draftStash` 和 `followDraft`。每项操作只能有一个注册者，冲突时整批拒绝。注销会取消该注册的在途请求和订阅。
+
+`accept(operation, args, side)` 在 `source` 和 `target` 两端都须同步返回 `true`，参数是原生请求的独立副本。可选的 `codec` 提供同步的 `encode(operation, nativeArgs)` 和 `decode(operation, wireArgs)`，返回 JSON 对象。变更传输格式时同步更新协议版本。Zen 按原生操作的权限检查解码后的参数并转换返回的 ID，插件不能指定任意 Core 方法。
+
+握手公布当前注册。只有一端注册某项操作时沿用既有原生路径。两端声明冲突或协商后注册失效时拒绝请求，不自动重试。扩展回调只作用于协商调用，旧客户端仍能走原生路径，访问控制由 Zen 和目标 Host 负责。
 
 ---
 
