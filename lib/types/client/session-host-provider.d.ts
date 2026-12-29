@@ -10,7 +10,7 @@
  *
  * Browser-import-free so Node tests drive it directly with a fake fetch.
  */
-import { type SessionHostDirectoryAgentPresetRoster, type SessionHostDirectoryModelCatalog, type SessionHostDirectoryPermissionCatalog, type SessionHostDirectoryPhase, type SessionHostDirectoryWorkspaceBaseline } from '../session-host-directory-wire.ts';
+import { type SessionHostDirectoryAgentPresetRoster, type SessionHostDirectoryModelCatalog, type SessionHostDirectoryPermissionCatalog, type SessionHostDirectoryPhase, type SessionHostDirectoryReadOperation, type SessionHostDirectoryReadValueMap, type SessionHostDirectoryWorkspaceBaseline } from '../session-host-directory-wire.ts';
 /** Provider id registered with Core's SessionHosts Registry. */
 export declare const ZEN_SESSION_HOST_PROVIDER_ID = "zen-remote";
 export interface SessionHostRef {
@@ -71,6 +71,7 @@ export interface SessionHostProviderLike {
 }
 interface SessionHostScopeLike {
     get(service: string): unknown;
+    provide?(service: 'zenSessionHostAdapters', value: ZenSessionHostAdapters): unknown;
     effect(execute: () => () => void, label?: string): unknown;
 }
 export interface SessionHostContextLike {
@@ -99,7 +100,24 @@ export interface ZenSessionHostProviderOptions {
 }
 export interface ZenSessionHostProviderHandle {
     readonly provider: SessionHostProviderLike;
+    readonly adapters: ZenSessionHostAdapters;
     dispose(): void;
+}
+type Identity = 'session' | 'workspace' | 'preset' | 'provider';
+export interface ZenAdapterTarget {
+    readonly ref: SessionHostRef;
+    readonly signal: AbortSignal;
+    readonly draftScope?: string;
+    readonly renderWorkspaceAdder?: SessionHostLike['renderWorkspaceAdder'];
+    read<K extends SessionHostDirectoryReadOperation>(kind: K, workspaceId: string | undefined, signal: AbortSignal): Promise<SessionHostDirectoryReadValueMap[K]>;
+    nativeId(kind: Identity, id: string): string;
+    virtualId(kind: Identity, id: string): string;
+    allocateBlank?(request: SessionHostConnectBlankRequest, signal: AbortSignal): Promise<string>;
+}
+type AdapterFactory = (target: ZenAdapterTarget) => SessionHostLike;
+export interface ZenSessionHostAdapters {
+    readonly version: 1;
+    register(factory: AdapterFactory): () => void;
 }
 /**
  * Create one Zen Session Host Provider plus its disposal hook.

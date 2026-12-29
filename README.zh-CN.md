@@ -366,6 +366,8 @@ Host 插件注入 `zenRemote` 后，用 `ctx.effect(() => ctx.zenRemote.register
 
 握手公布当前注册。只有一端注册某项操作时沿用既有原生路径。两端声明冲突或协商后注册失效时拒绝请求，不自动重试。扩展回调只作用于协商调用，旧客户端仍能走原生路径，访问控制由 Zen 和目标 Host 负责。
 
+提供 `sessionHosts` 的本地 Client 可注入 `zenSessionHostAdapters` 版本 1，通过 `scope.effect(() => service.register(factory))` 注册同步工厂。Zen 持有唯一的 Provider、目录订阅、图标和工作区选择器。工厂接收当前目标的原生目录读取函数、ID 转换函数、可选分配函数和生命周期信号。返回的适配器须保留目标引用、草稿授权范围和添加工作区入口。注销恢复内置适配器，取消在途操作，不重发写入。LAN 页面和未提供此服务的旧版 Client 沿用原有行为。
+
 ---
 
 ## 5. 手机 PWA 与锁屏推送

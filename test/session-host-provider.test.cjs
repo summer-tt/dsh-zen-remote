@@ -900,6 +900,54 @@ test('old Core without sessionHosts never mounts the Provider and issues zero di
   assert.equal(stub.requests.some(request => request.url === ROUTE), false)
 })
 
+test('factory rollback leaves the current adapter live and stale removal cannot displace a successor', async t => {
+  const { createZenSessionHostProvider } = await load()
+  const stub = createFetchStub()
+  const handle = createZenSessionHostProvider({ fetchImpl: stub.fetchImpl, pollMs: 60_000 })
+  const collected = collect(handle.provider)
+  t.after(() => { collected.unsubscribe(); handle.dispose() })
+  const entry = host('node-a', 'obs-a', { serverId: '12345678', workspaceEpoch: 0, draftScope: 'device-a', connectBlank: true })
+  stub.requests[0].respond(snapshot([entry]))
+  await waitFor(() => collected.latest().phase === 'ready')
+  const current = () => handle.provider.resolve('node-a')
+  const first = current()
+  let candidate
+  assert.throws(() => handle.adapters.register(target => { candidate = target; throw new Error('broken factory') }), /broken factory/)
+  assert.equal(candidate.signal.aborted, true)
+  assert.equal(current(), first)
+  const off = handle.adapters.register(target => ({ ...first, ref: target.ref }))
+  assert.throws(() => handle.adapters.register(() => first), /unavailable/)
+  off()
+  const off2 = handle.adapters.register(target => ({ ...first, ref: target.ref }))
+  const replacement = current()
+  off()
+  assert.equal(current(), replacement)
+  off2()
+  assert.notEqual(current(), replacement)
+  assert.equal(stub.requests.length, 1)
+})
+
+test('failed factory during discovery restores built-in allocation and retires captured capabilities', async t => {
+  const { createZenSessionHostProvider } = await load()
+  const stub = createFetchStub()
+  let attempts = 0
+  const handle = createZenSessionHostProvider({ fetchImpl: stub.fetchImpl, pollMs: 60_000,
+    allocateBlank: async () => { attempts++; return 'zr~12345678~created' } })
+  let failed
+  handle.adapters.register(target => { failed = target; throw new Error('bad factory') })
+  const collected = collect(handle.provider)
+  t.after(() => { collected.unsubscribe(); handle.dispose() })
+  stub.requests[0].respond(snapshot([host('node-a', 'obs', { serverId: '12345678', workspaceEpoch: 0, draftScope: 'device-a', connectBlank: true })]))
+  await waitFor(() => collected.latest().phase === 'ready')
+  const request = { workspaceId: 'zr~12345678~work', openRequestId: 'first' }
+  const signal = new AbortController().signal
+  assert.equal(failed.signal.aborted, true)
+  await assert.rejects(failed.allocateBlank(request, signal))
+  assert.equal(attempts, 0)
+  assert.equal((await handle.provider.resolve('node-a').connectBlank(request, signal)).sessionId, 'zr~12345678~created')
+  assert.equal(attempts, 1)
+})
+
 test('a gateway shell does not poll the local-owner route even when Core provides sessionHosts', async () => {
   const { registerZenSessionHostProvider } = await load()
   const stub = createFetchStub()

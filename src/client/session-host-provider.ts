@@ -107,6 +107,7 @@ interface SessionHostsRegistryLike {
 
 interface SessionHostScopeLike {
   get(service: string): unknown
+  provide?(service: 'zenSessionHostAdapters', value: ZenSessionHostAdapters): unknown
   effect(execute: () => () => void, label?: string): unknown
 }
 
@@ -143,7 +144,25 @@ export interface ZenSessionHostProviderOptions {
 
 export interface ZenSessionHostProviderHandle {
   readonly provider: SessionHostProviderLike
+  readonly adapters: ZenSessionHostAdapters
   dispose(): void
+}
+
+type Identity = 'session' | 'workspace' | 'preset' | 'provider'
+export interface ZenAdapterTarget {
+  readonly ref: SessionHostRef
+  readonly signal: AbortSignal
+  readonly draftScope?: string
+  readonly renderWorkspaceAdder?: SessionHostLike['renderWorkspaceAdder']
+  read<K extends SessionHostDirectoryReadOperation>(kind: K, workspaceId: string | undefined, signal: AbortSignal): Promise<SessionHostDirectoryReadValueMap[K]>
+  nativeId(kind: Identity, id: string): string
+  virtualId(kind: Identity, id: string): string
+  allocateBlank?(request: SessionHostConnectBlankRequest, signal: AbortSignal): Promise<string>
+}
+type AdapterFactory = (target: ZenAdapterTarget) => SessionHostLike
+export interface ZenSessionHostAdapters {
+  readonly version: 1
+  register(factory: AdapterFactory): () => void
 }
 
 interface AdapterState {
@@ -287,6 +306,7 @@ function createAdapter(
   state: AdapterState,
   fetchImpl: FetchLike,
   invalidateObservation: (state: AdapterState) => void,
+  factory?: AdapterFactory,
 ): SessionHostLike {
   async function requestRead<O extends SessionHostDirectoryReadOperation>(
     operation: O,
@@ -347,7 +367,7 @@ function createAdapter(
   const virtual = (id: string) => serverId ? toVirtual(serverId, id) : id
   const workspace = (id: string) => virtual(workspacePrefix(state.directory) + id)
   const renderAdder = state.renderWorkspaceAdder
-  return Object.freeze({
+  const base = {
     ref: state.ref,
     ...(serverId && renderAdder ? {
       renderWorkspaceAdder: (props: WorkspaceAdderProps) => renderAdder(serverId, state.controller.signal, {
@@ -359,6 +379,41 @@ function createAdapter(
       }),
     } : {}),
     ...(draftScope ? { draftScope } : {}),
+  }
+  if (factory && serverId) {
+    const allocate = state.allocateBlank
+    const adapter = factory(Object.freeze({
+      ...base, signal: state.controller.signal, read: requestRead,
+      nativeId: (kind: Identity, id: string) => nativeId(state.directory, id, kind === 'workspace'),
+      virtualId: (kind: Identity, id: string) => kind === 'workspace' ? workspace(id) : virtual(id),
+      ...(allocate && { async allocateBlank(request: SessionHostConnectBlankRequest, signal: AbortSignal) {
+        assertAdapterCurrent(state)
+        if (state.phase !== 'ready') throw unsupportedBlankError(state.hostId)
+        const { workspaceId, agentPreset, openRequestId } = request
+        if (request.resumeSessionId !== undefined || !openRequestId?.trim() ||
+            workspace(nativeId(state.directory, workspaceId, true)) !== workspaceId ||
+            (agentPreset !== undefined && virtual(nativeId(state.directory, agentPreset)) !== agentPreset)) {
+          throw invalidRequestError('Expected a target-scoped independent allocation')
+        }
+        const lifetime = AbortSignal.any([signal, state.controller.signal])
+        lifetime.throwIfAborted()
+        const result = await allocate({ workspaceId, openRequestId, hostObservation: state.observation,
+          ...(agentPreset !== undefined && { agentPreset }) }, lifetime)
+        lifetime.throwIfAborted()
+        const parts = fromVirtual(result)
+        if (parts?.serverId !== serverId || !parts.id) throw invalidResultError('Session belongs to another Host')
+        return result
+      } }),
+    }))
+    if (adapter?.ref !== state.ref || adapter.draftScope !== base.draftScope ||
+        adapter.renderWorkspaceAdder !== base.renderWorkspaceAdder ||
+        typeof adapter.readWorkspaces !== 'function' || typeof adapter.readAgentPresets !== 'function' ||
+        typeof adapter.readModels !== 'function' || typeof adapter.readPermissions !== 'function' ||
+        typeof adapter.connectBlank !== 'function') throw invalidResultError('Invalid Zen Session Host adapter')
+    return adapter
+  }
+  return Object.freeze({
+    ...base,
     async readWorkspaces(signal: AbortSignal) {
       const rows = await requestRead('workspaces', undefined, signal)
       return !serverId ? rows : {
@@ -452,6 +507,7 @@ export function createZenSessionHostProvider(
   let hasLoaded = false
   const states = new Map<string, AdapterState>()
   const lastGeneration = new Map<string, number>()
+  let registration: { factory: AdapterFactory } | undefined
   const invalidatedObservations = new Map<string, Set<string>>()
   const listeners = new Set<() => void>()
   let subscriberCount = 0
@@ -478,6 +534,44 @@ export function createZenSessionHostProvider(
     })
   }
 
+  function switchFactory(next: typeof registration): void {
+    const replacements = new Map<string, AdapterState>()
+    try {
+      for (const [id, current] of states) {
+        if (!current.directory.serverId || current.retired) continue
+        const state = { ...current, generation: current.generation + 1, controller: new AbortController() }
+        replacements.set(id, state)
+        state.adapter = createAdapter(state, fetchImpl, invalidateObservation, next?.factory)
+      }
+    } catch (error) {
+      for (const state of replacements.values()) retireAdapter(state, disposedError())
+      throw error
+    }
+    registration = next
+    if (!replacements.size) return
+    const previous: AdapterState[] = []
+    for (const [id, state] of replacements) {
+      previous.push(states.get(id)!)
+      states.set(id, state)
+      lastGeneration.set(id, state.generation)
+    }
+    currentHosts = [...states.values()].map(infoOf)
+    for (const state of previous) retireAdapter(state, targetChangedError(state.hostId))
+    publish({ ...snapshot, hosts: currentHosts })
+  }
+
+  const adapters: ZenSessionHostAdapters = {
+    version: 1,
+    register(factory) {
+      if (disposed || registration || typeof factory !== 'function') throw invalidRequestError('Session adapter registration unavailable')
+      const owner = { factory }
+      switchFactory(owner)
+      return () => {
+        if (!disposed && registration === owner) switchFactory(undefined)
+      }
+    },
+  }
+
   function applySnapshot(entries: readonly SessionHostDirectoryHost[]): void {
     const nextStates = new Map<string, AdapterState>()
     for (const entry of entries) {
@@ -499,7 +593,7 @@ export function createZenSessionHostProvider(
       if (previous !== undefined) retireAdapter(previous, targetChangedError(entry.hostId))
       const generation = (lastGeneration.get(entry.hostId) ?? 0) + 1
       lastGeneration.set(entry.hostId, generation)
-      const state = {
+      let state = {
         directory: entry,
         renderWorkspaceAdder: options.renderWorkspaceAdder,
         icon: options.renderIcon?.(entry.serverId ?? entry.hostId),
@@ -515,7 +609,15 @@ export function createZenSessionHostProvider(
         retired: false,
         retireError: undefined,
       }
-      state.adapter = createAdapter(state, fetchImpl, invalidateObservation)
+      try {
+        state.adapter = createAdapter(state, fetchImpl, invalidateObservation, registration?.factory)
+      } catch (error) {
+        if (!registration) throw error
+        const failed = state
+        state = { ...state, controller: new AbortController() }
+        retireAdapter(failed, invalidResultError('Cannot create Session Host adapter'))
+        state.adapter = createAdapter(state, fetchImpl, invalidateObservation)
+      }
       nextStates.set(entry.hostId, state)
     }
     for (const [hostId, state] of states) {
@@ -669,7 +771,7 @@ export function createZenSessionHostProvider(
     subscriberCount = 0
   }
 
-  return { provider, dispose }
+  return { provider, adapters, dispose }
 }
 
 /**
@@ -710,5 +812,6 @@ export function registerZenSessionHostProvider(
         }
       }
     }, 'dsh-zen-remote: session host provider')
+    scope.provide?.('zenSessionHostAdapters', handle.adapters)
   })
 }
