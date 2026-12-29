@@ -4,16 +4,57 @@ import { join } from 'node:path'
 import { isPlainObject } from './plain-object.js'
 import { isRelayStreamEndpoint } from './relay-access.js'
 import { readStreamRefusal } from './stream-admission.js'
+import { diagnosticId } from './connection-diagnostics.js'
+import { fromVirtual } from './virtual-id.js'
 
 const MAX_LIVE = 256
 const MAX_CLOSED = 96
+const OWNER_GRACE_MS = 30_000
 const MAX_REFUSED = 128
 const MAX_BYTES = 256 * 1024
 const DAY = 86_400_000
-const scopes = new Set(['mainView', 'pendingHero', 'sidebarView', 'recentViews', 'other'])
+const scopes = new Set(['mainView', 'pendingHero', 'sidebarView', 'sidechat', 'recentViews', 'other'])
+type Owners = Record<string, number>
+interface Retention {
+  retainedBy: Owners
+  connectedBy: Owners
+  visible: boolean
+  sampledAt: number
+  lastForegroundAt?: number
+}
+function readerKey(row: Pick<Entry, 'side' | 'serverId' | 'sessionKey' | 'windowKey'>): string | undefined {
+  if (row.side === 'reader' && row.windowKey && row.sessionKey && row.serverId) {
+    return `${row.windowKey}:${row.serverId}:${row.sessionKey}`
+  }
+  return undefined
+}
+interface Recovery {
+  at: number
+  releasedReaders: number
+  lastReleaseAt?: number
+  retries: number
+  remainingOwners: Owners
+  result: 'waiting' | 'admitted' | 'cancelled' | 'no-release-observed' | 'failed-after-release'
+}
+export interface HistoryPressure {
+  pending: boolean
+  releaseSignal?: AbortSignal
+  admitted?: () => void
+  retry?: () => void
+}
+
+function owners(raw: unknown): Owners {
+  const counts: Owners = {}
+  if (isPlainObject(raw)) for (const [key, value] of Object.entries(raw)) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) continue
+    const name = scopes.has(key) ? key : 'other'
+    counts[name] = Math.min(MAX_LIVE, (counts[name] ?? 0) + value)
+  }
+  return counts
+}
 const endpointOf = (name: string) => isRelayStreamEndpoint(name) ? name : 'other'
 type Side = 'serving' | 'reader'
-interface Entry {
+interface Entry extends Partial<Retention> {
   id: number
   side: Side
   endpoint: string
@@ -22,6 +63,8 @@ interface Entry {
   sessionKey?: string
   windowKey?: string
   source?: string
+  openedBy?: string
+  recovery?: Recovery
   started: number
   firstFrame?: number
   lastFrame?: number
@@ -66,6 +109,8 @@ function parseRefusal(row: unknown, now: number): Refusal | undefined {
 export class StreamDiagnostics {
   private readonly salt = randomBytes(32)
   private readonly live = new Set<Entry>()
+  private readonly samples = new Map<string, { value: Retention; expires: number }>()
+  private readonly releaseListeners = new Set<(row: Entry) => void>()
   private readonly closed: Entry[] = []
   private readonly refused: Refusal[] = []
   private readonly path?: string
@@ -106,14 +151,94 @@ export class StreamDiagnostics {
       ? createHmac('sha256', this.salt).update(value).digest('hex').slice(0, 20) : undefined
   }
 
+  // Local HTTP and the stream carrier can open in either order. Keep bounded,
+  // pseudonymous samples briefly during startup or a same-connection reopen.
+  private sample(key: string, now: number) {
+    const entry = this.samples.get(key)
+    if (!entry || entry.expires > now) return entry
+    this.samples.delete(key)
+    return undefined
+  }
+
+  /** Observations for a single renderer, Host and Session never authorize or cancel requests. */
+  retention(body: Record<string, unknown>): boolean {
+    const windowKey = this.key(diagnosticId(body.connectionId))
+    if (!windowKey || !Array.isArray(body.rows) || body.rows.length > 32 || this.disposed) return false
+    const now = this.now()
+    for (const input of body.rows) {
+      if (!isPlainObject(input) || typeof input.id !== 'string' || input.id.length > 4096) continue
+      const target = fromVirtual(input.id)
+      if (!target) continue
+      const key = readerKey({ side: 'reader', windowKey, serverId: target.serverId, sessionKey: this.key(target.id) })
+      if (!key) continue
+      const readers = [...this.live].filter(row => readerKey(row) === key)
+      if (input.removed === true) {
+        this.samples.delete(key)
+        for (const row of readers) Object.assign(row, { visible: false, retainedBy: {}, connectedBy: {}, sampledAt: now })
+        continue
+      }
+      if (typeof input.visible !== 'boolean') continue
+      const previous = readers[0] ?? this.sample(key, now)?.value
+      const value: Retention = { retainedBy: owners(input.retainedBy), connectedBy: owners(input.connectedBy),
+        visible: input.visible, sampledAt: now, lastForegroundAt: input.visible && !previous?.visible ? now : previous?.lastForegroundAt }
+      this.samples.delete(key)
+      if (this.samples.size >= MAX_LIVE) this.samples.delete(this.samples.keys().next().value!)
+      this.samples.set(key, { value, expires: now + OWNER_GRACE_MS })
+      for (const row of readers) Object.assign(row, value)
+    }
+    return true
+  }
+
+  private trackPressure(row: Entry, pressure: HistoryPressure): () => void {
+    const wake = new AbortController()
+    const recovery: Recovery = { at: this.now(), releasedReaders: 0, retries: 0, remainingOwners: {}, result: 'waiting' }
+    row.recovery = recovery
+    const baseline = new Set([...this.live].filter(reader => reader !== row && reader.side === 'reader' &&
+      reader.serverId === row.serverId && reader.firstFrame !== undefined))
+    const updateOwners = () => {
+      const counts: Owners = {}
+      for (const reader of baseline) {
+        if (!this.live.has(reader)) continue
+        for (const source of Object.keys(reader.connectedBy ?? { unknown: 1 })) counts[source] = (counts[source] ?? 0) + 1
+      }
+      recovery.remainingOwners = counts
+    }
+    const released = (reader: Entry) => {
+      if (!baseline.delete(reader) || reader.outcome !== 'cancelled') return
+      recovery.releasedReaders++
+      recovery.lastReleaseAt = reader.released
+      wake.abort()
+    }
+    const finish = () => {
+      if (!this.releaseListeners.delete(released)) return
+      updateOwners()
+      if (recovery.result === 'waiting') recovery.result = row.cancelled !== undefined ? 'cancelled'
+        : recovery.releasedReaders ? 'failed-after-release' : 'no-release-observed'
+      baseline.clear()
+      delete pressure.admitted
+      delete pressure.retry
+      delete pressure.releaseSignal
+    }
+    updateOwners()
+    this.releaseListeners.add(released)
+    pressure.releaseSignal = wake.signal
+    pressure.admitted = () => { recovery.result = 'admitted'; finish() }
+    pressure.retry = () => { recovery.retries++; updateOwners() }
+    return finish
+  }
+
   start(side: Side, endpoint: string, serverId?: string, session?: string, window?: string, source?: unknown, deviceId?: string) {
     const row: Entry = { id: ++this.next, side, endpoint: endpointOf(endpoint), serverId: host(serverId),
       deviceId: deviceId && /^[a-f0-9]{24}$/.test(deviceId) ? deviceId : undefined,
       sessionKey: this.key(session), windowKey: this.key(window), started: this.now(),
       source: typeof source === 'string' && scopes.has(source) ? source : undefined }
+    row.openedBy = row.source
+    const key = readerKey(row)
+    if (key) Object.assign(row, this.sample(key, row.started)?.value)
     if (this.live.size < MAX_LIVE) this.live.add(row)
     else this.omitted++
     return {
+      pressure: (state: HistoryPressure) => this.live.has(row) && row.serverId ? this.trackPressure(row, state) : undefined,
       frame: () => {
         if (row.released !== undefined) return
         row.lastFrame = this.now()
@@ -123,8 +248,11 @@ export class StreamDiagnostics {
       release: (failed = false) => {
         if (row.released !== undefined) return
         row.released = this.now()
+        const sample = key && this.samples.get(key)
+        if (sample && row.sampledAt === sample.value.sampledAt) sample.expires = row.released + OWNER_GRACE_MS
         row.outcome = failed ? 'error' : row.cancelled !== undefined ? 'cancelled' : 'ended'
         if (!this.live.delete(row)) this.omitted--
+        for (const listener of this.releaseListeners) listener(row)
         this.closed.push(row)
         if (this.closed.length > MAX_CLOSED) this.closed.shift()
       },
@@ -132,14 +260,16 @@ export class StreamDiagnostics {
   }
 
   async *observe(frames: AsyncIterable<unknown>, endpoint: string, server: string, session?: string,
-    window?: string, source?: unknown, signal?: AbortSignal): AsyncGenerator<unknown> {
+    window?: string, source?: unknown, signal?: AbortSignal, pressure?: HistoryPressure): AsyncGenerator<unknown> {
     const row = this.start('reader', endpoint, server, session, window, source)
     if (signal?.aborted) row.cancel()
     else signal?.addEventListener('abort', row.cancel, { once: true })
     let failed = false
+    let finish: (() => void) | undefined
     try {
       for await (const frame of frames) {
         if (!isPlainObject(frame) || frame.type !== 'stream-pressure') row.frame()
+        else if (pressure) finish ??= row.pressure(pressure)
         yield frame
       }
     } catch (err) {
@@ -147,6 +277,7 @@ export class StreamDiagnostics {
       throw err
     } finally {
       signal?.removeEventListener('abort', row.cancel)
+      finish?.()
       row.release(failed)
     }
   }
@@ -184,6 +315,8 @@ export class StreamDiagnostics {
 
   dispose(): void {
     this.disposed = true
+    this.releaseListeners.clear()
+    this.samples.clear()
     clearTimeout(this.expiry)
     this.flush()
   }
@@ -224,7 +357,7 @@ export class StreamDiagnostics {
       const counts = byEndpoint[row.side]
       counts[row.endpoint] = (counts[row.endpoint] ?? 0) + 1
     }
-    return { active: [...this.live].map(row => ({ ...row })), omitted: this.omitted,
-      byEndpoint, released: this.closed.map(row => ({ ...row })), refusals: structuredClone(this.recent()), persistence: this.persistence }
+    return { active: structuredClone([...this.live]), omitted: this.omitted,
+      byEndpoint, released: structuredClone(this.closed), refusals: structuredClone(this.recent()), persistence: this.persistence }
   }
 }

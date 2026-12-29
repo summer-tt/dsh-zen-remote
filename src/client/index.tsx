@@ -55,6 +55,7 @@ import { mountRemoteGroupExpansionKeeper } from './remote-group-expansion.ts'
 import { installRemoteApiFetch } from './remote-fetch.ts'
 import { BETTER_SIDEBAR_CLUES_RULE } from './adapter-rules/better-sidebar-clues.ts'
 import { installRemoteSessionGuard } from './effects/remote-session.ts'
+import { observeStreamRetention } from './effects/stream-retention.ts'
 import { installModelGroupSide } from './effects/model-group-side.ts'
 import { installRemoteWorkspaceVisibility } from './effects/remote-workspace-visibility.ts'
 import { mountLegacyGatewayUpgradePrompt } from './effects/legacy-gateway-prompt.ts'
@@ -244,6 +245,7 @@ export function apply(ctx: ClientContext): void {
     }
   }, 'dsh-zen-remote: remote api fetch')
   installRemoteSessionGuard(ctx)
+  ctx.effect(() => observeStreamRetention(ctx), 'dsh-zen-remote: local reader diagnostics')
   // T74 模型选单分组按会话归属显示：0.2.0 的 MenuGroup 的 aria-labelledby 只剩
   // useId（分组 id 不再出现在标记里），旧的 zr~ 前缀选择器失效——改为 effect 给
   // 分组打 data-zr-group 标（分类依据是虚拟分组名开头的不可见标记，见

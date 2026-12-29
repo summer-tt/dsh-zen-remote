@@ -131,6 +131,7 @@ function createClientRoutesHarness() {
       ...(overrides.getPluginBridgeStatusForServer !== undefined ? { getPluginBridgeStatusForServer: overrides.getPluginBridgeStatusForServer } : {}),
       ...(overrides.getIntercept !== undefined ? { getIntercept: overrides.getIntercept } : {}),
       getSessionSync: overrides.getSessionSync,
+      observeRetention: overrides.observeRetention,
       ...(overrides.getPluginBridgeStatus !== undefined ? { getPluginBridgeStatus: overrides.getPluginBridgeStatus } : {}),
       ...(overrides.remoteStatusOnly !== undefined ? { remoteStatusOnly: overrides.remoteStatusOnly } : {}),
       ...(overrides.onCurrentSession !== undefined ? { onCurrentSession: overrides.onCurrentSession } : {}),

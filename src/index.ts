@@ -3069,6 +3069,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       bridgeRegistry: registry,
       getIntercept: interceptDiagnostics,
       getStreams,
+      observeRetention: (body: Record<string, unknown>) => streamDiagnostics.retention(body),
       getSessionSync: () => interceptHandle,
       getFetchRouteIntercept: fetchRouteDiagnostics,
       getServiceProbe: uploadServiceProbe(probeCtx),

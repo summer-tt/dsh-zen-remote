@@ -51,6 +51,7 @@ export declare const CLIENT_RECONNECT_ROUTE = "/_dsh/zen-remote/client/reconnect
  * It NEVER changes state by itself: `probeHealth` is read-only, and
  * `networkRestored` is the same controlled path the settings button uses. */
 export declare const CLIENT_NETWORK_HINT_ROUTE = "/_dsh/zen-remote/client/network-hint";
+export declare const CLIENT_STREAM_RETENTION_ROUTE = "/_dsh/zen-remote/client/stream-retention";
 export declare const CLIENT_REMOTE_STATUS_ROUTE = "/_dsh/zen-remote/client/remote-status";
 /** GET: the redacted diagnostic report (CU-3, SPEC 方案 C) — `_meta`,
  * `config`, `status`, optional `gateway`, `logs` plates, assembled by
@@ -125,6 +126,7 @@ export interface ClientHandlerOptions {
     getPluginBridgeStatusForServer?: (serverId: string | undefined, client: RelayClient) => BridgeStatus[];
     getIntercept?: () => InterceptDiagnostics | undefined;
     getStreams?: () => Record<string, unknown>;
+    observeRetention?: (body: Record<string, unknown>) => boolean;
     getSessionSync?: () => Pick<import('./intercept.js').InterceptHandle, 'sessionSyncStatus' | 'refreshSessions'> | undefined;
     getFetchRouteIntercept?: () => FetchRouteInterceptDiagnostics | undefined;
     getPluginRouteIntercept?: () => PluginRouteInterceptDiagnostics | undefined;
