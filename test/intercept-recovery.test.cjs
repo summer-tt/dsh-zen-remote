@@ -476,6 +476,77 @@ test('history pressure is local, reported once and never cached as the first sna
   for (const { args } of relay.streams) assert.deepEqual(args.request, { address: { kind: 'session', sessionId: LOCAL_ID } })
 })
 
+for (const freeSlot of [true, false]) test(`sidechat at 43+5/48: ${freeSlot ? 'another window releases a real ticket' : 'no owner releases a ticket'}`, async t => {
+  const { StreamAdmission } = require('../lib/stream-admission.js')
+  const { StreamDiagnostics } = require('../lib/stream-diagnostics.js')
+  const streamDiagnostics = new StreamDiagnostics()
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const clock = fakeClock()
+  const budget = new StreamAdmission(H_SERVER_ID, () => 48, info => streamDiagnostics.refuse('serving', info.endpoint, info))
+  const handle = installIntercept({ raw: gateway, relay, getServerId: () => H_SERVER_ID, clock, streamDiagnostics })
+  t.after(() => handle.uninstall())
+  const tickets = []
+  for (const [name, count] of Object.entries({ 'sessionStatus/follow': 3, '$zr/events': 3, 'session/followDraft': 3,
+    'workspace/follow': 1, 'session/control': 1, 'terminal/watch': 2, 'job/list': 4, 'session/follow': 26 })) {
+    for (let i = 0; i < count; i++) {
+      const ticket = budget.acquire('device', name)
+      assert.ok(ticket.ok)
+      tickets.push(ticket)
+    }
+  }
+  t.after(() => tickets.forEach(ticket => ticket.release()))
+  const otherWindow = '11111111-1111-4111-8111-111111111111'
+  const owner = streamDiagnostics.start('reader', 'session/follow', H_SERVER_ID, 'held', otherWindow, 'mainView')
+  owner.frame()
+  const unrelated = streamDiagnostics.start('reader', 'session/follow', 'ffffffff', 'held', otherWindow)
+  unrelated.frame()
+  streamDiagnostics.retention({ connectionId: otherWindow, rows: [{ id: toVirtual(H_SERVER_ID, 'held'),
+    connectedBy: { recentViews: 1 }, retainedBy: { recentViews: 1, sidebarView: 1 }, visible: false }] })
+  let attempts = 0
+  relay.openStream = async function* (namespace, method, args) {
+    assert.deepEqual(args.request, { address: { kind: 'session', sessionId: LOCAL_ID } })
+    attempts++
+    const ticket = budget.acquire('device', `${namespace}/${method}`)
+    if (!ticket.ok) throw new RelayError('too-many-streams', undefined, 429, undefined, ticket.details)
+    try { yield { type: 'snapshot', header: { id: LOCAL_ID } } } finally { ticket.release() }
+  }
+  const request = { address: { kind: 'session', sessionId: VIRTUAL_ID }, streamPressureVersion: 1, streamSource: 'sidechat' }
+  const signal = new AbortController().signal
+  const it = (await gateway.wireTap('session/follow', { args: { request } }, undefined, gateway.operatorPeer(), signal,
+    { signal, diagnosticConnectionId: '22222222-2222-4222-8222-222222222222' }))[Symbol.asyncIterator]()
+  assert.deepEqual((await it.next()).value, { type: 'stream-pressure' })
+  const first = streamDiagnostics.snapshot().refusals.find(row => row.side === 'reader')
+  assert.deepEqual([first.details.activeStreams, first.details.reserved, first.details.limit], [43, 5, 48])
+  assert.equal(first.readersBySource.sidechat, 1)
+  const next = it.next()
+  await waitFor(() => clock.pending === 1)
+  unrelated.cancel(); unrelated.release()
+  owner.cancel()
+  await flushAsync()
+  assert.equal(attempts, 1)
+  if (freeSlot) {
+    tickets.pop().release()
+    owner.release()
+    assert.equal((await next).value.type, 'snapshot')
+    assert.equal((await it.next()).done, true)
+  } else {
+    const failed = assert.rejects(next, { code: 'too-many-streams' })
+    for (const ms of [250, 500, 1000]) {
+      await waitFor(() => clock.pending === 1)
+      clock.advance(ms)
+    }
+    await failed
+  }
+  const { recovery } = streamDiagnostics.snapshot().released.find(row => row.openedBy === 'sidechat')
+  assert.equal(recovery.result, freeSlot ? 'admitted' : 'no-release-observed')
+  assert.equal(recovery.releasedReaders, Number(freeSlot))
+  assert.equal(recovery.retries, freeSlot ? 1 : 3)
+  assert.equal(attempts, recovery.retries + 1)
+  assert.deepEqual(recovery.remainingOwners, freeSlot ? {} : { recentViews: 1 })
+  assert.equal(clock.pending, 0)
+})
+
 test('history admission retry is bounded and can be aborted', async (t) => {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()

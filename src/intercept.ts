@@ -6574,7 +6574,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
 
   // A local hint cannot satisfy the first snapshot or advance a remote cursor.
   const pressureFrame = Object.freeze({ type: 'stream-pressure' })
-  type Pressure = { pending: boolean }
+  type Pressure = import('./stream-diagnostics.js').HistoryPressure
 
   /** Retry only a refused admission. Once a frame escaped, the current stream owns continuity. */
   async function* openHistoryWithAdmissionRetry(
@@ -6594,6 +6594,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         checkRoute?.()
         for await (const frame of open()) {
           if (isPlainObject(frame) && frame.type === 'stream-pressure') continue
+          if (!emitted) pressure?.admitted?.()
           emitted = true
           yield frame
         }
@@ -6621,13 +6622,18 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             if (signal?.aborted) return
             if (changed.signal.aborted || !stillAdmitted()) throw error
           }
-          await delayWait(waitSignal, retryDelayMs)
+          // Only a completed local cancellation can wake one backoff early. It
+          // is not proof of admission. A further refusal keeps the usual jitter.
+          const released = pressure?.releaseSignal
+          await delayWait(released ? AbortSignal.any([waitSignal, released]) : waitSignal, retryDelayMs)
+          if (pressure && released?.aborted) delete pressure.releaseSignal
         } finally {
           unsubscribe()
         }
         if (signal?.aborted) return
         checkRoute?.()
         if (changed.signal.aborted || !stillAdmitted()) throw error
+        pressure?.retry?.()
       }
     }
   }
@@ -8096,6 +8102,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     let clone: unknown
     let held: AsyncGenerator<unknown>
     let streamSource: unknown
+    const pressure: Pressure = { pending: false }
     try {
       clone = structuredClone(args)
       const fields = allClientFields(endpoint)
@@ -8112,7 +8119,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
 
       const followRequest = historyRequest(endpoint, clone)
-      const pressure = { pending: followRequest?.streamPressureVersion === 1 }
+      pressure.pending = followRequest?.streamPressureVersion === 1
       if (followRequest) {
         streamSource = followRequest.streamSource
         delete followRequest.streamPressureVersion
@@ -8178,7 +8185,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       throwRecorded(endpoint, code, messageOf(error))
     }
     if (options.streamDiagnostics && (endpoint === 'session/follow' || endpoint === 'session/followDraft')) {
-      held = options.streamDiagnostics.observe(held, endpoint, serverId, virtuals[0]?.id, windowId, streamSource, signal)
+      held = options.streamDiagnostics.observe(held, endpoint, serverId, virtuals[0]?.id, windowId, streamSource, signal, pressure)
     }
     if (endpoint === 'session/follow') {
       const claimed = virtuals[0]

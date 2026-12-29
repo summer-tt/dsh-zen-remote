@@ -1487,6 +1487,39 @@ test('PR29 network-hint: the wall order holds — GET is 405 + Allow: POST, a cr
   } finally { await closeServer(server) }
 })
 
+test('stream retention observes the matching active reader on a local renderer POST only', async t => {
+  const { StreamDiagnostics } = require('../lib/stream-diagnostics.js')
+  const diagnostics = new StreamDiagnostics()
+  const connectionId = '22222222-2222-4222-8222-222222222222'
+  const path = routes.CLIENT_STREAM_RETENTION_ROUTE
+  const { server, port } = await startClientServer(makeRow(), { observeRetention: body => diagnostics.retention(body) })
+  t.after(() => closeServer(server))
+  diagnostics.start('reader', 'session/follow', '1234abcd', 'private-id', connectionId, 'sidechat')
+  diagnostics.start('reader', 'session/follow', '1234abcd', 'private-id', 'another-window')
+  diagnostics.start('reader', 'session/follow', 'deadbeef', 'private-id', connectionId)
+  diagnostics.start('serving', 'session/follow', '1234abcd', 'private-id', connectionId)
+  const row = { id: 'zr~1234abcd~private-id', visible: true, retainedBy: { sidechat: 2, 'private-source': 1 }, connectedBy: { sidechat: 1 } }
+  const post = (headers, rows = [row]) => request(port, { method: 'POST', path, headers, body: { connectionId, rows } })
+  assert.equal((await request(port, { method: 'GET', path })).status, 405)
+  assert.equal((await post({ origin: 'https://other.example' })).status, 403)
+  assert.equal((await post({ 'x-zen-remote-via': 'gateway' })).status, 403)
+  assert.equal((await post({}, Array(33).fill(row))).status, 400)
+  assert.equal(diagnostics.snapshot().active[0].visible, undefined)
+  assert.equal((await post(sameOrigin(port))).status, 200)
+  const [current, ...unrelated] = diagnostics.snapshot().active
+  assert.equal(current.visible, true)
+  assert.equal(current.openedBy, 'sidechat')
+  assert.equal(current.lastForegroundAt, current.sampledAt)
+  assert.deepEqual(current.retainedBy, { sidechat: 2, other: 1 })
+  assert.ok(unrelated.every(reader => reader.visible === undefined))
+  assert.equal((await post({}, [{ ...row, visible: false, connectedBy: { recentViews: 1 } }])).status, 200)
+  const [hidden] = diagnostics.snapshot().active
+  assert.equal(hidden.visible, false)
+  assert.equal(hidden.lastForegroundAt, current.lastForegroundAt)
+  assert.deepEqual(hidden.connectedBy, { recentViews: 1 })
+  assert.ok(!JSON.stringify(diagnostics.snapshot()).includes('private-'))
+})
+
 test('gateway-online accepts desktop and same-origin POST only and resolves the current peer engine', async t => {
   const path = '/_dsh/zen-remote/client/gateway-online'
   let calls = 0

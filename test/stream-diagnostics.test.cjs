@@ -82,6 +82,33 @@ test('debug report distinguishes live and released streams without raw identitie
   assert.equal(d.snapshot().released.length, 96)
 })
 
+test('a renderer report may arrive before admission and is forgotten after removal or the reopen grace', () => {
+  let now = 100
+  const diagnostics = new StreamDiagnostics(undefined, () => now)
+  const connectionId = '11111111-1111-4111-8111-111111111111'
+  const id = 'zr~1234abcd~private-id'
+  const row = { id, retainedBy: { sidechat: 2 }, connectedBy: { sidechat: 1 }, visible: true }
+  const start = () => diagnostics.start('reader', 'session/follow', '1234abcd', 'private-id', connectionId, 'sidechat')
+  diagnostics.retention({ connectionId, rows: [row] })
+  now += 100
+  const reader = start()
+  assert.equal(diagnostics.snapshot().active[0].lastForegroundAt, 100)
+  now += 60_000
+  reader.cancel(); reader.release()
+  const resumed = start()
+  assert.deepEqual(diagnostics.snapshot().active[0].connectedBy, { sidechat: 1 })
+  diagnostics.retention({ connectionId, rows: [{ id, removed: true }] })
+  assert.deepEqual(diagnostics.snapshot().active[0].retainedBy, {})
+  resumed.release()
+  const dropped = start()
+  assert.equal(diagnostics.snapshot().active[0].sampledAt, undefined)
+  dropped.release()
+  diagnostics.retention({ connectionId, rows: [row] })
+  now += 31_000
+  start()
+  assert.equal(diagnostics.snapshot().active[0].sampledAt, undefined)
+})
+
 test('only bounded sanitized refusal summaries survive hot reload and expire', t => {
   const root = dir(t)
   let now = Date.now()

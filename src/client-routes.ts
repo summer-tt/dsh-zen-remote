@@ -118,6 +118,7 @@ export const CLIENT_RECONNECT_ROUTE = `${CLIENT_ROUTE_PREFIX}/reconnect`
  * It NEVER changes state by itself: `probeHealth` is read-only, and
  * `networkRestored` is the same controlled path the settings button uses. */
 export const CLIENT_NETWORK_HINT_ROUTE = `${CLIENT_ROUTE_PREFIX}/network-hint`
+export const CLIENT_STREAM_RETENTION_ROUTE = `${CLIENT_ROUTE_PREFIX}/stream-retention`
 
 export const CLIENT_REMOTE_STATUS_ROUTE = `${CLIENT_ROUTE_PREFIX}/remote-status`
 
@@ -223,6 +224,7 @@ export interface ClientHandlerOptions {
   getPluginBridgeStatusForServer?: (serverId: string | undefined, client: RelayClient) => BridgeStatus[]
   getIntercept?: () => InterceptDiagnostics | undefined
   getStreams?: () => Record<string, unknown>
+  observeRetention?: (body: Record<string, unknown>) => boolean
   getSessionSync?: () => Pick<import('./intercept.js').InterceptHandle, 'sessionSyncStatus' | 'refreshSessions'> | undefined
   getFetchRouteIntercept?: () => FetchRouteInterceptDiagnostics | undefined
   getPluginRouteIntercept?: () => PluginRouteInterceptDiagnostics | undefined
@@ -1861,6 +1863,17 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         if (!sameOriginPost(req)) throw new ClientRouteError(403, 'origin-rejected', 'Expected same origin')
         const reconnected = options.getPeerEngine?.()?.networkRestored() ?? false
         responseJson(res, 200, { ok: true, reconnected })
+        return
+      }
+      if (route === CLIENT_STREAM_RETENTION_ROUTE && options.observeRetention) {
+        if (method !== 'POST') {
+          res.setHeader('Allow', 'POST')
+          responseJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'Use POST' } })
+          return
+        }
+        if (!sameOriginPost(req)) throw new ClientRouteError(403, 'origin-rejected', 'Expected same origin')
+        if (!options.observeRetention(await readJsonBody(req))) throw new ClientRouteError(400, 'bad-request', 'Invalid stream observations')
+        responseJson(res, 200, { ok: true })
         return
       }
       if (route === CLIENT_NETWORK_HINT_ROUTE) {

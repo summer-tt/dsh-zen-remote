@@ -150,7 +150,7 @@ Add the dependency to the profile's `package.json` (`~/.dsh/profiles/desktop` fo
 // ~/.dsh/profiles/desktop/package.json
 {
   "dependencies": {
-    "dsh-zen-remote": "^3.1.2+15.0"        // for local development: "link:/path/to/dsh-zen-remote"
+    "dsh-zen-remote": "^3.1.2+16.0"        // for local development: "link:/path/to/dsh-zen-remote"
   },
   "dsh": {
     "profile": {
@@ -513,6 +513,8 @@ This project is published on [Linux.do](https://linux.do) — discover us there 
 Run `dsh-zen-remote status --debug` locally to inspect `streams`. Each `serving` row counts one admitted relay stream. A `reader` row tracks a local session history or draft reader, including time spent waiting for admission. Count the two sides separately. Within an instance, compare pseudonymous window and session keys, opening source when supplied by Core, and millisecond timestamps for opening, first and last data frame, cancellation and release. Heartbeats do not advance the data timestamps. The snapshot holds up to 256 active rows (`omitted` counts additional active rows) and 96 recent releases. The latest 128 detailed refusals within 24 hours survive reloads in a profile-local journal when `persistence` is `enabled`. Only aggregate counts and diagnostic identifiers are persisted. Without a writable profile the report still works in memory.
 
 For readers requesting `streamPressureVersion: 1`, the local interceptor emits one `stream-pressure` hint on the first retryable history admission refusal. It strips that preference and `streamSource` before forwarding. The hint carries no history, does not advance the cursor and does not change the retry budget or the device limit.
+
+`openedBy` includes `sidechat` for side conversations. On supported Core versions, a local renderer reports `retainedBy`, `connectedBy`, visibility and the latest observed foreground transition for the same connection, Host and Session. Missing fields mean unknown. `recovery` tracks completed reader cancellations across windows for that Host, remaining owners and retries. A cancellation can shorten one delay. Check `admitted` for an upstream frame after refusal and compare serving-side releases to confirm quota changes. Local observations stay in memory and never travel to the paired Host.
 
 Filter for `component=zen-remote` in the Web service's stderr or the Desktop connection journal. The plugin uses the live Zen log level (default `info`) unless `DSH_CONNECTION_LOG_LEVEL` is set at startup (`off`, `error`, `warn`, `info`, `debug`). Host processes without the Desktop diagnostic IPC capability write to stderr. The service manager controls retention for that stream.
 
