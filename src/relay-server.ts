@@ -1353,9 +1353,8 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
   const recentJobs = new Map<string, Map<string, string | undefined>>()
   const tableUnsubscribers = new Set<() => void>()
   /**
-   * The SHARE EPOCH: a random UUID minted per handler instance (so a server
-   * restart or plugin-row reload — a new share table — never continues an
-   * older continuity) and rotated on EVERY `unshared` event, with or without
+   * The share store preserves its epoch across restarts of the same table
+   * and rotates it atomically with every committed revocation, with or without
    * any open stream. It rides each `history-ready` frame; the sub-client
    * includes it in its suspend/resume match so an unshare (or unshare +
    * re-share) that happened while its `$zr/events` leg was detached — when
@@ -1364,11 +1363,12 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
    * field is legacy: the client treats that as a hard terminal for
    * continuity (never suspend/resume).
    */
-  let shareEpoch = randomBytes(16).toString('hex')
+  const currentShareEpoch = () => store.historyEpoch?.() ?? randomBytes(16).toString('hex')
+  let shareEpoch = currentShareEpoch()
   const coldTitles = new ColdListTitles()
   let titleLifetime = new AbortController()
   const pendingHistoryPages = new Map<string, Set<() => void>>()
-  // The ONLY rotation site. This listener is installed at handler creation,
+  // This listener is installed at handler creation,
   // before any per-stream subscriber, and share-store `emit` is synchronous
   // over a Set snapshot — so on any `unshared` the epoch has already turned
   // by the time the per-stream `history-unshared` writers read it. All legs
@@ -1379,7 +1379,8 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       if (event.type === 'unshared') {
         // The revoked session may be the ancestor authorizing a child's jobs.
         for (const id of recentJobs.keys()) if (!isAccessible(id)) recentJobs.delete(id)
-        shareEpoch = randomBytes(16).toString('hex')
+        const next = currentShareEpoch()
+        shareEpoch = next === shareEpoch ? randomBytes(16).toString('hex') : next
         titleLifetime.abort()
         titleLifetime = new AbortController()
         asyncCompact.cancelUnshared(isAccessible)

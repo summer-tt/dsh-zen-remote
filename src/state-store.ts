@@ -127,6 +127,8 @@ export interface ZenRemoteStateFile {
   version: 1
   serverId?: string
   sessions?: Record<string, PersistedShareRow>
+  /** Bound to the share table by ShareStore. Older writers drop this optional proof. */
+  shareContinuity?: { epoch: string; members: string }
   /** Sessions whose initial remote share has already been issued. */
   conversationShares?: string[]
   servers?: PairedServerRecord[]
@@ -310,6 +312,11 @@ function readStateFileStrict(filePath: string): ZenRemoteStateFile {
     // bad field just drops the field here. The PG-2 peer blocks are the
     // exception: they carry key material, so a bad one drops at read time.
     if (isPlainObject(parsed.sessions)) state.sessions = parsed.sessions as Record<string, PersistedShareRow>
+    const proof = parsed.shareContinuity
+    if (isPlainObject(proof) && typeof proof.epoch === 'string' && /^[a-f0-9]{32}$/u.test(proof.epoch)
+      && typeof proof.members === 'string' && /^[a-f0-9]{64}$/u.test(proof.members)) {
+      state.shareContinuity = { epoch: proof.epoch, members: proof.members }
+    }
     if (Array.isArray(parsed.conversationShares)) {
       state.conversationShares = parsed.conversationShares.filter((id): id is string => typeof id === 'string')
     }
@@ -428,6 +435,7 @@ export function writeStateFile(filePath: string, updater: (current: ZenRemoteSta
   const out: ZenRemoteStateFile = { version: 1 }
   if (isLegalServerId(merged.serverId)) out.serverId = merged.serverId
   if (isPlainObject(merged.sessions)) out.sessions = merged.sessions
+  if (merged.shareContinuity !== undefined) out.shareContinuity = merged.shareContinuity
   if (Array.isArray(merged.conversationShares)) out.conversationShares = merged.conversationShares
   if (Array.isArray(merged.servers)) out.servers = merged.servers
   // The PG-2 peer blocks: write-time passthrough (the read path is the

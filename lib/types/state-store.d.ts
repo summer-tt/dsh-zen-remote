@@ -98,6 +98,11 @@ export interface ZenRemoteStateFile {
     version: 1;
     serverId?: string;
     sessions?: Record<string, PersistedShareRow>;
+    /** Bound to the share table by ShareStore. Older writers drop this optional proof. */
+    shareContinuity?: {
+        epoch: string;
+        members: string;
+    };
     /** Sessions whose initial remote share has already been issued. */
     conversationShares?: string[];
     servers?: PairedServerRecord[];

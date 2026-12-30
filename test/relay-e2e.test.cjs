@@ -1264,6 +1264,46 @@ test('history cache authorization retries a delayed ready from a superseded shar
   assert.equal((await browser.page(ready.routeEpoch)).ok, true)
 })
 
+for (const change of ['unchanged', 'unshared then re-shared', 'removed externally']) {
+  test(`Host restart rechecks suspended history with persisted shares ${change}`, async t => {
+    const service = {}
+    const env = await boot({ shared: ['session-a'], getHistoryWindowService: () => service, invoke: () => ({ records: [] }) })
+    const browser = await openHistoryBrowser(t, env)
+    const first = (await routeFramesAtLeast(browser, 1))[0]
+    assert.ok(first.cacheEpoch && first.continuityEpoch)
+    assert.equal((await browser.page()).ok, true)
+    assert.equal(browser.handle.historyCacheStats().pageCount, 1)
+    env.restartHost(file => {
+      if (change !== 'removed externally') return
+      const stored = JSON.parse(fs.readFileSync(file, 'utf8'))
+      delete stored.sessions['session-a']
+      fs.writeFileSync(file, JSON.stringify(stored))
+    })
+    if (change === 'unshared then re-shared') {
+      assert.equal(env.store.unshare('session-a', 'manual'), true)
+      env.store.share('session-a')
+      env.restartHost()
+    }
+    const epoch = await browser.nextRoute(first.routeEpoch)
+    const changes = routeFrames(browser).slice(1)
+    const resumed = changes.find(frame => frame.routeEpoch === epoch && frame.available)
+    assert.equal(changes[0].suspended, true)
+    assert.equal(changes[0].continuityEpoch, first.continuityEpoch)
+    if (change !== 'unchanged') {
+      assert.notEqual(resumed.cacheEpoch, first.cacheEpoch)
+      assert.notEqual(resumed.continuityEpoch, first.continuityEpoch)
+      assert.equal(browser.handle.historyCacheStats().pageCount, 0)
+    } else {
+      assert.equal(changes.some(frame => !frame.available && !frame.suspended), false, 'restart must not revoke history')
+      assert.equal(resumed.continuityEpoch, first.continuityEpoch)
+      assert.equal(resumed.cacheEpoch, first.cacheEpoch)
+      assert.equal(browser.handle.historyCacheStats().pageCount, 1)
+    }
+    assert.equal((await browser.page(first.routeEpoch)).ok, false)
+    assert.equal((await browser.page(epoch)).ok, change !== 'removed externally')
+  })
+}
+
 test('a parked peer suspends verified history without removing the row and reopens only after handshake', async t => {
   const service = {}
   const env = await boot({ shared: ['session-a'], getHistoryWindowService: () => service,

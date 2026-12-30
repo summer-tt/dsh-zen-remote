@@ -27,8 +27,8 @@
  * envelope, the gateway's own `relay-unauthorized` — is an ANSWER about the
  * call, not about the link, and leaves the state alone.
  *
- * Since T43 the client also reconnects on its own: an `offline` client walks
- * a 1s → 2s → 5s → 10s → 30s ladder (0–20% jitter per wait) until a success
+ * An established connection retries at 1s for the first minute of an outage.
+ * Automatic retries use a 1s → 2s → 5s → 10s → 30s ladder (0–20% jitter per wait) until a success
  * lifts it back to `online`; `unpaired`, `revoked` and `incompatible` never
  * reconnect on their own — they need a user action, which arrives as
  * `credentialsChanged()` (or a fresh `connect()`). The wait is observable as

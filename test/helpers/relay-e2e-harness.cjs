@@ -388,7 +388,7 @@ function createE2eHarness(prefix = 'dsh-zen-remote-e2e-') {
   async function boot(opts = {}) {
     const home = path.join(ROOT, `run-${bootCounter++}`)
     fs.mkdirSync(home, { recursive: true })
-    const parts = buildRelayParts(home, opts)
+    let parts = buildRelayParts(home, opts)
     activeHandler = parts.handler
     const allClients = []
     const registerClient = (client) => { allClients.push(client); return client }
@@ -401,6 +401,14 @@ function createE2eHarness(prefix = 'dsh-zen-remote-e2e-') {
       gwPort: sharedGwPort,
       getProxyHits: () => sharedProxy.getHits(),
       dropUpstreams: () => sharedProxy.dropUpstreams(),
+      restartHost(whileStopped) {
+        parts.handler.closeAll('server-restart')
+        parts.store.dispose()
+        whileStopped?.(path.join(home, 'shares.json'))
+        parts = buildRelayParts(home, { ...opts, shared: [] })
+        Object.assign(env, parts)
+        activeHandler = parts.handler
+      },
       allClients,
       client: registerClient(createRelayClient({
         getServerUrl: () => `http://127.0.0.1:${sharedProxyPort}`,

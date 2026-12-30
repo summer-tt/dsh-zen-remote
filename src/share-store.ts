@@ -1,8 +1,9 @@
+import { createHash, randomBytes } from 'node:crypto'
 import { readFileSync, renameSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
 import { isManagedConversation } from './new-conversation/journal.js'
 import { isVirtual } from './virtual-id.js'
-import { ensureSharesMigrated, readStateFile, STATE_FILE_NAME, writeStateFile } from './state-store.js'
+import { ensureSharesMigrated, readStateFile, STATE_FILE_NAME, writeStateFile, type ZenRemoteStateFile } from './state-store.js'
 import { isPlainObject } from './plain-object.js'
 
 /** One row of the table, as `list()` reports it. */
@@ -35,6 +36,8 @@ export interface ShareStoreOptions {
 }
 
 export interface ShareStore {
+  /** Continuity of the persisted sharing grants, independent of transport restarts. */
+  historyEpoch(): string
   /** Enable remote for a session. True when newly shared; false when it was
    * already shared (sharedAt stays put, lastActivityAt refreshes to now). */
   share(sessionId: string): boolean
@@ -126,6 +129,30 @@ function isValidId(id: unknown): id is string {
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value)
+}
+
+// External edits must not silently narrow a previously authorized table. Activity
+// timestamps can advance without changing grants, but malformed rows are rejected.
+function membership(rows: ZenRemoteStateFile['sessions']): string | undefined {
+  if (!rows) return undefined
+  const hash = createHash('sha256')
+  for (const id of Object.keys(rows).sort()) {
+    const row = rows[id]
+    if (!isValidId(id) || !isPlainObject(row) || !isFiniteNumber(row.sharedAt) || !isFiniteNumber(row.lastActivityAt)) return undefined
+    hash.update(JSON.stringify([id, row.sharedAt]))
+  }
+  return hash.digest('hex')
+}
+
+function persistedEpoch(state: ZenRemoteStateFile): string | undefined {
+  const proof = state.shareContinuity
+  return proof && proof.members === membership(state.sessions) ? proof.epoch : undefined
+}
+
+function withShares(state: ZenRemoteStateFile, sessions: Record<string, PersistedRow>, revoked = false): ZenRemoteStateFile {
+  const members = membership(sessions)
+  const epoch = (!revoked && persistedEpoch(state)) || randomBytes(16).toString('hex')
+  return { ...state, sessions, shareContinuity: members ? { members, epoch } : undefined }
 }
 
 function normalizeIdleHours(hours: unknown): number {
@@ -235,7 +262,7 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
             rows[id] = { sharedAt: row.sharedAt, lastActivityAt: row.lastActivityAt }
           }
         }
-        return { ...current, sessions: rows }
+        return withShares(current, rows, !!change && 'unshare' in change)
       })
       lastWriteError = undefined
     } catch (error) {
@@ -263,11 +290,8 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
         return current
       }
       persisted = existing ?? { sharedAt: t, lastActivityAt: t }
-      return {
-        ...current,
-        sessions: { ...current.sessions, [sessionId]: persisted },
-        conversationShares: [...markers, sessionId],
-      }
+      return withShares({ ...current, conversationShares: [...markers, sessionId] },
+        { ...current.sessions, [sessionId]: persisted })
     })
     if (persisted === undefined) {
       notifyRevocation(target, sessionId, 'manual')
@@ -282,6 +306,18 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
   }
 
   const store: ShareStore = {
+    historyEpoch() {
+      let state = readStateFile(file)
+      if (!persistedEpoch(state)) {
+        // Adopt legacy tables only after the atomic write succeeds. A missing,
+        // unreadable or stale table cannot attest an in-memory grant.
+        persist()
+        state = readStateFile(file)
+      }
+      const epoch = persistedEpoch(state)
+      if (epoch && state.shareContinuity?.members === membership(Object.fromEntries(sessions))) return epoch
+      return randomBytes(16).toString('hex')
+    },
     shareNewConversation: id => confirmShare(id, true),
     confirmConversationShare: id => confirmShare(id, false),
     share(sessionId) {
