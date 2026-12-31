@@ -32,7 +32,7 @@ import type { DraftSlotProps, RenderCommandTrigger, RenderDraftEditor, NativeDra
 import { type RemoteWorkspaceActions } from './RemoteWorkspaceDialog.tsx';
 import type { DraftSkillCandidate } from '../../client-data/draft-skills.ts';
 import { type DraftPermissionOption, type DraftPermissionState } from './DraftPermissionPicker.tsx';
-import { type DraftCompletionSession, type DraftFileCandidate, type DraftFileReference } from './completion.ts';
+import { type DraftCompletionSession, type DraftFileCandidate, type DraftFileReference, type ResolveDraftTitlePolicy } from './completion.ts';
 import { type DraftTargetState, type HostDirectorySnapshot, type HostId, type WorkspaceId } from './target.ts';
 /** One image attached to the draft, as the wiring already holds it. */
 export interface DraftImageView {
@@ -264,6 +264,7 @@ export interface NewConversationPanelActions {
     readonly loadSkillCandidates: (generation: number, preset: string | undefined, signal: AbortSignal) => Promise<readonly DraftSkillCandidate[]>;
     readonly loadFileCandidates: (generation: number, query: string, signal: AbortSignal, expectedRevision?: number) => Promise<readonly DraftFileCandidate[]>;
     readonly refreshSessionCandidates: () => void;
+    readonly resolvePolicy?: ResolveDraftTitlePolicy | undefined;
     readonly locateSessionTarget: (hostId: HostId, sessionId: string) => string | undefined;
     /**
      * Add pasted image files to the current draft. `generation` names the

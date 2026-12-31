@@ -1,5 +1,4 @@
 import { formatSessionTarget } from './session-target.ts'
-import { createLabelPinyinCache, matchLabelPinyin, pinyinTerm } from './pinyin-match.ts'
 import { LOCAL_HOST } from './target.ts'
 
 export interface DraftCompletionSession {
@@ -9,7 +8,7 @@ export interface DraftCompletionSession {
   readonly label: string
   readonly cwd?: string
   readonly updatedAt?: number
-  /** Only a durable title enables pinyin; cwd and id display fallbacks stay literal. */
+  /** Only a durable title is eligible for enhanced scoring; cwd and id display fallbacks stay literal. */
   readonly titled?: boolean
 }
 
@@ -208,21 +207,45 @@ export function replaceDraftCompletion(text: string, token: DraftCompletionToken
   return { text: text.slice(0, start) + insertion + tail, caret: start + insertion.length }
 }
 
-const sessionPinyinKeys = createLabelPinyinCache()
+export interface DraftTitlePolicyRequest {
+  readonly kind: 'draft-title'
+  readonly query: string
+  readonly owner: object
+  readonly limit: number
+}
+
+export interface DraftTitlePolicy {
+  score(label: string): number | undefined
+}
+
+export type ResolveDraftTitlePolicy = (request: DraftTitlePolicyRequest) => DraftTitlePolicy | undefined
+
+const DRAFT_TITLE_POLICY_LIMIT = 1024
+const draftTitleOwners = new WeakMap<object, object>()
+
+function draftTitleOwner(resolvePolicy: ResolveDraftTitlePolicy): object {
+  let owner = draftTitleOwners.get(resolvePolicy)
+  if (owner === undefined) {
+    owner = {}
+    draftTitleOwners.set(resolvePolicy, owner)
+  }
+  return owner
+}
 
 /**
- * Keep workspace and Host priority, then rank literal matches, full-pinyin
- * prefixes, full-pinyin contains and initials within each group. Equal tiers
- * keep the input time order; the 50-row limit applies after matching.
+ * Keep workspace and Host priority, then rank literal matches ahead of policy
+ * scores within each group. Equal tiers keep the input time order; the 50-row
+ * limit applies after matching.
  */
 export function matchDraftCompletionSessions(
   sessions: readonly DraftCompletionSession[],
   query: string,
   hostId?: string,
+  resolvePolicy?: ResolveDraftTitlePolicy,
 ): readonly DraftCompletionSession[] {
   const needle = query.toLocaleLowerCase()
-  const term = pinyinTerm(query)
-  const ranked: { readonly session: DraftCompletionSession; readonly group: number; readonly tier: number; readonly order: number }[] = []
+  const literals: { readonly session: DraftCompletionSession; readonly group: number; readonly order: number }[] = []
+  const candidates: { readonly session: DraftCompletionSession; readonly group: number; readonly order: number }[] = []
   sessions.forEach((session, order) => {
     const source = session.hostId ?? LOCAL_HOST
     const group = session.sameWorkspace ? 0 : hostId !== undefined && source === hostId ? 1 : 2
@@ -230,19 +253,36 @@ export function matchDraftCompletionSessions(
       || session.label.toLocaleLowerCase().includes(needle)
       || session.cwd?.toLocaleLowerCase().includes(needle) === true
     if (literal) {
-      ranked.push({ session, group, tier: 0, order })
+      literals.push({ session, group, order })
       return
     }
-    if (term === undefined) return
     const titled = session.titled ?? (session.label !== session.id)
-    if (!titled) return
-    const key = sessionPinyinKeys(session, session.label)
-    const match = key === undefined ? undefined : matchLabelPinyin(key, term)
-    if (match === undefined) return
-    ranked.push({ session, group, tier: match.kind === 'initials' ? 3 : match.prefix ? 1 : 2, order })
+    if (titled) candidates.push({ session, group, order })
   })
+  const scored: { readonly session: DraftCompletionSession; readonly group: number; readonly order: number; readonly score: number }[] = []
+  if (candidates.length > 0 && typeof resolvePolicy === 'function') {
+    try {
+      const policy = resolvePolicy({
+        kind: 'draft-title', query, owner: draftTitleOwner(resolvePolicy), limit: DRAFT_TITLE_POLICY_LIMIT,
+      })
+      const score = policy !== null && typeof policy === 'object' ? policy.score : undefined
+      if (typeof score === 'function') {
+        for (const entry of candidates) {
+          const value = score.call(policy, entry.session.label)
+          if (typeof value === 'number' && Number.isFinite(value)) scored.push({ ...entry, score: value })
+        }
+      }
+    } catch {
+      scored.length = 0
+    }
+  }
+  const ranked = [
+    ...literals.map(entry => ({ ...entry, tier: 0, score: 0 })),
+    ...scored.map(entry => ({ ...entry, tier: 1 })),
+  ]
   return ranked
-    .sort((left, right) => left.group - right.group || left.tier - right.tier || left.order - right.order)
+    .sort((left, right) => left.group - right.group || left.tier - right.tier
+      || right.score - left.score || left.order - right.order)
     .slice(0, 50)
     .map(entry => entry.session)
 }

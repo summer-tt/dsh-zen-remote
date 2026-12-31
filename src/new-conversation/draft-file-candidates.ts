@@ -27,6 +27,15 @@ export interface DraftFileCandidate {
 
 export type ListDraftFileCandidates = (request: DraftFileCandidatesRequest, signal: AbortSignal, device?: string) => Promise<readonly DraftFileCandidate[]>
 
+export interface DraftSearchPolicyRequest {
+  readonly kind: 'workspace' | 'directory' | 'external' | 'session' | 'draft-title'
+  readonly query: string
+  readonly owner: object
+  readonly limit: number
+}
+
+export type ResolveDraftSearchPolicy = (request: DraftSearchPolicyRequest) => unknown
+
 interface DraftExternalFileReferences {
   list(query: string, signal: AbortSignal, workspace?: { readonly root: string; readonly excludedDirectories: readonly string[] }): Promise<readonly DraftFileCandidate[] | undefined>
 }
@@ -89,7 +98,10 @@ export function draftFileCandidateRows(input: unknown, query = ''): readonly Dra
 }
 
 /** Resolve the public search exports from the launched DSH. */
-async function loadWorkspaceFileSearch(entrypoint: string | undefined): Promise<{ makeSearch(root: string): FileSearch; excludedDirectories: readonly string[] }> {
+async function loadWorkspaceFileSearch(entrypoint: string | undefined): Promise<{
+  makeSearch(root: string, resolvePolicy?: ResolveDraftSearchPolicy): FileSearch
+  excludedDirectories: readonly string[]
+}> {
   try {
     if (!entrypoint) throw new Error('DSH entry point is unavailable')
     const anchor = createRequire(pathToFileURL(await realpath(entrypoint)))
@@ -103,7 +115,7 @@ async function loadWorkspaceFileSearch(entrypoint: string | undefined): Promise<
       entry = createRequire(webApp).resolve(specifier)
     }
     const api = await import(pathToFileURL(entry).href) as {
-      default?: { createWorkspaceSearch?: (root: string) => FileSearch; defaultExcludedDirectories?: unknown }
+      default?: { createWorkspaceSearch?: (root: string, resolvePolicy?: ResolveDraftSearchPolicy) => FileSearch; defaultExcludedDirectories?: unknown }
       WorkspaceFileSearch?: new (root: string, config: SearchConfig) => FileSearch
       DEFAULT_FILE_SEARCH_MAX_RESULTS?: unknown
       DEFAULT_FILE_SEARCH_MAX_ENTRIES?: unknown
@@ -120,7 +132,12 @@ async function loadWorkspaceFileSearch(entrypoint: string | undefined): Promise<
     }
     if (createSearch !== undefined) {
       if (typeof createSearch !== 'function') throw new Error('Invalid workspace search factory')
-      return { makeSearch: createSearch.bind(service), excludedDirectories }
+      return {
+        makeSearch: (root, resolvePolicy) => resolvePolicy === undefined
+          ? createSearch.call(service, root)
+          : createSearch.call(service, root, resolvePolicy),
+        excludedDirectories,
+      }
     }
     // Older Hosts expose the constructor and its default limits separately.
     const { WorkspaceFileSearch, DEFAULT_FILE_SEARCH_MAX_RESULTS: maxResults, DEFAULT_FILE_SEARCH_MAX_ENTRIES: maxEntries } = api
@@ -153,6 +170,7 @@ export function createDraftFileCandidates(
   remote = false,
   getGrantedRoots?: (device: string, workspaceId: string) => Promise<readonly string[]>,
   resolvePermission?: DraftPermissionPolicy['resolve'],
+  resolvePolicy?: ResolveDraftSearchPolicy,
 ): ListDraftFileCandidates {
   let implementation: ReturnType<typeof loadWorkspaceFileSearch> | undefined
   return async ({ workspaceId, query, permissionPreset }, signal, device) => {
@@ -252,7 +270,7 @@ export function createDraftFileCandidates(
     signal.throwIfAborted()
     let search: FileSearch | undefined
     try {
-      search = makeSearch(root)
+      search = makeSearch(root, resolvePolicy)
       if (typeof search?.list !== 'function' || typeof search.dispose !== 'function') throw draftFileCandidatesUnsupported()
       const rows = await search.list(searchQuery, signal)
       signal.throwIfAborted()

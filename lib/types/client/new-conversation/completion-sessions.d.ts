@@ -1,4 +1,4 @@
-import { type DraftCompletionSession } from './completion.ts';
+import { type DraftCompletionSession, type ResolveDraftTitlePolicy } from './completion.ts';
 import { type HostDirectorySnapshot } from './target.ts';
 export declare function draftSessionReferenceAvailability(directory: HostDirectorySnapshot, hostId: string): 'available' | 'offline' | 'unsupported';
 interface SessionRow {
@@ -36,6 +36,7 @@ export declare function draftSessionMenu(sessions: readonly DraftCompletionSessi
     directory: HostDirectorySnapshot;
     localHost: string;
     formatAge: (at: number | undefined) => string | undefined;
+    resolvePolicy?: ResolveDraftTitlePolicy | undefined;
 }): {
     availability: "offline" | "unsupported" | "available";
     rows: ({

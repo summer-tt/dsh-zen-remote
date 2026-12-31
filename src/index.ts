@@ -970,10 +970,22 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   const draftPermissionPolicy = createDraftPermissionPolicy(
     () => getHostService('permissionPresets'), id => getWorkspaceRegistry()?.get(id) !== undefined)
   const getDraftExternalFiles = () => getHostService('draftExternalFileReferences')
-  const listLocalDraftFileCandidates = createDraftFileCandidates(getWorkspaceRegistry, undefined, getDraftExternalFiles)
+  const resolveDraftSearchPolicy = (request: unknown): unknown => {
+    try {
+      const bail = (ctx as unknown as { bail?: (name: string, request: unknown) => unknown }).bail
+      if (typeof bail !== 'function') return undefined
+      return bail.call(ctx, 'reference/search-policy', request)
+    } catch {
+      logWarn('dsh-zen-remote: reference search policy dispatch failed')
+      return undefined
+    }
+  }
+  const listLocalDraftFileCandidates = createDraftFileCandidates(getWorkspaceRegistry, undefined, getDraftExternalFiles,
+    false, undefined, undefined, resolveDraftSearchPolicy)
   const listDraftFileCandidates = createDraftFileCandidates(getWorkspaceRegistry, undefined, getDraftExternalFiles, true,
     (device, workspaceId) => readDraftPathGrants(join(home, DRAFT_PATH_GRANTS_FILE), device, workspaceId),
     draftPermissionPolicy.resolve,
+    resolveDraftSearchPolicy,
   )
   const listDraftSkillCandidates = createDraftSkillCandidates(() => getHostService('sessionSkillCatalog'))
   let publishNewRemoteSession = (_sessionId: string): void => {}

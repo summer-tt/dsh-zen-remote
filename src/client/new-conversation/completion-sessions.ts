@@ -1,5 +1,7 @@
 import { fromVirtual } from '../../virtual-id.ts'
-import { formatDraftSessionMention, matchDraftCompletionSessions, type DraftCompletionSession } from './completion.ts'
+import {
+  formatDraftSessionMention, matchDraftCompletionSessions, type DraftCompletionSession, type ResolveDraftTitlePolicy,
+} from './completion.ts'
 import { hostWorkspace, LOCAL_HOST, type HostDirectorySnapshot } from './target.ts'
 
 export function draftSessionReferenceAvailability(directory: HostDirectorySnapshot, hostId: string): 'available' | 'offline' | 'unsupported' {
@@ -62,6 +64,7 @@ export function draftSessionMenu(sessions: readonly DraftCompletionSession[], qu
   directory: HostDirectorySnapshot
   localHost: string
   formatAge: (at: number | undefined) => string | undefined
+  resolvePolicy?: ResolveDraftTitlePolicy | undefined
 }) {
   const { hostId, directory, localHost, formatAge } = options
   const availability = draftSessionReferenceAvailability(directory, hostId)
@@ -71,7 +74,7 @@ export function draftSessionMenu(sessions: readonly DraftCompletionSession[], qu
     if (source === hostId) return availability === 'available'
     return source === LOCAL_HOST || hosts === undefined || hosts.some(host => host.hostId === source && host.status !== 'unpaired')
   })
-  const rows = matchDraftCompletionSessions(eligible, query, hostId).map(session => {
+  const rows = matchDraftCompletionSessions(eligible, query, hostId, options.resolvePolicy).map(session => {
     const source = session.hostId ?? LOCAL_HOST
     const foreign = source !== hostId
     const host = foreign ? source === LOCAL_HOST ? localHost : hosts?.find(row => row.hostId === source)?.label ?? source : undefined

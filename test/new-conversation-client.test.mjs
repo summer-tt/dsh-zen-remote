@@ -27,7 +27,6 @@ import {
   detectDraftCompletion, formatDraftFileMention, formatDraftSessionMention, matchDraftCompletionSessions,
   bareSessionOnlyCommand, isDraftSkillReserved, replaceDraftCompletion, replaceDraftSkill,
 } from '../src/client/new-conversation/completion.ts'
-import { createLabelPinyinCache, pinyinTerm } from '../src/client/new-conversation/pinyin-match.ts'
 import { createDraftImageStore } from '../src/client/new-conversation/draft-images.ts'
 import { MAX_DRAFT_IMAGE_BYTES } from '../src/upload-limits.ts'
 import { registerNewConversation } from '../src/client/new-conversation/register.ts'
@@ -123,6 +122,22 @@ const HOST_A = { hostId: 'aaaaaaaa', label: 'Host A', status: 'paired' }
 const HOST_B = { hostId: 'bbbbbbbb', label: 'Host B', status: 'offline' }
 const HOST_X = { hostId: 'xxxxxxxx', label: 'Host X', status: 'unpaired' }
 const ready = (...hosts) => ({ phase: 'ready', hosts })
+
+/** Deterministic draft-title policy fixture; scores are keyed by query and full label. */
+function draftTitlePolicyResolver(scoresByQuery, { requests = [], scored = [] } = {}) {
+  const resolvePolicy = request => {
+    requests.push(request)
+    if (request.kind !== 'draft-title') return undefined
+    const scores = scoresByQuery[request.query] ?? {}
+    return {
+      score(label) {
+        scored.push(label)
+        return scores[label]
+      },
+    }
+  }
+  return { resolvePolicy, requests, scored }
+}
 
 // ------------------------------------------------------------- bare /model
 
@@ -656,7 +671,7 @@ test('draft Session menu applies the 50-row limit after Host eligibility, search
   assert.deepEqual(draftSessionMenu(sessions, 'unique', options).rows.map(row => row.sessionId), [peerIds[0]])
 })
 
-test('draft Session pinyin matches contextual readings, initials and boundaries without skipping', () => {
+test('draft Session title search delegates pinyin scoring to the injected policy and preserves candidate eligibility', () => {
   const target = { hostId: LOCAL_HOST, workspaceId: 'w' }
   const ids = ['edit', 'green', 'split', 'slash', '项目', 'untitled', '配置']
   const byId = {
@@ -672,32 +687,37 @@ test('draft Session pinyin matches contextual readings, initials and boundaries 
   assert.equal(sessions.find(row => row.id === 'edit').titled, true)
   assert.equal(sessions.find(row => row.id === 'untitled').titled, false)
   assert.equal(sessions.find(row => row.id === 'untitled').label, '项目')
-  const options = { hostId: LOCAL_HOST, localHost: 'Local', formatAge: () => undefined, directory: { phase: 'pending' } }
+  const { resolvePolicy, requests, scored } = draftTitlePolicyResolver({
+    xietiao: { 'DSH 修改协调者': 470 },
+    XieTiao: { 'DSH 修改协调者': 470 },
+    xt: { 'DSH 修改协调者': 200 },
+    lvse: { '绿色旅行': 470 },
+    LVSE: { '绿色旅行': 470 },
+    fangan: { '中𠀀国 方案/发': 440 },
+    zhong: { '中𠀀国 方案/发': 440, '中/国': 440 },
+  })
+  const options = { hostId: LOCAL_HOST, localHost: 'Local', formatAge: () => undefined, directory: { phase: 'pending' }, resolvePolicy }
   const menu = query => draftSessionMenu(sessions, query, options).rows.map(row => row.id)
-  for (const query of ['xietiao', 'XieTiao', 'xiet', 'xieti', 'xietia', 'xiu', 'xt', 'xtz', 'xgxt']) {
-    assert.deepEqual(menu(query), ['session:edit'], query)
-  }
-  for (const query of ['ietiao', 'xiediao', 'xiezhe', 'xgz', 'xiediaozhe']) {
-    assert.deepEqual(menu(query), [], query)
-  }
-  for (const query of ['lvse', 'LVSE', 'lvxing', 'ls']) assert.deepEqual(menu(query), ['session:green'], query)
-  assert.deepEqual(menu('luse'), [])
-  assert.deepEqual(menu('zhongguo'), [])
-  assert.deepEqual(menu('zg'), [])
-  assert.deepEqual(menu('zhong'), ['session:split', 'session:slash'])
-  assert.deepEqual(menu('guo'), ['session:split', 'session:slash'])
+  assert.deepEqual(menu('xietiao'), ['session:edit'])
+  assert.deepEqual(menu('XieTiao'), ['session:edit'])
+  assert.deepEqual(menu('xt'), ['session:edit'])
+  assert.deepEqual(menu('lvse'), ['session:green'])
+  assert.deepEqual(menu('LVSE'), ['session:green'])
   assert.deepEqual(menu('fangan'), ['session:split'])
-  assert.deepEqual(menu('fa'), ['session:split'])
+  assert.deepEqual(menu('zhong'), ['session:split', 'session:slash'])
   assert.deepEqual(menu('xiangmu'), [])
+  assert.deepEqual(menu('peizhi'), [])
   assert.deepEqual(menu('plain'), ['session:项目'])
   assert.deepEqual(menu('项目'), ['session:项目', 'session:untitled'])
-  assert.deepEqual(menu('peizhi'), [])
   assert.deepEqual(menu('配置'), ['session:配置'])
-  for (const query of ['x', 'X', 'x1', 'xi-', 'xie tiao', 'xie调', ' xi']) assert.deepEqual(menu(query), [], query)
   assert.deepEqual(menu(''), ids.map(id => `session:${id}`))
+  for (const query of ['x', 'X', 'x1', 'xi-', 'xie tiao', 'xie调', ' xi']) assert.deepEqual(menu(query), [], query)
+  assert.equal(scored.includes('项目'), false)
+  assert.equal(requests.some(request => request.query === 'XieTiao'), true)
+  assert.ok(requests.every(request => request.kind === 'draft-title'))
 })
 
-test('draft Session pinyin keeps workspace and Host priority, then match tiers and time order', () => {
+test('draft Session title policy keeps workspace and Host priority, then score tiers and time order', () => {
   const target = { hostId: HOST_A.hostId, workspaceId: 'app' }
   const hostA = `zr~${HOST_A.hostId}~`
   const peer = `zr~${HOST_B.hostId}~peer-literal`
@@ -716,17 +736,23 @@ test('draft Session pinyin keeps workspace and Host priority, then match tiers a
     { workspaceId: 'zr~aaaaaaaa~tools', path: '/work/tools', sessionIds: [`${hostA}h-literal`] },
     { workspaceId: `zr~${HOST_B.hostId}~tools`, path: '/other', sessionIds: [peer] },
   ], { ids, byId }, [])
+  const { resolvePolicy, requests } = draftTitlePolicyResolver({
+    GE: { 歌谣: 470, 歌谱: 470, 大哥: 440, 高饿: 200 },
+  })
   const options = {
     hostId: HOST_A.hostId, localHost: 'Local', formatAge: () => undefined,
-    directory: ready({ ...HOST_A, supportsDraftSessionReferences: true }, HOST_B),
+    directory: ready({ ...HOST_A, supportsDraftSessionReferences: true }, HOST_B), resolvePolicy,
   }
   assert.deepEqual(draftSessionMenu(sessions, 'GE', options).rows.map(row => row.id), [
     `session:${hostA}w-literal`, `session:${hostA}w-pnew`, `session:${hostA}w-pold`,
     `session:${hostA}w-contains`, `session:${hostA}w-initials`, `session:${hostA}h-literal`, `session:${peer}`,
   ])
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].kind, 'draft-title')
+  assert.equal(requests[0].query, 'GE')
 })
 
-test('draft Session pinyin applies the 50-row limit after matching and ranking', () => {
+test('draft Session title policy applies the 50-row limit after matching and ranking', () => {
   const target = { hostId: LOCAL_HOST, workspaceId: 'selected' }
   const contains = Array.from({ length: 50 }, (_, index) => `c-${index}`)
   const ids = [...contains, 'literal', 'prefix']
@@ -736,41 +762,39 @@ test('draft Session pinyin applies the 50-row limit after matching and ranking',
     ...Object.fromEntries(contains.map((id, index) => [id, { id, title: '修改协调者', displayTitle: '修改协调者', updatedAt: 100 - index }])),
   }
   const sessions = draftCompletionSessions(target, [{ workspaceId: 'selected', sessionIds: ids }], { ids, byId }, [])
-  const options = { hostId: LOCAL_HOST, localHost: 'Local', formatAge: () => undefined, directory: ready() }
+  const { resolvePolicy, requests } = draftTitlePolicyResolver({
+    xietiao: { 协调者: 470, 修改协调者: 440 },
+  })
+  const options = { hostId: LOCAL_HOST, localHost: 'Local', formatAge: () => undefined, directory: ready(), resolvePolicy }
   const rows = draftSessionMenu(sessions, 'xietiao', options).rows
   assert.equal(rows.length, 50)
   assert.deepEqual(rows.map(row => row.id), ['literal', 'prefix', ...contains.slice(0, 48)].map(id => `session:${id}`))
+  assert.equal(requests.length, 1)
 })
 
-test('draft Session pinyin cache follows each Session object and recomputes replaced labels', () => {
-  const conversions = []
-  const cache = createLabelPinyinCache((label) => {
-    conversions.push(label)
-    return label === '修改协调者' ? [{ prefix: true, full: 'xiugaixietiaozhe', starts: [0, 3, 6, 9, 13], initials: 'xgxtz' }] : undefined
-  })
-  const session = {}
-  const other = {}
-  const first = cache(session, '修改协调者')
-  assert.equal(cache(session, '修改协调者'), first)
-  assert.deepEqual(conversions, ['修改协调者'])
-  assert.notEqual(cache(other, '修改协调者'), undefined)
-  assert.deepEqual(conversions, ['修改协调者', '修改协调者'])
-  assert.equal(cache(session, '其他'), undefined)
-  assert.deepEqual(conversions, ['修改协调者', '修改协调者', '其他'])
-  assert.equal(pinyinTerm('XieTiao'), 'xietiao')
-  assert.equal(pinyinTerm('LVSE'), 'lvse')
-  for (const query of ['', 'x', 'X', 'x1', 'xi-', 'xie tiao', 'xie调', ' xi']) assert.equal(pinyinTerm(query), undefined)
+test('draft Session policy receives one stable empty owner across queries so readings can be reused', () => {
+  const sessions = [{ id: 'edit', hostId: LOCAL_HOST, label: 'DSH 修改协调者', sameWorkspace: false, updatedAt: 1, titled: true }]
+  const { resolvePolicy, requests, scored } = draftTitlePolicyResolver({ xietiao: { 'DSH 修改协调者': 470 } })
+  const options = { hostId: LOCAL_HOST, localHost: 'Local', formatAge: () => undefined, directory: { phase: 'pending' }, resolvePolicy }
+  assert.deepEqual(draftSessionMenu(sessions, 'xietiao', options).rows.map(row => row.id), ['session:edit'])
+  assert.deepEqual(draftSessionMenu(sessions, 'xt', options).rows.map(row => row.id), [])
+  assert.equal(requests.length, 2)
+  assert.equal(typeof requests[0].owner, 'object')
+  assert.notEqual(requests[0].owner, null)
+  assert.deepEqual(Object.keys(requests[0].owner), [])
+  assert.equal(requests[0].owner, requests[1].owner)
+  assert.equal(requests[0].query, 'xietiao')
+  assert.equal(requests[1].query, 'xt')
+  assert.deepEqual(scored, ['DSH 修改协调者', 'DSH 修改协调者'])
 })
 
-test('client bundle inlines one pinyin-pro copy with its license and runs draft pinyin without globals', (t) => {
+test('client bundle runs draft title search with the injected policy and no pinyin-pro module', (t) => {
   t.after(() => { delete globalThis.pinyinPro })
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.dependencies['pinyin-pro'], '3.29.5')
+  assert.equal(pkg.dependencies?.['pinyin-pro'], undefined)
   const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
-  assert.equal(bundle.match(/__modules\["core\/pinyin-pro\.js"\] = function/g)?.length, 1)
-  assert.match(bundle, /\/\*! pinyin-pro 3\.29\.5 \| MIT License \| Copyright \(c\) 2022-present zh-lx \| https:\/\/github\.com\/zh-lx\/pinyin-pro \*\//)
+  assert.equal(bundle.match(/__modules\["core\/pinyin-pro\.js"\] = function/g), null)
   assert.equal(bundle.match(/require\("pinyin-pro"\)/g), null)
-  assert.match(readFileSync(new URL('../NOTICE.md', import.meta.url), 'utf8'), /Copyright \(c\) 2022-present zh-lx/)
   const entry = '__modules["client/index.js"](__localRequire, module, module.exports);'
   const patched = bundle.replace(entry,
     'return { completion: __localRequire("./client/new-conversation/completion.js"), sessions: __localRequire("./client/new-conversation/completion-sessions.js") };')
@@ -778,12 +802,26 @@ test('client bundle inlines one pinyin-pro copy with its license and runs draft 
   new Function('window', patched)({
     __ModuleLoader__: { load(reg) { mods = reg.factory(id => { throw new Error(`unexpected external: ${id}`) }) } },
   })
-  const rows = [{ id: 's1', hostId: LOCAL_HOST, label: 'DSH 修改协调者', sameWorkspace: false, updatedAt: 1 }]
-  assert.deepEqual(mods.completion.matchDraftCompletionSessions(rows, 'xietiao').map(row => row.id), ['s1'])
-  assert.deepEqual(mods.completion.matchDraftCompletionSessions(rows, 'ietiao'), [])
+  const rows = [{ id: 's1', hostId: LOCAL_HOST, label: 'DSH 修改协调者', sameWorkspace: false, updatedAt: 1, titled: true }]
+  const requests = []
+  const resolvePolicy = request => {
+    requests.push(request)
+    if (request.kind !== 'draft-title') return undefined
+    return { score: label => label === 'DSH 修改协调者' ? 470 : undefined }
+  }
+  assert.deepEqual(mods.completion.matchDraftCompletionSessions(rows, 'xietiao', undefined, resolvePolicy).map(row => row.id), ['s1'])
+  assert.equal(requests.length, 1)
+  assert.deepEqual(mods.completion.matchDraftCompletionSessions(rows, 'xietiao', undefined, () => undefined), [])
+  const menuRequests = []
+  const menuPolicy = request => {
+    menuRequests.push(request)
+    if (request.kind !== 'draft-title') return undefined
+    return { score: label => label === 'DSH 修改协调者' ? 470 : undefined }
+  }
   assert.deepEqual(mods.sessions.draftSessionMenu(rows, 'xietiao', {
-    hostId: LOCAL_HOST, localHost: 'Local', formatAge: () => undefined, directory: { phase: 'pending' },
+    hostId: LOCAL_HOST, localHost: 'Local', formatAge: () => undefined, directory: { phase: 'pending' }, resolvePolicy: menuPolicy,
   }).rows.map(row => row.id), ['session:s1'])
+  assert.equal(menuRequests.length, 1)
   assert.equal(globalThis.pinyinPro, undefined)
 })
 

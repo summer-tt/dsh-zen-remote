@@ -1,5 +1,5 @@
 import { workspaceDisplayTitle } from '@deepseek-ai/dsh-api-workspace-controller/default-workspace'
-import { updateDraftFileReferences } from './new-conversation/completion.ts'
+import { bareSessionOnlyCommand, updateDraftFileReferences, type DraftFileCandidate, type DraftTitlePolicy, type ResolveDraftTitlePolicy } from './new-conversation/completion.ts'
 import { createElement, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentType } from 'react'
 import type { WorkspaceAdderProps } from './session-host-provider.ts'
 import { NativeRemoteWorkspaceDialog } from './new-conversation/NativeRemoteWorkspaceDialog.tsx'
@@ -11,7 +11,6 @@ import { readRecentTargets, rememberTarget } from './new-conversation/recent-tar
 import { isDesktopShell } from './compat/desktop.ts'
 import { draftCompletionSessions } from './new-conversation/completion-sessions.ts'
 import { peerSessionOpenAddress, peerSessionTarget, type SessionTargetHost } from './new-conversation/session-target.ts'
-import { bareSessionOnlyCommand, type DraftFileCandidate } from './new-conversation/completion.ts'
 import { createDraftImageStore, createPendingImageStorage, encodeDraftImage, type DraftImageFailure, type DraftImageFile } from './new-conversation/draft-images.ts'
 import { NativeDraftComposer, NativeDraftTarget, NewConversationPanel, type ModelSelection, type NewConversationView, type SubmitInput, type SubmitResult } from './new-conversation/NewConversationPanel.tsx'
 import type { RemoteDirectoryListing, RemoteWorkspaceActions } from './new-conversation/RemoteWorkspaceDialog.tsx'
@@ -288,6 +287,19 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
   const imageFailures = new Map<string, DraftImageFailure>()
   const inFlight = new Set<string>()
   const imageRestores = new Set<string>()
+  const resolvePolicy: ResolveDraftTitlePolicy = request => {
+    try {
+      const bail = (ctx as unknown as { bail?: (name: string, request: unknown) => unknown }).bail
+      if (typeof bail !== 'function') return undefined
+      const selected = bail.call(ctx, 'reference/search-policy', request)
+      if (typeof selected !== 'object' || selected === null) return undefined
+      const score = (selected as { score?: unknown }).score
+      return typeof score === 'function' ? selected as DraftTitlePolicy : undefined
+    } catch {
+      ctx.logger?.warn?.('dsh-zen-remote: reference search policy failed; using literal draft title matching')
+      return undefined
+    }
+  }
   let creationForbidden = false
   let legacyLastHost: HostId | undefined
   async function preference(): Promise<{ lastHost: string }> {
@@ -1299,6 +1311,7 @@ export function mountNewConversation(ctx: ClientContext, nativeDesktopUi: boolea
       lastMentionRefresh = now
       void Promise.allSettled([refreshTargetHosts(), ctx.sessions.refresh()])
     },
+    resolvePolicy,
     locateSessionTarget,
     async loadFileCandidates(generation, query, signal, expectedRevision) {
       const requested = target.state.getSnapshot()

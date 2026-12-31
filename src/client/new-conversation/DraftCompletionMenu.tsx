@@ -205,6 +205,7 @@ export function useDraftCompletion(
   } else if (token?.trigger === '@') {
     const sessionMenu = sessionActive ? draftSessionMenu(view.completionSessions, query, {
       hostId: target.hostId, directory: view.directory, localHost: view.copy.localHost, formatAge: at => sessionAge(at, zh),
+      resolvePolicy: actions.resolvePolicy,
     }) : undefined
     const availability = sessionMenu?.availability
     if (target.workspaceId === undefined) statuses.push(words.chooseWorkspace)

@@ -5,7 +5,7 @@ export interface DraftCompletionSession {
     readonly label: string;
     readonly cwd?: string;
     readonly updatedAt?: number;
-    /** Only a durable title enables pinyin; cwd and id display fallbacks stay literal. */
+    /** Only a durable title is eligible for enhanced scoring; cwd and id display fallbacks stay literal. */
     readonly titled?: boolean;
 }
 export interface DraftFileCandidate {
@@ -83,10 +83,20 @@ export declare function replaceDraftCompletion(text: string, token: DraftComplet
     text: string;
     caret: number;
 };
+export interface DraftTitlePolicyRequest {
+    readonly kind: 'draft-title';
+    readonly query: string;
+    readonly owner: object;
+    readonly limit: number;
+}
+export interface DraftTitlePolicy {
+    score(label: string): number | undefined;
+}
+export type ResolveDraftTitlePolicy = (request: DraftTitlePolicyRequest) => DraftTitlePolicy | undefined;
 /**
- * Keep workspace and Host priority, then rank literal matches, full-pinyin
- * prefixes, full-pinyin contains and initials within each group. Equal tiers
- * keep the input time order; the 50-row limit applies after matching.
+ * Keep workspace and Host priority, then rank literal matches ahead of policy
+ * scores within each group. Equal tiers keep the input time order; the 50-row
+ * limit applies after matching.
  */
-export declare function matchDraftCompletionSessions(sessions: readonly DraftCompletionSession[], query: string, hostId?: string): readonly DraftCompletionSession[];
+export declare function matchDraftCompletionSessions(sessions: readonly DraftCompletionSession[], query: string, hostId?: string, resolvePolicy?: ResolveDraftTitlePolicy): readonly DraftCompletionSession[];
 //# sourceMappingURL=completion.d.ts.map
