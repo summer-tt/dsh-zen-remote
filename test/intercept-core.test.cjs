@@ -8,7 +8,7 @@ const { pathToFileURL } = require('node:url')
 const { request } = require('./util.cjs')
 const routes = require('../lib/client-routes.js')
 const { checkGatewayShape } = require('../lib/intercept-shape.js')
-const { installIntercept, behaviorSelfCheck, runSelfCheck, CLIENT_METHOD_FIELDS, OPTIONAL_CLIENT_METHOD_FIELDS, REMOTE_READ_METHODS, REMOTE_UPLINK_STREAM_METHODS, SESSION_STREAM_HOLD_ENDPOINTS, isRemoteWrite, rewriteRemoteEventFrame } = require('../lib/intercept.js')
+const { installIntercept, behaviorSelfCheck, runSelfCheck, CLIENT_METHOD_FIELDS, OPTIONAL_CLIENT_METHOD_FIELDS, REMOTE_READ_METHODS, REMOTE_UPLINK_STREAM_METHODS, SESSION_STREAM_HOLD_ENDPOINTS, isRemoteWrite, isClientReservedEndpoint, rewriteRemoteEventFrame } = require('../lib/intercept.js')
 const { toVirtual } = require('../lib/virtual-id.js')
 const { encodeSessionReferenceUri, decodeSessionReferenceUri } = require('../lib/relay-server.js')
 const { RelayError } = require('../lib/relay-client.js')
@@ -727,6 +727,25 @@ test('CLIENT_METHOD_FIELDS and OPTIONAL_CLIENT_METHOD_FIELDS match RELAY_METHODS
   ])
   for (const fields of [...Object.values(serverTable), ...Object.values(serverOptionalTable)]) {
     for (const field of fields) assert.ok(KNOWN.has(field), `unknown field type: ${field}`)
+  }
+  // No component-specific endpoint is registered any more: a plugin's own
+  // methods reach the relay through its session RPC DECLARATION, never through
+  // either static table.
+  for (const endpoint of ['bookmarks/list', 'bookmarks/edit', 'bookmarks/follow', 'bookmarkValidity/check']) {
+    assert.equal(Object.hasOwn(CLIENT_METHOD_FIELDS, endpoint), false, `${endpoint} is not a client table entry`)
+    assert.equal(Object.hasOwn(serverTable, endpoint), false, `${endpoint} is not a server table entry`)
+    assert.equal(REMOTE_READ_METHODS.has(endpoint), false, `${endpoint} is not a registered read`)
+  }
+  // The reserved half of the declaration contract, read from the SAME two
+  // tables: an endpoint either registry routes is never declarable.
+  for (const endpoint of Object.keys(CLIENT_METHOD_FIELDS)) {
+    assert.equal(isClientReservedEndpoint(endpoint), true, endpoint)
+  }
+  for (const endpoint of ['$events', '$events/result', 'settings/update']) {
+    assert.equal(isClientReservedEndpoint(endpoint), true, endpoint)
+  }
+  for (const endpoint of ['bookmarkValidity/check', 'bookmarks/edit', 'plugin/method', 'constructor', '__proto__']) {
+    assert.equal(isClientReservedEndpoint(endpoint), false, endpoint)
   }
 })
 
@@ -3129,10 +3148,45 @@ test('0.3.0-alpha.1 execHostOption/*: virtualizes handles, routes listDirectorie
   handle.uninstall()
 })
 
-test('bookmark edits keep remote anchors and mixed Host batches in the original local owner catalog', async t => {
+// -- plugin session RPC declarations (the Z2 wiring) ------------------------------
+// A plugin declares its own endpoints through the `zenSessionRpc` service; this
+// file pins the CLIENT half of that contract: what a live declaration routes,
+// what it never displaces, and what keeps answering locally.
+
+const LOCAL_RULE = Object.freeze({ kind: 'local' })
+const SESSION_RULE = Object.freeze({ kind: 'session', field: 'request.sessionId' })
+
+/** One plugin's declarations as the registry hands them out: frozen rules, one
+ * object per registration and endpoint. */
+function declaredLookup(entries) {
+  const rules = new Map(Object.entries(entries).map(([endpoint, rule]) => [endpoint, Object.freeze(rule)]))
+  return (endpoint) => rules.get(endpoint)
+}
+
+/** `installIntercept` with the declaration lookup wired. A `Map` is passed
+ * through as-is so a test can withdraw or replace entries mid-session; the
+ * install-time catalog probe is wiped exactly as the harness `install` does. */
+function installDeclared(gateway, relay, declarations) {
+  const logging = makeLog()
+  const handle = installIntercept({
+    raw: gateway,
+    relay,
+    getServerId: () => SERVER_ID,
+    log: logging.log,
+    sessionRpcLookup: declarations instanceof Map ? (endpoint) => declarations.get(endpoint) : declaredLookup(declarations),
+  })
+  relay.invokes.length = 0
+  return { handle, ...logging }
+}
+
+test('a declared local method keeps remote anchors and mixed Host batches in the original local owner catalog', async t => {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()
-  const { handle } = install(gateway, relay)
+  const { handle } = installDeclared(gateway, relay, {
+    'bookmarks/list': LOCAL_RULE,
+    'bookmarks/edit': LOCAL_RULE,
+    'bookmarks/follow': LOCAL_RULE,
+  })
   t.after(() => handle.uninstall())
   const signal = new AbortController().signal
   const peer = gateway.operatorPeer()
@@ -3163,15 +3217,20 @@ test('bookmark edits keep remote anchors and mixed Host batches in the original 
   const request = { args: { request: { changes: [a] } } }
   assert.deepEqual(await gateway.rpcBridge('bookmarks/edit', request, signal, delegated), denied)
   assert.equal(gateway.rpcCalls.at(-1).peer, delegated)
-  assert.equal((await gateway.rpcBridge('bookmarks/other', request, signal, peer)).error.code, 'remote-unsupported')
+  // A method of a declared namespace that the declaration does NOT name is not
+  // this process's business: it keeps the unregistered-endpoint answer.
+  const other = await gateway.rpcBridge('bookmarks/other', request, signal, peer)
+  assert.equal(other.error.code, 'remote-unsupported')
   assert.equal(gateway.rpcCalls.length, 5)
   assert.deepEqual(relay.invokes, [])
 })
 
-test('bookmark validation reaches the owner of an existing remote transcript and preserves rewind status', async t => {
+test('a declared shared-session read reaches the owner of an existing remote transcript and preserves rewind status', async t => {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()
-  const { handle } = install(gateway, relay)
+  const { handle } = installDeclared(gateway, relay, {
+    'bookmarkValidity/check': SESSION_RULE,
+  })
   t.after(() => handle.uninstall())
   const endpoint = 'bookmarkValidity/check'
   const check = sessionId => gateway.rpcBridge(endpoint, { args: { request: { sessionId, seq: 1024 } } }, undefined, undefined)
@@ -3196,6 +3255,125 @@ test('bookmark validation reaches the owner of an existing remote transcript and
   relay.invokeThrow = undefined
   relay.invokeValues[endpoint] = 'ok'
   assert.equal((await check(VIRTUAL_ID)).value, 'ok')
+})
+
+test('without a live declaration the endpoint answers as an unregistered method', async t => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const { handle } = install(gateway, relay)
+  t.after(() => handle.uninstall())
+  const endpoint = 'bookmarkValidity/check'
+  const check = sessionId => gateway.rpcBridge(endpoint, { args: { request: { sessionId, seq: 1 } } }, undefined, undefined)
+  // A local id stays local: no registration, no routing, no refusal.
+  const local = await check(LOCAL_ID)
+  assert.deepEqual(local, { ok: true, value: { endpoint } })
+  assert.equal(gateway.rpcCalls.length, 1)
+  // A virtual id would have to be routed and nothing routes it.
+  const remote = await check(VIRTUAL_ID)
+  assert.equal(remote.error.code, 'remote-unsupported')
+  assert.equal(relay.invokes.length, 0)
+  assert.equal(gateway.rpcCalls.length, 1)
+})
+
+test('an expired, withdrawn or unknown-field declaration stops routing on the very next call', async t => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const rules = new Map([['bookmarkValidity/check', SESSION_RULE]])
+  const { handle } = installDeclared(gateway, relay, rules)
+  t.after(() => handle.uninstall())
+  const endpoint = 'bookmarkValidity/check'
+  const check = () => gateway.rpcBridge(endpoint, { args: { request: { sessionId: VIRTUAL_ID, seq: 7 } } }, undefined, undefined)
+  relay.invokeValues[endpoint] = 'ok'
+  assert.equal((await check()).value, 'ok')
+  assert.equal(relay.invokes.length, 1)
+  // An unknown field: refused before the virtual id is even looked at.
+  rules.set(endpoint, Object.freeze({ kind: 'session', field: 'request.agentId' }))
+  const unknownField = await check()
+  assert.equal(unknownField.error.code, 'remote-unsupported')
+  assert.equal(relay.invokes.length, 1)
+  // A `local` declaration keeps the call on this machine.
+  rules.set(endpoint, Object.freeze({ kind: 'local' }))
+  const local = await check()
+  assert.deepEqual(local, { ok: true, value: { endpoint } })
+  assert.equal(relay.invokes.length, 1)
+  // Withdrawn mid-session.
+  rules.delete(endpoint)
+  const withdrawn = await check()
+  assert.equal(withdrawn.error.code, 'remote-unsupported')
+  assert.equal(relay.invokes.length, 1)
+  // A stale registration OBJECT (the plugin reloaded) answers nothing either.
+  const stale = Object.freeze({ kind: 'session', field: 'request.sessionId' })
+  rules.set(endpoint, stale)
+  assert.equal((await check()).value, 'ok')
+  rules.set(endpoint, Object.freeze({ kind: 'session', field: 'request.sessionId' }))
+  const expired = await check()
+  assert.equal(expired.value, 'ok', 'the new registration routes on its own object')
+  assert.equal(relay.invokes.length, 3)
+})
+
+test('a declared shared-session read is never pre-refused while the relay is offline, and a declared local one stays local', async t => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const { handle } = installDeclared(gateway, relay, {
+    'bookmarkValidity/check': SESSION_RULE,
+    'bookmarks/edit': LOCAL_RULE,
+  })
+  t.after(() => handle.uninstall())
+  relay.transition('offline')
+  // The read is forwarded and fails out there with the relay's own transport
+  // answer — exactly as the built-in reads do, never a local pre-refusal.
+  relay.invokeThrow = new RelayError('offline')
+  const refused = await gateway.rpcBridge('bookmarkValidity/check', { args: { request: { sessionId: VIRTUAL_ID, seq: 1 } } }, undefined, undefined)
+  assert.equal(refused.error.code, 'offline')
+  assert.equal(relay.invokes.length, 1)
+  // A declared local method is this machine's own data: it answers locally
+  // with the peer preserved, whether the relay is up or not.
+  const peer = gateway.operatorPeer()
+  const payload = { args: { request: { changes: [] } } }
+  const local = await gateway.rpcBridge('bookmarks/edit', payload, undefined, peer)
+  assert.deepEqual(local, { ok: true, value: { endpoint: 'bookmarks/edit' } })
+  assert.equal(gateway.rpcCalls.at(-1).payload, payload)
+  assert.equal(gateway.rpcCalls.at(-1).peer, peer)
+  assert.equal(relay.invokes.length, 1)
+})
+
+test('a declaration cannot displace a registered method, and the registry always wins', async t => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const { handle } = installDeclared(gateway, relay, {
+    // Everything is declared, including the endpoints the intercept routes itself.
+    'session/page': SESSION_RULE,
+    'session/prompt': LOCAL_RULE,
+    'session/list': SESSION_RULE,
+    'session/modelCatalog': LOCAL_RULE,
+    'agentPresets/list': LOCAL_RULE,
+    'settings/update': SESSION_RULE,
+    '$events/result': SESSION_RULE,
+    'zenConversationSearch/search': SESSION_RULE,
+    'bookmarkValidity/check': SESSION_RULE,
+  })
+  t.after(() => handle.uninstall())
+  // session/page keeps its OWN registered field: request.address.
+  const page = await gateway.rpcBridge('session/page', { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID }, throughSeq: 1 } } }, undefined, undefined)
+  assert.equal(page.ok, true)
+  assert.deepEqual(relay.invokes.at(-1).args, { request: { address: { kind: 'session', sessionId: LOCAL_ID }, throughSeq: 1 } })
+  // session/prompt stays a WRITE even though a declaration calls it local.
+  relay.transition('offline')
+  const prompt = await gateway.rpcBridge('session/prompt', { args: { request: { sessionId: VIRTUAL_ID, content: [] } } }, undefined, undefined)
+  assert.equal(prompt.error.code, 'remote-offline')
+  // The settings mutation still refuses every virtual id.
+  const settings = await gateway.rpcBridge('settings/update', { args: { ns: 'x', patch: { v: VIRTUAL_ID } } }, undefined, undefined)
+  assert.equal(settings.error.code, 'remote-unsupported')
+  // The conversation-search namespace still answers remote-unsupported.
+  const search = await gateway.rpcBridge('zenConversationSearch/search', { args: { request: { sessionId: VIRTUAL_ID } } }, undefined, undefined)
+  assert.equal(search.error.code, 'remote-unsupported')
+  // A declared shared-session endpoint has NO stream: the relay's stream route
+  // serves its own registry alone.
+  await assert.rejects(
+    async () => gateway.wireTap('bookmarkValidity/check', { args: { request: { sessionId: VIRTUAL_ID } } }, undefined, undefined, undefined, { signal: undefined }),
+    (error) => error.isDSHRemoteError === true && error.code === 'remote-unsupported',
+  )
+  assert.equal(relay.streams.length, 0)
 })
 
 test('0.3.0-alpha.1: agentPresets/composed, sidechat/archiveUnused, terminal/handBack, and rewind/rewind rewrite ids and error details', async () => {

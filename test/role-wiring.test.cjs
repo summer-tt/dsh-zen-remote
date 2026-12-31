@@ -58,8 +58,8 @@ test.after(() => {
  * tests do. Neither sub-plugin is executed — the namespace objects are only
  * inspected. The `on` record and the effect returns are what the T22c
  * wiring test asserts on; `warns` captures logger.warn calls (the T33a-fix
- * listener-swallow test reads them); `provides` is what the PB-1 zenRemote
- * test reads. */
+ * listener-swallow test reads them); `provides` is what the PB-1 test reads —
+ * it pins BOTH services this row provides (zenRemote and zenSessionRpc). */
 const activeDisposers = []
 function trackEffect(fn) {
   const stop = fn()
@@ -1222,10 +1222,35 @@ test('PB-1: BOTH roles provide a zenRemote service whose bridge() registers, val
     const { ctx, provides, effects } = makeCtx()
     index.apply(ctx, config)
 
+    // This row provides TWO services on BOTH roles, each exactly once: the
+    // plugin bridge (zenRemote) and the session RPC declaration registry
+    // (zenSessionRpc). Counting by name pins the shape — a second provide of
+    // either name, or a third service, is a wiring change nobody asked for.
+    assert.deepEqual(
+      provides.map((p) => p.name).sort(),
+      ['zenRemote', 'zenSessionRpc'],
+      `the ${role} role provides exactly one zenRemote and exactly one zenSessionRpc`,
+    )
+
     const provided = provides.find((p) => p.name === 'zenRemote')
     assert.ok(provided, `the ${role} role provides the zenRemote service`)
-    assert.equal(typeof provided.value.bridge, 'function', 'the service exposes bridge()')
-    assert.equal(provides.length, 1, 'exactly one service is provided')
+    assert.equal(typeof provided.value.bridge, 'function', 'the zenRemote service exposes bridge()')
+
+    const sessionRpc = provides.find((p) => p.name === 'zenSessionRpc')
+    assert.ok(sessionRpc, `the ${role} role provides the zenSessionRpc service`)
+    assert.equal(typeof sessionRpc.value.register, 'function', 'the zenSessionRpc service exposes register()')
+    // The service face is `register` alone: the registry's own `lookup` stays
+    // with this row's two halves, so no plugin can read another plugin's rules
+    // or hand itself one.
+    assert.deepEqual(Object.keys(sessionRpc.value), ['register'], 'the service exposes register() and nothing else')
+    // Registration is refused unless it travels through a traced Cordis caller
+    // that owns the provider — the raw service object here has no caller, so
+    // the guard answers before any declaration is looked at.
+    assert.throws(
+      () => sessionRpc.value.register({ namespace: 'bookmarks', methods: { list: { kind: 'local' } } }),
+      /zen session RPC registration refused/,
+      'an untraced register call must be refused',
+    )
 
     // The module slot carries the SAME registry the service writes into, so
     // later tasks read it without reaching into a context.

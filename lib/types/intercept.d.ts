@@ -85,6 +85,7 @@ import { streamFailureInfo } from './stream-admission.js';
 import type { RelayClient, RelayClock } from './relay-client.js';
 import type { RelayPool } from './relay-pool.js';
 import type { GatewayShapeCheck } from './intercept-shape.js';
+import type { SessionRpcLookup } from './session-rpc.js';
 import { type ResultAttachment } from './invoke-binary.js';
 import { type SessionHistoryCache, type SessionHistoryCacheOptions, type SessionHistoryCacheStats } from './session-history-cache.js';
 import { type HistoryPageStore } from './history-page-store.js';
@@ -116,6 +117,16 @@ export type SessionField = 'request.sessionId' | 'request.sessionIds' | 'request
  */
 export declare const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField[]>>;
 export declare const OPTIONAL_CLIENT_METHOD_FIELDS: Partial<Record<string, readonly SessionField[]>>;
+/** True only for OWN client-registry keys — the same prototype-chain guard the
+ * server table needs, for the same reason: a bare endpoint string from a
+ * caller must never resolve through `constructor` / `__proto__`. This is also
+ * the reserved half of the declaration contract on the client: an endpoint the
+ * client registry routes itself is never displaced by a plugin declaration. */
+export declare function isClientMethodEndpoint(endpoint: string): boolean;
+/** Everything this interceptor routes or answers itself. A plugin session RPC
+ * declaration may add an endpoint of its own and never replace one of these —
+ * the server half applies the same rule over its own two sets. */
+export declare function isClientReservedEndpoint(endpoint: string): boolean;
 /** `dispatchRpc`'s failure shape as the UI mandates it: dsh-client-connection's
  * server-response parser (`invalid server-response failure`) and the gateway's
  * rpcErrorSchema both demand `code` AND `message` as strings AND `details` as
@@ -347,6 +358,10 @@ export interface InstallInterceptOptions {
     raw: object;
     sessionHostDirectory?: Pick<import('./session-host-directory-source.js').SessionHostDirectorySource, 'draftRoute' | 'nativeCreateRoute'>;
     relayExtensions?: import('./relay-extensions.js').RelayExtensions;
+    /** The plugin session RPC declarations of THIS process, read live per call.
+     * Absent — no declaration service in this composition, every old test — and
+     * only the static registry routes. */
+    sessionRpcLookup?: SessionRpcLookup;
     diagnostic?: ConnectionDiagnostic;
     /** The local Core supplies the client that consumes the merged control stream. */
     localDshVersion?: string;

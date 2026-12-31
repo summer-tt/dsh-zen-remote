@@ -73,7 +73,7 @@ import { createAgentSessionsRpc } from './agent-sessions-rpc.js'
 import { volatileUpdateTouchesServerName } from './relay-client.js'
 import type { RelayClient } from './relay-client.js'
 import { computeFingerprints } from './fingerprint.js'
-import { createLocalOnlyGateway, runSelfCheck, installIntercept } from './intercept.js'
+import { createLocalOnlyGateway, runSelfCheck, installIntercept, isClientReservedEndpoint } from './intercept.js'
 import type { CurrentSessionRead, InterceptDiagnostics, InterceptHandle, SessionInventorySlot } from './intercept.js'
 import { checkGatewayShape } from './intercept-shape.js'
 import type { GatewayShapeCheck } from './intercept-shape.js'
@@ -90,7 +90,10 @@ import { ADAPTERS } from './adapters/index.js'
 // the ADAPTERS array (test/adapters-pluggable.test.cjs pins both to this
 // file). The fs read that feeds it also lives HERE: nothing inside
 // src/adapters/ touches the disk.
-import { createRelayHandler, loadServerId, RELAY_PREFIX, resolveDshVersion } from './relay-server.js'
+import { createRelayHandler, isRelayOwnInvokeEndpoint, loadServerId, RELAY_PREFIX, resolveDshVersion } from './relay-server.js'
+import { isRelayMethodEndpoint } from './relay-access.js'
+import { createSessionRpcRegistry } from './session-rpc.js'
+import type { SessionRpcLookup } from './session-rpc.js'
 import { compareSemver, parseSemver, sanitizeConsoleOrigin } from './peer/version-sync.js'
 import type { RelayGateway, RelayHandler } from './relay-server.js'
 import { createBridgeRegistry, compareBridges } from './plugin-bridge.js'
@@ -808,6 +811,21 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   })
   bridgeRegistry = registry
   const relayExtensions = new RelayExtensions()
+  // The session RPC declaration registry: a plugin's own namespace declares its
+  // methods here, and both halves of this row read `lookup` live — the server
+  // half per relay request, the client half per dispatched call. Reserved
+  // means everything this plugin already routes itself: the two relay
+  // registries plus the relay's own out-of-table invoke surfaces (the draft /
+  // new-conversation methods) and the client-only ones the intercept handles.
+  // A declaration can therefore ADD a method, never replace one.
+  const sessionRpc = createSessionRpcRegistry(ctx, (endpoint) =>
+    isRelayMethodEndpoint(endpoint) || isRelayOwnInvokeEndpoint(endpoint) ||
+    isClientReservedEndpoint(endpoint))
+  try {
+    ctx.provide('zenSessionRpc', sessionRpc.service)
+  } catch (error) {
+    logWarn('dsh-zen-remote: cannot provide the "zenSessionRpc" service: %s', message(error))
+  }
   let peerEngineForAgentSessions: PeerEngine | undefined
   const agentSessionsRpc = createAgentSessionsRpc(() => peerEngineForAgentSessions, ctx, logWarn)
   try {
@@ -1917,6 +1935,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         const pluginConsent = effectivePluginConsent
         const handler = createRelayHandler({
           relayExtensions,
+          sessionRpcLookup: sessionRpc.lookup,
           secret: relaySecret,
           store,
           diagnostic,
@@ -2655,6 +2674,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       }
       const handle = installIntercept({
         relayExtensions,
+        sessionRpcLookup: sessionRpc.lookup,
         streamDiagnostics,
         raw,
         diagnostic,

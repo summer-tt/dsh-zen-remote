@@ -1,3 +1,4 @@
+import type { SessionRpcLookup } from './session-rpc.js';
 /** Which standing filter the caller must apply to a global stream's frames
  * (`src/relay-filter.ts` owns both implementations; the `$zr/events`
  * forwarding subscription is filtered by relay-server.ts itself — it needs
@@ -14,6 +15,12 @@ export type StreamFilter = 'workspace' | 'control' | 'forge-states' | 'session-s
  * the client discards `failures` anyway). */
 export type InvokeFilter = 'session-list' | 'draft-list' | 'session-reference-candidates' | 'model-catalog' | 'workspace-value' | 'session-search';
 export declare function isRelayStreamEndpoint(endpoint: string): boolean;
+/** True only for OWN registry keys: a bare endpoint string from the wire is
+ * indexed into a plain object, so `constructor` / `__proto__` must never
+ * resolve through the prototype chain the way a bare `table[endpoint]` would.
+ * This is also the reserved half of the session RPC declaration contract —
+ * an endpoint this relay serves itself is never declarable by a plugin. */
+export declare function isRelayMethodEndpoint(endpoint: string): boolean;
 /** Shared wire limit. Validate every element before deduplicating. The client
  * resolves virtual ids, while the relay accepts only local ids. */
 export declare function jobBatchIds(value: unknown): string[] | undefined;
@@ -58,8 +65,12 @@ export declare function validPreferenceRequest(method: 'modelPreferences' | 'res
  * A method registered with `resultFilter` allows with that marker attached;
  * the caller filters the result before it travels (never the reverse — the
  * filter is an OUTPUT discipline, the access check above stays input-only).
+ *
+ * An endpoint the registry does not own falls through to the plugin
+ * declarations ({@link decideDeclaredInvoke}): a declaration can add a method
+ * of its own, never replace a registered one.
  */
-export declare function decideInvoke(namespace: string, method: string, args: unknown, isAccessible: (sessionId: string) => boolean): InvokeDecision;
+export declare function decideInvoke(namespace: string, method: string, args: unknown, isAccessible: (sessionId: string) => boolean, sessionRpcLookup?: SessionRpcLookup): InvokeDecision;
 /**
  * Decide one relayed STREAM subscription against the same table:
  *

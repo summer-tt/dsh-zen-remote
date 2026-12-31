@@ -11,11 +11,18 @@
 'use strict'
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
-const { decideHttpRoute, decideInvoke, decideStream, decideUploadQuery } = require('../lib/relay-access.js')
+const { decideHttpRoute, decideInvoke, decideStream, decideUploadQuery, isRelayMethodEndpoint } = require('../lib/relay-access.js')
 
 const yes = () => true
 const no = () => false
 const only = (shared) => (id) => shared.includes(id)
+
+/** One plugin's declarations, the way the registry hands them out: frozen
+ * rules, one object per registration and endpoint. */
+function declarations(entries) {
+  const rules = new Map(Object.entries(entries).map(([endpoint, rule]) => [endpoint, Object.freeze(rule)]))
+  return (endpoint) => rules.get(endpoint)
+}
 
 test('decideInvoke: the three reviewer bypass requests are forbidden-method, decoy or not', () => {
   // exp2.mjs reproduction, at the decision layer: a shared session id
@@ -976,16 +983,83 @@ test('alpha.4: sidechat/fork enforces request.sessionId while workspace/archiveA
   assert.deepEqual(decideStream('environmentOption', 'listDirectories', { handle: 'ssh-1', path: '/srv' }, yes), { allow: false, reason: 'forbidden-method' })
 })
 
-test('bookmark validation requires the requested Session share and never exposes the private catalog', () => {
+test('a declared shared-session endpoint authorizes exactly along request.sessionId and never exposes the private catalog', () => {
   const args = { request: { sessionId: 'S-shared', seq: 1024 } }
   const shared = only(['S-shared'])
-  assert.deepEqual(decideInvoke('bookmarkValidity', 'check', args, shared), { allow: true })
-  assert.deepEqual(decideInvoke('bookmarkValidity', 'check', { sessionId: 'S-shared', request: { sessionId: 'S-secret', seq: 1 } }, shared), { allow: false, reason: 'not-shared' })
-  assert.deepEqual(decideInvoke('bookmarkValidity', 'check', {}, yes), { allow: false, reason: 'no-session' })
+  const lookup = declarations({
+    'bookmarkValidity/check': { kind: 'session', field: 'request.sessionId' },
+    'bookmarks/list': { kind: 'local' },
+    'bookmarks/edit': { kind: 'local' },
+    'bookmarks/follow': { kind: 'local' },
+  })
+  assert.deepEqual(decideInvoke('bookmarkValidity', 'check', args, shared, lookup), { allow: true })
+  assert.deepEqual(decideInvoke('bookmarkValidity', 'check', { sessionId: 'S-shared', request: { sessionId: 'S-secret', seq: 1 } }, shared, lookup), { allow: false, reason: 'not-shared' })
+  assert.deepEqual(decideInvoke('bookmarkValidity', 'check', {}, yes, lookup), { allow: false, reason: 'no-session' })
+  // The declaration is consulted per call: nothing declares the endpoint, so
+  // the relay answers as it always did for an unregistered method.
+  assert.deepEqual(decideInvoke('bookmarkValidity', 'check', args, shared), { allow: false, reason: 'forbidden-method' })
+  assert.deepEqual(decideInvoke('bookmarkValidity', 'check', args, shared, () => undefined), { allow: false, reason: 'forbidden-method' })
+  // A stream route never consults a declaration — an invoke contract only.
   assert.equal(decideStream('bookmarkValidity', 'check', args, yes).allow, false)
   for (const method of ['list', 'edit', 'follow']) {
-    assert.equal(decideInvoke('bookmarks', method, args, yes).allow, false)
+    assert.deepEqual(decideInvoke('bookmarks', method, args, yes, lookup), { allow: false, reason: 'forbidden-method' })
     assert.equal(decideStream('bookmarks', method, args, yes).allow, false)
+  }
+})
+
+test('a session RPC declaration adds an endpoint and never replaces a registered one', () => {
+  const shared = only(['S-shared'])
+  // A declaration naming a REGISTERED endpoint must not change its field rule:
+  // session/page stays located by request.address, not by the declared field.
+  const overPage = declarations({ 'session/page': { kind: 'session', field: 'request.sessionId' } })
+  const pageArgs = { request: { address: { kind: 'session', sessionId: 'S-shared' }, throughSeq: 1 } }
+  assert.equal(isRelayMethodEndpoint('session/page'), true)
+  assert.deepEqual(decideInvoke('session', 'page', pageArgs, shared, overPage), { allow: true })
+  assert.deepEqual(
+    decideInvoke('session', 'page', { request: { sessionId: 'S-shared' } }, shared, overPage),
+    { allow: false, reason: 'no-session' },
+    'the registry entry still reads its own field, never the declared one',
+  )
+  // A stream-delivered registry entry keeps refusing the invoke route, whatever
+  // a declaration claims about it.
+  const overFollow = declarations({ 'session/follow': { kind: 'session', field: 'request.sessionId' } })
+  assert.deepEqual(
+    decideInvoke('session', 'follow', { request: { address: { kind: 'session', sessionId: 'S-shared' } } }, shared, overFollow),
+    { allow: false, reason: 'forbidden-method' },
+  )
+  // An unknown field is refused before any argument is read: the declared
+  // endpoint reads request.sessionId and NOTHING else.
+  for (const rule of [
+    { kind: 'session', field: 'request.agentId' },
+    { kind: 'session', field: 'agentId' },
+    { kind: 'session', field: 'request.sessionIds' },
+    { kind: 'remote', field: 'request.sessionId' },
+  ]) {
+    const lookup = declarations({ 'plugin/method': rule })
+    for (const args of [pageArgs, { agentId: 'S-shared' }, { request: { sessionIds: ['S-shared'] } }, { request: { sessionId: 'S-shared' } }, undefined, 'garbage']) {
+      assert.deepEqual(decideInvoke('plugin', 'method', args, shared, lookup), { allow: false, reason: 'forbidden-method' }, JSON.stringify(rule))
+    }
+  }
+  // A declared endpoint reads ONE session: a batch or a decoy field buys nothing.
+  const lookup = declarations({ 'plugin/method': { kind: 'session', field: 'request.sessionId' } })
+  assert.deepEqual(
+    decideInvoke('plugin', 'method', { request: { sessionId: 'S-shared', sessionIds: ['S-secret'] } }, shared, lookup),
+    { allow: true },
+    'only the declared field is read, so an unread field cannot refuse the call',
+  )
+  assert.deepEqual(
+    decideInvoke('plugin', 'method', { request: { sessionId: 'S-secret' }, agentId: 'S-shared' }, shared, lookup),
+    { allow: false, reason: 'not-shared' },
+  )
+  assert.deepEqual(decideInvoke('plugin', 'method', { request: { sessionId: '' } }, shared, lookup), { allow: false, reason: 'no-session' })
+  assert.deepEqual(decideInvoke('plugin', 'method', { request: { sessionId: 7 } }, shared, lookup), { allow: false, reason: 'no-session' })
+  assert.deepEqual(decideInvoke('plugin', 'method', { request: 'x' }, shared, lookup), { allow: false, reason: 'no-session' })
+  assert.deepEqual(decideInvoke('plugin', 'method', {}, shared, lookup), { allow: false, reason: 'no-session' })
+  assert.deepEqual(decideStream('plugin', 'method', { request: { sessionId: 'S-shared' } }, shared), { allow: false, reason: 'forbidden-method' })
+  // A bare prototype-chain key is never a registry entry nor a declaration.
+  for (const method of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+    assert.equal(isRelayMethodEndpoint(`plugin/${method}`), false, method)
+    assert.deepEqual(decideInvoke('plugin', method, { request: { sessionId: 'S-shared' } }, shared), { allow: false, reason: 'forbidden-method' }, method)
   }
 })
 

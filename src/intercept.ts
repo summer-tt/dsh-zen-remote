@@ -96,6 +96,7 @@ import { checkGatewayShape } from './intercept-shape.js'
 import { CATALOG_V2_CAPABILITY, invokeCatalogCompat, isEndpointMissingError } from './catalog-compat.js'
 import type { GatewayShapeCheck } from './intercept-shape.js'
 import { fromVirtual, isVirtual, toVirtual } from './virtual-id.js'
+import type { SessionRpcLookup } from './session-rpc.js'
 import { INVOKE_BINARY_RESULT_METHODS, extractResultAttachments, restoreInvokeBinary, type ResultAttachment } from './invoke-binary.js'
 import {
   createSessionHistoryCache,
@@ -189,8 +190,6 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'session/follow': ['request.address'],
   'session/page': ['request.address'],
   'session/projections': ['request.sessionId'],
-  // Only the event coordinate belongs to the remote Host. Keep the letter catalog local.
-  'bookmarkValidity/check': ['request.sessionId'],
   'session/prompt': ['request.sessionId'],
   'session/cancel': ['request.sessionId'],
   'session/rename': ['request.sessionId'],
@@ -382,11 +381,87 @@ export const OPTIONAL_CLIENT_METHOD_FIELDS: Partial<Record<string, readonly Sess
   'workspace/insertSessionBefore': ['request.beforeSessionId'],
 }
 
+/** True only for OWN client-registry keys — the same prototype-chain guard the
+ * server table needs, for the same reason: a bare endpoint string from a
+ * caller must never resolve through `constructor` / `__proto__`. This is also
+ * the reserved half of the declaration contract on the client: an endpoint the
+ * client registry routes itself is never displaced by a plugin declaration. */
+export function isClientMethodEndpoint(endpoint: string): boolean {
+  return Object.hasOwn(CLIENT_METHOD_FIELDS, endpoint)
+}
+
+/** The endpoints the interceptor answers itself WITHOUT a registry entry: the
+ * forwarded-event pair and the settings mutation whose every virtual id is
+ * refused. A plugin declaration can never displace them, exactly like a
+ * registered method. */
+const CLIENT_OWN_ENDPOINTS: ReadonlySet<string> = new Set(['$events', '$events/result', 'settings/update'])
+
+/** Everything this interceptor routes or answers itself. A plugin session RPC
+ * declaration may add an endpoint of its own and never replace one of these —
+ * the server half applies the same rule over its own two sets. */
+export function isClientReservedEndpoint(endpoint: string): boolean {
+  return isClientMethodEndpoint(endpoint) || CLIENT_OWN_ENDPOINTS.has(endpoint)
+}
+
 function allClientFields(endpoint: string): readonly SessionField[] | undefined {
+  if (!isClientMethodEndpoint(endpoint)) return undefined
   const required = CLIENT_METHOD_FIELDS[endpoint]
-  if (required === undefined) return undefined
-  const optional = OPTIONAL_CLIENT_METHOD_FIELDS[endpoint]
+  const optional = Object.hasOwn(OPTIONAL_CLIENT_METHOD_FIELDS, endpoint)
+    ? OPTIONAL_CLIENT_METHOD_FIELDS[endpoint]
+    : undefined
   return optional === undefined ? required : [...required, ...optional]
+}
+
+/**
+ * The live declaration of an endpoint the client registry does NOT own, or
+ * `undefined` for every registered and every undeclared endpoint. The registry
+ * always wins, so a declaration can add a method of its own and never replace
+ * a registered one.
+ *
+ * The lookup is consulted per call, so a declaration that was withdrawn or
+ * replaced stops routing the moment it does — an expired registration object
+ * resolves to nothing.
+ */
+function declaredRuleOf(
+  endpoint: string,
+  sessionRpcLookup: SessionRpcLookup | undefined,
+) {
+  return isClientReservedEndpoint(endpoint) ? undefined : sessionRpcLookup?.(endpoint)
+}
+
+/**
+ * The session-locating field of a declared shared-session endpoint, or
+ * `undefined` when this process declares no such method (or declares it
+ * `local`). A declared endpoint is registered NOWHERE in the static tables:
+ * the field comes from the live declaration, so a declaration that was
+ * withdrawn or replaced stops routing the moment it does.
+ *
+ * Only `request.sessionId` is routeable, and a declared endpoint is always an
+ * ordinary single-session READ (offline is the relay's own problem, exactly
+ * as it was for the built-in reads — never a local pre-refusal).
+ */
+function declaredSessionField(
+  endpoint: string,
+  sessionRpcLookup: SessionRpcLookup | undefined,
+): SessionField | undefined {
+  const rule = declaredRuleOf(endpoint, sessionRpcLookup)
+  return rule?.kind === 'session' && rule.field === 'request.sessionId' ? rule.field : undefined
+}
+
+/** Whether an endpoint this process may route is a WRITE while the relay is
+ * not online. A statically registered method keeps its table classification; a
+ * declared shared-session endpoint is always a read; anything undeclared and
+ * unregistered keeps the historical write-side answer. */
+function isRemoteWriteEndpoint(
+  endpoint: string,
+  sessionRpcLookup: SessionRpcLookup | undefined,
+): boolean {
+  // A `local` declaration answers on this machine before any routing, so it
+  // never reaches this gate and keeps the historical write-side answer. The
+  // declared shared-session rule is the one that changes it: an ordinary
+  // single-session READ, never pre-refused while the relay is down.
+  if (declaredSessionField(endpoint, sessionRpcLookup) !== undefined) return false
+  return isRemoteWrite(endpoint)
 }
 
 /** `dispatchRpc`'s failure shape as the UI mandates it: dsh-client-connection's
@@ -457,7 +532,6 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   'session/modelCatalogForSession',
   'session/page',
   'session/projections',
-  'bookmarkValidity/check',
   'session/modelPreferences',
   'session/attachment',
   'skills/list',
@@ -854,6 +928,10 @@ export interface InstallInterceptOptions {
   raw: object
   sessionHostDirectory?: Pick<import('./session-host-directory-source.js').SessionHostDirectorySource, 'draftRoute' | 'nativeCreateRoute'>
   relayExtensions?: import('./relay-extensions.js').RelayExtensions
+  /** The plugin session RPC declarations of THIS process, read live per call.
+   * Absent — no declaration service in this composition, every old test — and
+   * only the static registry routes. */
+  sessionRpcLookup?: SessionRpcLookup
   diagnostic?: ConnectionDiagnostic
   /** The local Core supplies the client that consumes the merged control stream. */
   localDshVersion?: string
@@ -5885,6 +5963,21 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   }
 
   const copy = () => INTERCEPT_COPY[resolveInterceptLang(options.lang)]
+  const sessionRpcLookup = options.sessionRpcLookup
+  /** The registered fields for a statically registered endpoint, or the one
+   * declared field for a declared one. `undefined` means "read nothing" —
+   * which is the deep scan's own fallback for an unregistered endpoint, so
+   * the unregistered endpoints keep answering locally exactly as before. */
+  const routeFields = (endpoint: string): readonly SessionField[] | undefined => {
+    const registered = allClientFields(endpoint)
+    if (registered !== undefined) return registered
+    const field = declaredSessionField(endpoint, sessionRpcLookup)
+    return field === undefined ? undefined : [field]
+  }
+  /** Whether this endpoint is one this process may route at all: a static
+   * registry entry, or a live `session` declaration naming `request.sessionId`.
+   * An endpoint the registry owns is never displaced by a declaration. */
+  const isRoutableEndpoint = (endpoint: string): boolean => routeFields(endpoint) !== undefined
   type Verdict = { ok: true; client: RelayClient; serverId: string } | { ok: false; code: string; message: string }
   function validate(endpoint: string, virtuals: VirtualParts[]): Verdict {
     const first = virtuals[0].serverId
@@ -5895,7 +5988,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (virtuals.some((parts) => parts.serverId !== first) || current !== first) {
         return { ok: false, code: 'remote-mismatch', message: c.mismatch }
       }
-      if (CLIENT_METHOD_FIELDS[endpoint] === undefined) {
+      if (!isRoutableEndpoint(endpoint)) {
         return { ok: false, code: 'remote-unsupported', message: c.unsupported }
       }
       return { ok: true, client: singleRelay, serverId: first }
@@ -5910,7 +6003,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (transientOfflineServers.has(first)) return { ok: false, code: 'remote-offline', message: c.notConnected }
       return { ok: false, code: 'remote-mismatch', message: c.mismatch }
     }
-    if (CLIENT_METHOD_FIELDS[endpoint] === undefined) {
+    if (!isRoutableEndpoint(endpoint)) {
       return { ok: false, code: 'remote-unsupported', message: c.unsupported }
     }
     return { ok: true, client: target.client, serverId: first }
@@ -6007,7 +6100,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     // there, and the read paths answer for themselves (forwarded as today,
     // failing with their own transport error). Pool mode (MS-3): the verdict
     // names the TARGET leg — its state is the one that counts.
-    if (!stagedPrompt && isRemoteWrite(endpoint) && verdict.client.state !== 'online') {
+    if (!stagedPrompt && isRemoteWriteEndpoint(endpoint, sessionRpcLookup) && verdict.client.state !== 'online') {
       return failEnvelope(endpoint, 'remote-offline', copy().writeOffline)
     }
     const serverId = verdict.serverId
@@ -6020,7 +6113,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     let queueRoute: HistoryRoute | undefined
     try {
       let clone: unknown = structuredClone(args)
-      const fields = allClientFields(endpoint)
+      const fields = routeFields(endpoint)
       if (fields !== undefined) restoreRegisteredFields(fields, clone)
       let draftRoute: AbortSignal | undefined
       let nativeCreate: (() => AbortSignal) | undefined
@@ -7617,9 +7710,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
     counters.dispatchRpc += 1
     if (endpoint === '$events/result') return forwardEventResult(payload, signal, peer)
-    // A bookmark position is stored data, not the destination of this RPC. One edit
-    // can reference multiple Hosts. Preserve the peer for Core's local owner check.
-    if (endpoint === 'bookmarks/edit') {
+    // A declared local method's arguments are stored data, not the destination
+    // of this RPC: one call can reference several Hosts, and no field of it
+    // routes. Preserve the payload and the peer for Core's own owner check.
+    if (declaredRuleOf(endpoint, sessionRpcLookup)?.kind === 'local') {
       return (chainTarget.dispatchRpc as (...callArgs: unknown[]) => unknown).call(raw, endpoint, payload, signal, peer)
     }
     // These relay methods are reached through the owner-only HTTP route, which
@@ -7666,7 +7760,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         args = routed.args
       }
     }
-    const fields = allClientFields(endpoint)
+    const fields = routeFields(endpoint)
     const virtuals = collectVirtuals(fields, args)
     if (virtuals.length === 0) {
       // A directory observation always names a peer, even if its Workspace address was lost.
@@ -7841,6 +7935,27 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       })()
     }
     const args = argsOf(payload)
+    // A declaration is an INVOKE contract only: the relay's stream route serves
+    // its own registry alone, so a declared shared-session method has no stream
+    // to open. A declared `local` method's data never leaves this machine, so
+    // its stream belongs to the local gateway and passes through untouched.
+    const declaredStream = declaredRuleOf(endpoint, sessionRpcLookup)
+    if (declaredStream?.kind === 'local') {
+      return (chainTarget.openWireStream as (...callArgs: unknown[]) => unknown).call(
+        raw,
+        endpoint,
+        payload,
+        uplink,
+        peer,
+        signal,
+        control,
+        uplinkWindow,
+      )
+    }
+    if (declaredStream !== undefined) {
+      releaseUplink(uplink)
+      throwRecorded(endpoint, 'remote-unsupported', copy().unsupported)
+    }
     if (endpoint === 'job/listMany') {
       let batch: AsyncIterable<unknown> | undefined
       try {
@@ -7865,7 +7980,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         return batch
       }
     }
-    const fields = allClientFields(endpoint)
+    const fields = routeFields(endpoint)
     const virtuals = collectVirtuals(fields, args)
     if (virtuals.length === 0) {
       if (endpoint === 'session/follow') {
@@ -8023,7 +8138,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         let offlineAddress: SessionAddressInput | undefined
         try {
           offlineClone = structuredClone(args)
-          const fields = allClientFields(endpoint)
+          const fields = routeFields(endpoint)
           if (fields !== undefined) restoreRegisteredFields(fields, offlineClone)
           offlineAddress =
             isPlainObject(offlineClone) && isPlainObject(offlineClone.request)
@@ -8086,7 +8201,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (verified) throwRecorded(endpoint, HISTORY_ROUTE_CHANGED, HISTORY_ROUTE_CHANGED_MESSAGE)
       throwRecorded(endpoint, verdict.code, verdict.message)
     }
-    if (isRemoteWrite(endpoint) && verdict.client.state !== 'online') {
+    if (isRemoteWriteEndpoint(endpoint, sessionRpcLookup) && verdict.client.state !== 'online') {
       releaseUplink(uplink)
       throwRecorded(endpoint, 'remote-offline', copy().writeOffline)
     }
@@ -8105,7 +8220,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     const pressure: Pressure = { pending: false }
     try {
       clone = structuredClone(args)
-      const fields = allClientFields(endpoint)
+      const fields = routeFields(endpoint)
       if (fields !== undefined) restoreRegisteredFields(fields, clone)
       const extension = options.relayExtensions?.source(namespace, method, clone, client.handshakeInfo?.relayExtensions)
       if (extension === false) throw new RelayError('remote-unsupported', copy().unsupported)

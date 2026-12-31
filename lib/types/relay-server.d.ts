@@ -8,6 +8,7 @@ import { type ListDraftFileCandidates } from './new-conversation/draft-file-cand
 import { type DraftControlsAddress, type DraftModelControls } from './new-conversation/model-controls.js';
 import type { ShareStore } from './share-store.js';
 import { type DeferredRewindTracker } from './share-ops.js';
+import type { SessionRpcLookup } from './session-rpc.js';
 import { type StreamRefusal } from './stream-admission.js';
 import type { ServerPluginEntry, BridgeRegistry } from './plugin-bridge.js';
 import { type PluginTunnelRoutes } from './plugin-tunnel.js';
@@ -16,6 +17,14 @@ import { MAX_UPLOAD_BYTES } from './upload-limits.js';
 import type { NormalizedAdapter } from './plugin-adapter-core.js';
 /** Relay-only preset catalog for composing a new remote session. */
 export declare const DRAFT_AGENT_PRESETS_METHOD = "draftAgentPresets";
+/**
+ * The invoke endpoints this relay answers itself WITHOUT a
+ * {@link decideInvoke} registry entry: the draft/new-conversation surfaces,
+ * which run their own admission before the registry decision is even made.
+ * A plugin session RPC declaration may not name any of them — they are as
+ * reserved as the registered methods.
+ */
+export declare function isRelayOwnInvokeEndpoint(endpoint: string): boolean;
 /**
  * Registration prefix on the host webServer. Deliberately WITHOUT the
  * trailing slash: the webserver matches a prefix route as `pathname === p ||
@@ -137,6 +146,12 @@ export interface RelayHandlerOptions {
     supportsExpectedPromptTurn?: () => boolean;
     supportsSharedDrafts?: () => boolean;
     relayExtensions?: import('./relay-extensions.js').RelayExtensions;
+    /** The plugin session RPC declarations of THIS process, read live per
+     * request: an endpoint no live declaration names is refused, and one whose
+     * declaration was withdrawn mid-flight answers nothing. Absent — a wiring
+     * that never provided the service, every old test — and only the relay's
+     * own registry is served. */
+    sessionRpcLookup?: SessionRpcLookup;
     /** Core must filter by the original Session before pagination, counting or mutation. */
     getDraftStashService?: () => object | undefined;
     /** Whether the current SessionController implements the advanced queue RPC. */

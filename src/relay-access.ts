@@ -11,6 +11,7 @@
  */
 import { isPlainObject } from './plain-object.js'
 import { VIRTUAL_ID_PREFIX } from './virtual-id.js'
+import type { SessionRpcLookup } from './session-rpc.js'
 
 type SessionField =
   | 'request.sessionId'
@@ -83,7 +84,6 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'session/follow': { fields: ['request.address'], stream: true },
   'session/page': { fields: ['request.address'] },
   'session/projections': { fields: ['request.sessionId'] },
-  'bookmarkValidity/check': { fields: ['request.sessionId'] },
   'session/prompt': { fields: ['request.sessionId'] },
   'session/cancel': { fields: ['request.sessionId'] },
   'session/rename': { fields: ['request.sessionId'] },
@@ -340,6 +340,15 @@ export function isRelayStreamEndpoint(endpoint: string): boolean {
   return Object.hasOwn(RELAY_METHODS, endpoint) && RELAY_METHODS[endpoint].stream === true
 }
 
+/** True only for OWN registry keys: a bare endpoint string from the wire is
+ * indexed into a plain object, so `constructor` / `__proto__` must never
+ * resolve through the prototype chain the way a bare `table[endpoint]` would.
+ * This is also the reserved half of the session RPC declaration contract —
+ * an endpoint this relay serves itself is never declarable by a plugin. */
+export function isRelayMethodEndpoint(endpoint: string): boolean {
+  return Object.hasOwn(RELAY_METHODS, endpoint)
+}
+
 /** Shared wire limit. Validate every element before deduplicating. The client
  * resolves virtual ids, while the relay accepts only local ids. */
 export function jobBatchIds(value: unknown): string[] | undefined {
@@ -498,6 +507,42 @@ function claimedSessionIds(entry: RelayMethod, args: unknown): { ids: string[] }
   return { ids }
 }
 
+/** The one field a declared shared-session rule may locate its session by. A
+ * rule naming anything else is refused outright — no other part of the
+ * arguments is ever read for a declared endpoint. */
+const DECLARED_SESSION_FIELD = 'request.sessionId' as const
+
+/**
+ * Decide one invoke against a plugin's own session RPC declaration.
+ *
+ * Only a `session` rule whose field is exactly {@link DECLARED_SESSION_FIELD}
+ * is served, and only as an ordinary single-session read: ONE owned id read
+ * along that one field and share-checked like every registered method. A
+ * `local` rule (the machine's own catalog), an unknown field, a withdrawn
+ * declaration and an undeclared endpoint all refuse before any argument is
+ * read. The lookup is consulted per call, so a declaration that expired or
+ * was replaced mid-flight answers nothing.
+ */
+function decideDeclaredInvoke(
+  endpoint: string,
+  args: unknown,
+  isAccessible: (sessionId: string) => boolean,
+  sessionRpcLookup: SessionRpcLookup | undefined,
+): InvokeDecision {
+  const rule = sessionRpcLookup?.(endpoint)
+  if (rule === undefined || rule.kind !== 'session' || rule.field !== DECLARED_SESSION_FIELD) {
+    return { allow: false, reason: 'forbidden-method' }
+  }
+  if (!isPlainObject(args)) return { allow: false, reason: 'no-session' }
+  const ids: string[] = []
+  const reason = collectFieldIds(DECLARED_SESSION_FIELD, args, true, ids)
+  if (reason !== undefined) return { allow: false, reason }
+  for (const id of ids) {
+    if (!isAccessible(id)) return { allow: false, reason: 'not-shared' }
+  }
+  return { allow: true }
+}
+
 /**
  * Decide one relayed invoke against the per-method allowlist:
  *
@@ -512,15 +557,22 @@ function claimedSessionIds(entry: RelayMethod, args: unknown): { ids: string[] }
  * A method registered with `resultFilter` allows with that marker attached;
  * the caller filters the result before it travels (never the reverse — the
  * filter is an OUTPUT discipline, the access check above stays input-only).
+ *
+ * An endpoint the registry does not own falls through to the plugin
+ * declarations ({@link decideDeclaredInvoke}): a declaration can add a method
+ * of its own, never replace a registered one.
  */
 export function decideInvoke(
   namespace: string,
   method: string,
   args: unknown,
   isAccessible: (sessionId: string) => boolean,
+  sessionRpcLookup?: SessionRpcLookup,
 ): InvokeDecision {
-  const entry = RELAY_METHODS[`${namespace}/${method}`]
-  if (entry === undefined || entry.stream === true) return { allow: false, reason: 'forbidden-method' }
+  const endpoint = `${namespace}/${method}`
+  const entry = isRelayMethodEndpoint(endpoint) ? RELAY_METHODS[endpoint] : undefined
+  if (entry === undefined) return decideDeclaredInvoke(endpoint, args, isAccessible, sessionRpcLookup)
+  if (entry.stream === true) return { allow: false, reason: 'forbidden-method' }
   const claimed = claimedSessionIds(entry, args)
   if ('reason' in claimed) return { allow: false, reason: claimed.reason }
   for (const id of claimed.ids) {
@@ -548,7 +600,10 @@ export function decideStream(
   args: unknown,
   isAccessible: (sessionId: string) => boolean,
 ): StreamDecision {
-  const entry = RELAY_METHODS[`${namespace}/${method}`]
+  const endpoint = `${namespace}/${method}`
+  // A plugin declaration is an INVOKE contract only: no declared endpoint ever
+  // rides the stream route, so nothing here consults the lookup.
+  const entry = isRelayMethodEndpoint(endpoint) ? RELAY_METHODS[endpoint] : undefined
   if (entry === undefined || entry.stream !== true) return { allow: false, reason: 'forbidden-method' }
   if (entry.streamFilter !== undefined) return { allow: true, filter: entry.streamFilter, sessionIds: [] }
   if (entry.events === true) return { allow: true, sessionIds: [], events: true }

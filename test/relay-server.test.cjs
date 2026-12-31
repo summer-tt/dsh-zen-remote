@@ -84,6 +84,7 @@ function makeParts(name, overrides = {}) {
     ...(overrides.supportsAsyncCompact !== undefined ? { supportsAsyncCompact: overrides.supportsAsyncCompact } : {}),
     supportsSharedDrafts: overrides.supportsSharedDrafts,
     relayExtensions: overrides.relayExtensions,
+    ...(overrides.sessionRpcLookup ? { sessionRpcLookup: overrides.sessionRpcLookup } : {}),
     getDraftStashService: overrides.getDraftStashService,
     ...(overrides.getConversationSearch ? { getConversationSearch: overrides.getConversationSearch } : {}),
   })
@@ -3930,7 +3931,25 @@ test('0.3.0-rc.1: missing rewind service is reported only after checking the sha
   }
 })
 
-test('bookmark validation discards a result if its Session share is revoked in flight', async t => {
+/** One plugin's declarations as the registry hands them out: frozen rules, ONE
+ * object per registration and endpoint, replaced wholesale by a re-registration. */
+function declaredRules(entries) {
+  const freezeAll = (source) => new Map(Object.entries(source).map(([endpoint, rule]) => [endpoint, Object.freeze({ ...rule })]))
+  let live = freezeAll(entries)
+  return {
+    lookup: (endpoint) => live.get(endpoint),
+    /** Withdraw everything — the plugin unloaded. */
+    withdraw() { live = new Map() },
+    /** Re-declare with FRESH rule objects — the registry mints one object per
+     * registration and endpoint, so a re-registration is never the old one. */
+    redeclare(next) { live = freezeAll(next) },
+  }
+}
+
+const VALIDITY_RULE = { kind: 'session', field: 'request.sessionId' }
+const LOCAL_RULE = { kind: 'local' }
+
+test('a declared shared-session read discards its result if the Session share is revoked in flight', async t => {
   let revoke = false
   let calls = 0
   const parts = makeParts('bookmark-validation', { invokeImpl: () => {
@@ -3939,7 +3958,13 @@ test('bookmark validation discards a result if its Session share is revoked in f
     return 'rewound'
   } })
   parts.store.share('S-existing')
-  const server = await startServer(parts.handler)
+  const declarations = declaredRules({ 'bookmarkValidity/check': VALIDITY_RULE })
+  const handler = createRelayHandler({
+    secret: SECRET, store: parts.store, gateway: parts.gateway,
+    serverInfo: { serverId: loadServerId(parts.home), serverName: () => 'test-server', dshVersion: '0.0.0-test' },
+    sessionRpcLookup: declarations.lookup,
+  })
+  const server = await startServer(handler)
   t.after(() => server.stop())
   const path = '/_dsh/zen-remote/relay/v1/invoke'
   const check = () => server.fetch(path, post(path, {
@@ -3953,6 +3978,182 @@ test('bookmark validation discards a result if its Session share is revoked in f
     assert.deepEqual(await result.json(), { ok: false, error: { code: 'not-shared' } })
   }
   assert.equal(calls, 2)
+})
+
+test('a declared read that was unshared and re-shared in flight still answers nothing', async t => {
+  let cycle = false
+  const parts = makeParts('bookmark-validation-reshare', { invokeImpl: () => {
+    if (cycle) {
+      parts.store.unshare('S-existing', 'manual')
+      parts.store.share('S-existing')
+    }
+    return 'ok'
+  } })
+  parts.store.share('S-existing')
+  const declarations = declaredRules({ 'bookmarkValidity/check': VALIDITY_RULE })
+  const handler = createRelayHandler({
+    secret: SECRET, store: parts.store, gateway: parts.gateway,
+    serverInfo: { serverId: loadServerId(parts.home), serverName: () => 'test-server', dshVersion: '0.0.0-test' },
+    sessionRpcLookup: declarations.lookup,
+  })
+  const server = await startServer(handler)
+  t.after(() => server.stop())
+  const path = '/_dsh/zen-remote/relay/v1/invoke'
+  const check = () => server.fetch(path, post(path, {
+    namespace: 'bookmarkValidity', method: 'check', args: { request: { sessionId: 'S-existing', seq: 1 } },
+  }, AUTH))
+  assert.deepEqual(await (await check()).json(), { ok: true, value: 'ok' })
+  cycle = true
+  const result = await check()
+  assert.equal(result.status, 403)
+  assert.deepEqual(await result.json(), { ok: false, error: { code: 'not-shared' } })
+})
+
+test('an undeclared endpoint, a withdrawn declaration and an expired rule object all refuse before the Host is asked', async t => {
+  const parts = makeParts('bookmark-validation-undeclared', { invokeImpl: () => 'ok' })
+  parts.store.share('S-existing')
+  const declarations = declaredRules({ 'bookmarkValidity/check': VALIDITY_RULE })
+  const handler = createRelayHandler({
+    secret: SECRET, store: parts.store, gateway: parts.gateway,
+    serverInfo: { serverId: loadServerId(parts.home), serverName: () => 'test-server', dshVersion: '0.0.0-test' },
+    sessionRpcLookup: declarations.lookup,
+  })
+  const server = await startServer(handler)
+  t.after(() => server.stop())
+  const path = '/_dsh/zen-remote/relay/v1/invoke'
+  const check = (namespace, method, args) => server.fetch(path, post(path, { namespace, method, args }, AUTH))
+  const body = { request: { sessionId: 'S-existing', seq: 1 } }
+  assert.deepEqual(await (await check('bookmarkValidity', 'check', body)).json(), { ok: true, value: 'ok' })
+  // An undeclared endpoint of a DECLARED namespace.
+  const unknown = await check('bookmarkValidity', 'uncheck', body)
+  assert.equal(unknown.status, 403)
+  assert.deepEqual(await unknown.json(), { ok: false, error: { code: 'forbidden-method' } })
+  // An undeclared namespace.
+  const foreign = await check('bookmarks', 'edit', body)
+  assert.equal(foreign.status, 403)
+  assert.deepEqual(await foreign.json(), { ok: false, error: { code: 'forbidden-method' } })
+  // A `local` declaration is this machine's own data and never leaves over the relay.
+  declarations.redeclare({ 'bookmarkValidity/check': LOCAL_RULE })
+  const local = await check('bookmarkValidity', 'check', body)
+  assert.equal(local.status, 403)
+  assert.deepEqual(await local.json(), { ok: false, error: { code: 'forbidden-method' } })
+  // The plugin unloaded.
+  declarations.redeclare({ 'bookmarkValidity/check': VALIDITY_RULE })
+  assert.deepEqual(await (await check('bookmarkValidity', 'check', body)).json(), { ok: true, value: 'ok' })
+  declarations.withdraw()
+  const unloaded = await check('bookmarkValidity', 'check', body)
+  assert.equal(unloaded.status, 403)
+  assert.deepEqual(await unloaded.json(), { ok: false, error: { code: 'forbidden-method' } })
+  // An unshared session, a missing field and a non-object argument body.
+  declarations.redeclare({ 'bookmarkValidity/check': VALIDITY_RULE })
+  for (const [args, code] of [
+    [{ request: { sessionId: 'S-secret', seq: 1 } }, 'not-shared'],
+    [{ request: { seq: 1 } }, 'no-session'],
+    [{ request: { sessionId: '' } }, 'no-session'],
+    [{ request: 'x' }, 'no-session'],
+    [{}, 'no-session'],
+  ]) {
+    const refused = await check('bookmarkValidity', 'check', args)
+    assert.equal(refused.status, 403, JSON.stringify(args))
+    assert.deepEqual(await refused.json(), { ok: false, error: { code } }, JSON.stringify(args))
+  }
+  // A body that is not an argument object at all never reaches a decision:
+  // the route's own shape gate answers first.
+  for (const args of ['garbage', 7, null, ['x']]) {
+    const malformed = await check('bookmarkValidity', 'check', args)
+    assert.equal(malformed.status, 400, JSON.stringify(args))
+    assert.deepEqual(await malformed.json(), { ok: false, error: { code: 'bad-request' } }, JSON.stringify(args))
+  }
+  // The stream route never consults a declaration.
+  const streamPath = '/_dsh/zen-remote/relay/v1/stream'
+  const stream = await server.fetch(streamPath, post(streamPath, {
+    namespace: 'bookmarkValidity', method: 'check', args: body,
+  }, AUTH))
+  assert.equal(stream.status, 403)
+  assert.deepEqual(await stream.json(), { ok: false, error: { code: 'forbidden-method' } })
+  assert.equal(parts.calls.length, 2, 'only the two admitted reads reached the Host')
+})
+
+test('a declaration withdrawn or replaced during the Host read discards the result', async () => {
+  for (const mode of ['withdrawn', 'replaced']) {
+    let calls = 0
+    const declarations = declaredRules({ 'bookmarkValidity/check': VALIDITY_RULE })
+    const parts = makeParts(`bookmark-validation-${mode}`, { invokeImpl: () => {
+      calls++
+      if (mode === 'withdrawn') declarations.withdraw()
+      else declarations.redeclare({ 'bookmarkValidity/check': VALIDITY_RULE })
+      return 'ok'
+    } })
+    parts.store.share('S-existing')
+    const handler = createRelayHandler({
+      secret: SECRET, store: parts.store, gateway: parts.gateway,
+      serverInfo: { serverId: loadServerId(parts.home), serverName: () => 'test-server', dshVersion: '0.0.0-test' },
+      sessionRpcLookup: declarations.lookup,
+    })
+    const server = await startServer(handler)
+    try {
+      const path = '/_dsh/zen-remote/relay/v1/invoke'
+      const result = await server.fetch(path, post(path, {
+        namespace: 'bookmarkValidity', method: 'check', args: { request: { sessionId: 'S-existing', seq: 1 } },
+      }, AUTH))
+      assert.equal(result.status, 403, mode)
+      assert.deepEqual(await result.json(), { ok: false, error: { code: 'forbidden-method' } }, mode)
+      assert.equal(calls, 1, `${mode}: the Host was asked once and its answer was discarded`)
+    } finally {
+      await server.stop()
+    }
+  }
+})
+
+test('a declaration cannot displace a registered method or the relay\'s own invoke surfaces', async t => {
+  const parts = makeParts('bookmark-validation-reserved', { invokeImpl: () => ({ ok: true }) })
+  parts.store.share('S-existing')
+  // Everything is declared — including the endpoints the relay serves itself.
+  const declarations = declaredRules({
+    'session/page': VALIDITY_RULE,
+    'session/list': VALIDITY_RULE,
+    'session/createWithFirstMessage': VALIDITY_RULE,
+    'session/draftPermissionCatalog': VALIDITY_RULE,
+    'session/magpieControls': VALIDITY_RULE,
+    'session/ext.deadbeef.readDraft': VALIDITY_RULE,
+    '$events': VALIDITY_RULE,
+  })
+  const handler = createRelayHandler({
+    secret: SECRET, store: parts.store, gateway: parts.gateway,
+    serverInfo: { serverId: loadServerId(parts.home), serverName: () => 'test-server', dshVersion: '0.0.0-test' },
+    sessionRpcLookup: declarations.lookup,
+  })
+  const server = await startServer(handler)
+  try {
+    const path = '/_dsh/zen-remote/relay/v1/invoke'
+    // session/page keeps its OWN registered field: request.address, not the
+    // declared request.sessionId.
+    const page = await server.fetch(path, post(path, {
+      namespace: 'session', method: 'page',
+      args: { request: { address: { kind: 'session', sessionId: 'S-existing' }, throughSeq: 1 } },
+    }, AUTH))
+    assert.equal(page.status, 200)
+    const decoy = await server.fetch(path, post(path, {
+      namespace: 'session', method: 'page', args: { request: { sessionId: 'S-existing' } },
+    }, AUTH))
+    assert.equal(decoy.status, 403)
+    assert.deepEqual(await decoy.json(), { ok: false, error: { code: 'no-session' } })
+    // An unregistered session method refuses even when declared.
+    const unlisted = await server.fetch(path, post(path, {
+      namespace: 'session', method: 'notARegisteredMethod', args: { request: { sessionId: 'S-existing' } },
+    }, AUTH))
+    assert.equal(unlisted.status, 403)
+    assert.deepEqual(await unlisted.json(), { ok: false, error: { code: 'forbidden-method' } })
+    // The draft/new-conversation surfaces answer their own way; a declaration
+    // never reaches them.
+    const draft = await server.fetch(path, post(path, {
+      namespace: 'session', method: 'draftPermissionCatalog', args: { request: { workspaceId: 'W-1' } },
+    }, AUTH))
+    assert.deepEqual(await draft.json(), { ok: false, error: { code: 'draft-permissions-unsupported' } })
+    assert.equal(parts.calls.length, 1, 'only the registered page reached the Host')
+  } finally {
+    await server.stop()
+  }
 })
 
 test('0.3.0-alpha.1 rewind/rewind: auto-shares newSessionId on success, rejects missing/empty newSessionId as gateway/internal, refuses unshared source', async () => {

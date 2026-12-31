@@ -70,7 +70,8 @@ import { DRAFT_MODEL_CONTROLS_METHOD, parseDraftControlsAddress, type DraftContr
 import type { ShareStore } from './share-store.js'
 import { createDeferredRewindTracker, withDeferredFork, type DeferredRewindTracker } from './share-ops.js'
 import { ensureServerIdMigrated, readStateFile, STATE_FILE_NAME, writeStateFile } from './state-store.js'
-import { decideHttpRoute, decideInvoke, decideStream, decideUploadQuery, parseEventResultBody, validPreferenceRequest } from './relay-access.js'
+import { decideHttpRoute, decideInvoke, decideStream, decideUploadQuery, isRelayMethodEndpoint, parseEventResultBody, validPreferenceRequest } from './relay-access.js'
+import type { SessionRpcLookup } from './session-rpc.js'
 import { filterJobBatchFrame } from './job-batch.js'
 import { ColdListTitles } from './cold-list-titles.js'
 import { StreamAdmission, type StreamRefusal } from './stream-admission.js'
@@ -111,6 +112,31 @@ import { isPlainObject } from './plain-object.js'
 
 /** Relay-only preset catalog for composing a new remote session. */
 export const DRAFT_AGENT_PRESETS_METHOD = 'draftAgentPresets'
+
+/**
+ * The invoke endpoints this relay answers itself WITHOUT a
+ * {@link decideInvoke} registry entry: the draft/new-conversation surfaces,
+ * which run their own admission before the registry decision is even made.
+ * A plugin session RPC declaration may not name any of them — they are as
+ * reserved as the registered methods.
+ */
+export function isRelayOwnInvokeEndpoint(endpoint: string): boolean {
+  const slash = endpoint.indexOf('/')
+  const namespace = slash === -1 ? endpoint : endpoint.slice(0, slash)
+  const method = slash === -1 ? '' : endpoint.slice(slash + 1)
+  // The gateway's internal namespaces are not plugin surfaces at all.
+  if (namespace === '$events' || namespace === '$zr') return true
+  // The negotiated extension wire methods (`ext.<generation>.<operation>`) are
+  // the relay's own dialect on the `session` RPC; a declaration can never
+  // answer them.
+  if (method.startsWith('ext.')) return true
+  return endpoint === `session/createWithFirstMessage`
+    || endpoint === `session/${DRAFT_PERMISSION_CATALOG}`
+    || endpoint === `session/${DRAFT_FILE_CANDIDATES_METHOD}`
+    || endpoint === `session/${DRAFT_SKILL_CANDIDATES_METHOD}`
+    || endpoint === `session/${DRAFT_MODEL_CONTROLS_METHOD}`
+    || endpoint === `session/${MAGPIE_CONTROLS_METHOD}`
+}
 
 /**
  * Registration prefix on the host webServer. Deliberately WITHOUT the
@@ -278,6 +304,12 @@ export interface RelayHandlerOptions {
   supportsExpectedPromptTurn?: () => boolean
   supportsSharedDrafts?: () => boolean
   relayExtensions?: import('./relay-extensions.js').RelayExtensions
+  /** The plugin session RPC declarations of THIS process, read live per
+   * request: an endpoint no live declaration names is refused, and one whose
+   * declaration was withdrawn mid-flight answers nothing. Absent — a wiring
+   * that never provided the service, every old test — and only the relay's
+   * own registry is served. */
+  sessionRpcLookup?: SessionRpcLookup
   /** Core must filter by the original Session before pagination, counting or mutation. */
   getDraftStashService?: () => object | undefined
   /** Whether the current SessionController implements the advanced queue RPC. */
@@ -1923,9 +1955,26 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       const isDraftSkillCandidates = namespace === 'session' && method === DRAFT_SKILL_CANDIDATES_METHOD
       const isMagpieControls = namespace === 'session' && method === MAGPIE_CONTROLS_METHOD
       const isDraftModelControls = namespace === 'session' && method === DRAFT_MODEL_CONTROLS_METHOD
-      const decision = isDraftSubmission || isDraftPermissions || isDraftFileCandidates || isDraftSkillCandidates || isDraftModelControls || isMagpieControls
+      const sessionRpcLookup = options.sessionRpcLookup
+      const endpoint = `${namespace}/${method}`
+      // The relay's own out-of-table invoke surfaces. They answer BEFORE the
+      // registry decision below and never reach a plugin declaration, so an
+      // endpoint named here is as reserved as a registered one.
+      const isRelayOwnInvoke = isDraftSubmission || isDraftPermissions || isDraftFileCandidates ||
+        isDraftSkillCandidates || isDraftModelControls || isMagpieControls
+      // The declaration this request is ADMITTED under, captured once: a
+      // registration is one object for its whole lifetime and a re-registration
+      // is a different object, so the response-time check below can tell
+      // "still the same declaration" from "replaced or withdrawn" by identity.
+      const declaredRule = isRelayMethodEndpoint(endpoint) || isRelayOwnInvoke
+        ? undefined
+        : sessionRpcLookup?.(endpoint)
+      const admissionLookup: SessionRpcLookup | undefined = declaredRule === undefined
+        ? undefined
+        : () => declaredRule
+      const decision = isRelayOwnInvoke
         ? { allow: true as const, filter: undefined }
-        : decideInvoke(namespace, method, args, isAccessible)
+        : decideInvoke(namespace, method, args, isAccessible, admissionLookup)
       if (!decision.allow) {
         responseJson(res, 403, { ok: false, error: { code: decision.reason } })
         return
@@ -1936,13 +1985,25 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       let browserPage = false
       let historyPageIds: string[] = []
       let historyPageInvalidated = false
-      // Anchor checks disclose history membership. Recheck the share at response time,
-      // even if a device revoked and re-shared the same ID during the Host read.
-      if (namespace === 'bookmarkValidity' && method === 'check') {
+      // A plugin-declared shared-session read discloses history membership.
+      // Recheck the share AND the declaration at response time, even if a device
+      // revoked and re-shared the same ID — or the plugin withdrew and
+      // re-declared the method — during the Host read. An endpoint the relay
+      // serves itself never takes this branch: its authorization is the
+      // registry entry (or its own route) above.
+      if (declaredRule?.kind === 'session') {
         const epoch = shareEpoch
         authorizeHistoryPage = () => {
-          if (epoch !== shareEpoch || !decideInvoke(namespace, method, args, isAccessible).allow) return 'not-shared'
-          return undefined
+          if (epoch !== shareEpoch) return 'not-shared'
+          // A withdrawn, replaced or expired registration answers nothing: the
+          // live lookup no longer hands back the very object this call was
+          // admitted under.
+          if (sessionRpcLookup?.(endpoint) !== declaredRule) return 'forbidden-method'
+          const recheck = decideInvoke(namespace, method, args, isAccessible, admissionLookup)
+          if (recheck.allow) return undefined
+          // A withdrawn or replaced declaration answers nothing; a lost share is
+          // the revocation the paired device already understands.
+          return recheck.reason === 'forbidden-method' ? 'forbidden-method' : 'not-shared'
         }
       }
       if (namespace === 'session' && method === 'page') {
