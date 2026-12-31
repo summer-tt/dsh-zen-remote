@@ -342,3 +342,165 @@ test('shared draft source never downgrades a versioned send to an older relay', 
   assert.equal((await rpc('prompt', ordinary)).ok, true)
   assert.equal(relay.invokes.length, 1)
 })
+
+const TARGET_NATIVE = 'session-9c1d2e3f-4a5b-4c6d-8e7f-0123456789ab'
+const TARGET_VIRTUAL = toVirtual(SERVER_ID, TARGET_NATIVE)
+const TARGET_TITLE = '目标会话标题 🚀'
+const READ_DRAFT = { sessionId: VIRTUAL_ID, draftGeneration: 'gen-a' }
+
+// Mirrors Core's single-@ identity mention built from a candidate sessionId.
+function identityMention(sessionId) {
+  const payload = encodeSessionReferenceUri(sessionId).slice('dsh-session:'.length)
+  return `@[${TARGET_TITLE}](dsh-session-id:${payload})`
+}
+
+const EMPTY_DRAFT = { draft: { text: '📝 请核对 ', references: [] }, attachments: [] }
+
+function appendDraft(document, mentions) {
+  const next = structuredClone(document)
+  for (const mention of mentions) {
+    if (next.draft.references.length > 0) next.draft.text += ' 🚀 '
+    const offset = next.draft.text.length
+    next.draft.references.push({
+      source: 'reference', appearance: 'session', offset, length: mention.length,
+      label: TARGET_TITLE, ref: mention, clipboardText: mention,
+    })
+    next.draft.text += mention
+  }
+  return next
+}
+
+const draftDoc = (...mentions) => appendDraft(EMPTY_DRAFT, mentions)
+const draftFrame = (version, document) => ({ sessionId: LOCAL_ID, generation: 'gen-a', version, updatedAt: 32, summary: '请核对', attachmentCount: 0, viewers: 1, document })
+const call = (harness, endpoint, request) => harness.gateway.rpcBridge(endpoint, { args: { request } }, undefined, undefined)
+const writeRequest = (version, document) => ({ sessionId: VIRTUAL_ID, draftGeneration: 'gen-a', version, document: JSON.stringify(document), summary: '请核对', attachmentCount: 0 })
+
+async function targetMention(harness) {
+  harness.relay.invokeValues['sessionReferenceResolver/candidates'] = [{
+    sessionId: TARGET_NATIVE, label: '目标会话', displayTitle: TARGET_TITLE,
+    mention: `@[${TARGET_TITLE}](${encodeSessionReferenceUri(TARGET_NATIVE)})`, sameWorkspace: true, createdAt: 1,
+  }]
+  const reply = await harness.gateway.rpcBridge('sessionReferenceResolver/candidates', {
+    args: { agentId: VIRTUAL_ID, query: '目标' },
+  }, undefined, undefined)
+  assert.equal(reply.ok, true)
+  assert.deepEqual(harness.relay.invokes.at(-1).args, { agentId: LOCAL_ID, query: '目标' })
+  const [candidate] = reply.value
+  assert.equal(candidate.sessionId, TARGET_VIRTUAL)
+  assert.equal(candidate.mention, `@[${TARGET_TITLE}](${encodeSessionReferenceUri(TARGET_VIRTUAL)})`)
+  return identityMention(candidate.sessionId)
+}
+
+for (const restart of [false, true]) test(`shared draft four identity references round-trip ${restart ? 'after a Host replacement' : 'without restart'}`, async t => {
+  const client = setup(t)
+  const mention = await targetMention(client)
+  const nativeMention = identityMention(TARGET_NATIVE)
+  const single = draftDoc(mention)
+  const nativeSingle = draftDoc(nativeMention)
+  client.relay.invokeValues['session/writeDraft'] = draftFrame(1, JSON.stringify(nativeSingle))
+  const written = await call(client, 'session/writeDraft', writeRequest(0, single))
+  assert.equal(written.ok, true)
+  assert.equal(client.relay.invokes.at(-1).args.request.sessionId, LOCAL_ID)
+  assert.deepEqual(JSON.parse(client.relay.invokes.at(-1).args.request.document), nativeSingle)
+  assert.deepEqual(JSON.parse(written.value.document), single)
+
+  const host = restart ? setup(t) : client
+  host.relay.invokeValues['session/readDraft'] = draftFrame(1, JSON.stringify(nativeSingle))
+  host.relay.streamFrames = [draftFrame(1, JSON.stringify(nativeSingle))]
+  const read = await call(host, 'session/readDraft', READ_DRAFT)
+  assert.equal(read.value.sessionId, VIRTUAL_ID)
+  assert.deepEqual(JSON.parse(read.value.document), single)
+  assert.equal(host.relay.invokes.at(-1).args.request.sessionId, LOCAL_ID)
+  const frames = await drained(host.gateway.wireTap('session/followDraft', { args: { request: READ_DRAFT } }, undefined, undefined, undefined, { signal: undefined }))
+  assert.equal(frames.length, 1)
+  assert.equal(frames[0].sessionId, VIRTUAL_ID)
+  assert.deepEqual(JSON.parse(frames[0].document), single)
+  assert.equal(host.relay.streams.at(-1).args.request.sessionId, LOCAL_ID)
+
+  // Re-pick through @ on the current harness after reconnection; keep the restored first reference.
+  const picked = [await targetMention(host), await targetMention(host), await targetMention(host)]
+  const four = appendDraft(JSON.parse(frames[0].document), picked)
+  assert.deepEqual(four, draftDoc(mention, ...picked))
+  const nativeFour = draftDoc(nativeMention, nativeMention, nativeMention, nativeMention)
+  host.relay.invokeValues['session/writeDraft'] = draftFrame(2, JSON.stringify(nativeFour))
+  const appended = await call(host, 'session/writeDraft', writeRequest(1, four))
+  assert.equal(appended.ok, true)
+  assert.equal(host.relay.invokes.at(-1).args.request.sessionId, LOCAL_ID)
+  assert.deepEqual(JSON.parse(host.relay.invokes.at(-1).args.request.document), nativeFour)
+  assert.deepEqual(JSON.parse(appended.value.document), four)
+
+  host.relay.invokeValues['session/readDraft'] = draftFrame(2, JSON.stringify(nativeFour))
+  const reread = await call(host, 'session/readDraft', READ_DRAFT)
+  assert.deepEqual(JSON.parse(reread.value.document), four)
+  host.relay.invokeValues['session/prompt'] = { accepted: true }
+  const sent = await call(host, 'session/prompt', {
+    sessionId: VIRTUAL_ID, requestId: 'four-refs', mode: 'queue', draftVersion: 2, draftGeneration: 'gen-a',
+    content: [{ type: 'text', text: four.draft.text }],
+  })
+  assert.equal(sent.ok, true)
+  assert.equal(host.relay.invokes.at(-1).args.request.sessionId, LOCAL_ID)
+  assert.equal(host.relay.invokes.at(-1).args.request.content[0].text, nativeFour.draft.text)
+})
+
+for (const saved of [false, true]) test(`a Host replacement ${saved ? 'recovers a committed write whose receipt was lost' : 'keeps an unsaved first reference with an empty server draft'} and appends three`, async t => {
+  const first = setup(t)
+  const mention = await targetMention(first)
+  const nativeMention = identityMention(TARGET_NATIVE)
+  const single = draftDoc(mention)
+  const nativeSingle = draftDoc(nativeMention)
+  if (saved) {
+    first.relay.invokeThrow = new RelayError('offline')
+    const lost = await call(first, 'session/writeDraft', writeRequest(0, single))
+    assert.equal(lost.ok, false)
+    assert.equal(lost.error.code, 'offline')
+    assert.equal(first.relay.invokes.filter(invoke => invoke.method === 'writeDraft').length, 1)
+    assert.deepEqual(JSON.parse(first.relay.invokes.at(-1).args.request.document), nativeSingle)
+  } else assert.equal(first.relay.invokes.filter(invoke => invoke.method === 'writeDraft').length, 0)
+
+  const restarted = setup(t)
+  restarted.relay.invokeValues['session/readDraft'] = draftFrame(saved ? 1 : 0, saved ? JSON.stringify(nativeSingle) : '')
+  const read = await call(restarted, 'session/readDraft', READ_DRAFT)
+  assert.equal(read.value.sessionId, VIRTUAL_ID)
+  assert.equal(read.value.version, saved ? 1 : 0)
+  const recovered = read.value.document === '' ? single : JSON.parse(read.value.document)
+  assert.deepEqual(recovered, single)
+  const picked = [await targetMention(restarted), await targetMention(restarted), await targetMention(restarted)]
+  const four = appendDraft(recovered, picked)
+  assert.deepEqual(four, draftDoc(mention, ...picked))
+  const nativeFour = draftDoc(nativeMention, nativeMention, nativeMention, nativeMention)
+  restarted.relay.invokeValues['session/writeDraft'] = draftFrame((saved ? 1 : 0) + 1, JSON.stringify(nativeFour))
+  const written = await call(restarted, 'session/writeDraft', writeRequest(saved ? 1 : 0, four))
+  assert.equal(written.ok, true)
+  assert.equal(restarted.relay.invokes.at(-1).args.request.sessionId, LOCAL_ID)
+  assert.deepEqual(JSON.parse(restarted.relay.invokes.at(-1).args.request.document), nativeFour)
+  assert.deepEqual(JSON.parse(written.value.document), four)
+})
+
+for (const [name, pattern] of [
+  ['a native first reference', ['native', 'good', 'good', 'good']],
+  ['an other-Host first reference', ['other', 'good', 'good', 'good']],
+  ['a native id', ['good', 'native', 'good', 'good']],
+  ['another Host id', ['good', 'good', 'other', 'good']],
+  ['mixed invalid references', ['good', 'native', 'other', 'good']],
+]) test(`shared draft rejects ${name} at its ordered position without calling the relay on write or prompt`, async t => {
+  const harness = setup(t)
+  const mentions = {
+    good: identityMention(TARGET_VIRTUAL),
+    native: identityMention(TARGET_NATIVE),
+    other: identityMention(toVirtual('ffffffff', TARGET_NATIVE)),
+  }
+  const firstBad = pattern.findIndex(kind => kind !== 'good')
+  const message = pattern[firstBad] === 'native'
+    ? `第 ${firstBad + 1} 个会话引用缺少远端主机标识，请删除后用 @ 重新选择`
+    : `第 ${firstBad + 1} 个会话引用属于其他主机，请删除后用 @ 重新选择`
+  const doc = draftDoc(...pattern.map(kind => mentions[kind]))
+  const refusal = { ok: false, error: { code: 'remote-unsupported', message, details: {} } }
+  const before = harness.relay.invokes.length
+  assert.deepEqual(await call(harness, 'session/writeDraft', writeRequest(0, doc)), refusal)
+  assert.deepEqual(await call(harness, 'session/prompt', {
+    sessionId: VIRTUAL_ID, requestId: 'bad-ref', mode: 'queue', draftVersion: 1, draftGeneration: 'gen-a',
+    content: [{ type: 'text', text: doc.draft.text }],
+  }), refusal)
+  assert.equal(harness.relay.invokes.length, before)
+  assert.equal(harness.gateway.rpcCalls.length, 0)
+})

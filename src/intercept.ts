@@ -633,7 +633,8 @@ const INTERCEPT_COPY = {
     notConnected: '尚未连接到服务端',
     mismatch: '此远程会话属于其他主服务端',
     unsupported: '此功能暂不支持远程会话',
-    referenceNotOnServer: '引用的会话不在服务端上，无法转发',
+    referenceMissingHost: (index: number) => `第 ${index} 个会话引用缺少远端主机标识，请删除后用 @ 重新选择`,
+    referenceOtherHost: (index: number) => `第 ${index} 个会话引用属于其他主机，请删除后用 @ 重新选择`,
     revoked: '配对令牌已被吊销，请在设置页重新配对',
     unpaired: '尚未与服务端配对，请在设置页完成配对',
     modelGroupRemote: '该模型分组属于远程服务端，无法在本机会话中使用',
@@ -655,7 +656,8 @@ const INTERCEPT_COPY = {
     notConnected: 'Not connected to the server yet',
     mismatch: 'This remote session belongs to another server',
     unsupported: 'This feature is not supported in remote sessions yet',
-    referenceNotOnServer: 'Referenced session is not on the server and cannot be forwarded',
+    referenceMissingHost: (index: number) => `Session reference ${index} is missing its remote host identifier. Delete it and pick it again with @.`,
+    referenceOtherHost: (index: number) => `Session reference ${index} belongs to another host. Delete it and pick it again with @.`,
     revoked: 'Pairing token was revoked — please pair again in Settings',
     unpaired: 'Not paired with the server yet — please pair in Settings',
     modelGroupRemote: 'This model group belongs to a remote server and cannot be used in a local session',
@@ -1360,6 +1362,11 @@ import {
   mapSessionIdentityRecords,
 } from './session-reference.js'
 
+type SessionReferenceFailure = {
+  readonly index: number
+  readonly reason: 'missing-host' | 'other-host'
+}
+
 /**
  * The prompt-text half of the reference discipline (T41a-fix, widened by
  * T41a-fix2): DSH injects whatever a canonical `dsh-session:` address in an
@@ -1381,12 +1388,16 @@ function restoreSessionReferences(
   namespace: string,
   method: string,
   serverId: string,
-): { args: unknown; ok: boolean } {
-  let ok = true
+): { args: unknown; ok: true } | { args: unknown; ok: false; failure: SessionReferenceFailure } {
+  let scanned = 0
+  let failure: SessionReferenceFailure | undefined
   const restore = (id: string) => {
+    scanned += 1
     const parts = fromVirtual(id)
     if (parts?.serverId === serverId) return parts.id
-    ok = false
+    if (failure === undefined) {
+      failure = { index: scanned, reason: parts === undefined ? 'missing-host' : 'other-host' }
+    }
     return undefined
   }
   const mapped = mapReferenceTexts(namespace, method, args, (text, block) => {
@@ -1396,7 +1407,7 @@ function restoreSessionReferences(
     block.quoteRanges = next.quoteRanges
     return next.text
   })
-  return { args: mapped, ok }
+  return failure === undefined ? { args: mapped, ok: true } : { args: mapped, ok: false, failure }
 }
 
 function deepEqualJson(a: unknown, b: unknown, depth = 0): boolean {
@@ -6160,9 +6171,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         if (draftRoute) signal = signal ? AbortSignal.any([draftRoute, signal]) : draftRoute
         delete request.hostObservation
         if ((endpoint === 'session/writeDraft' || endpoint === 'session/draftStash') && typeof request.document === 'string') {
-          request.document = mapDraftReferences(request.document, id => {
+          request.document = mapDraftReferences(request.document, (id, index) => {
             const parts = fromVirtual(id)
-            if (parts?.serverId !== serverId) throw new RelayError('remote-unsupported', copy().referenceNotOnServer)
+            if (parts === undefined) throw new RelayError('remote-unsupported', copy().referenceMissingHost(index))
+            if (parts.serverId !== serverId) throw new RelayError('remote-unsupported', copy().referenceOtherHost(index))
             return parts.id
           })
         }
@@ -6202,7 +6214,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       const references = restoreSessionReferences(clone, namespace, method, serverId)
       clone = references.args
       if (!references.ok) {
-        return failEnvelope(endpoint, 'remote-unsupported', copy().referenceNotOnServer)
+        const c = copy()
+        return failEnvelope(endpoint, 'remote-unsupported', references.failure.reason === 'other-host'
+          ? c.referenceOtherHost(references.failure.index)
+          : c.referenceMissingHost(references.failure.index))
       }
       const pageRequest = historyRequest(endpoint, clone)
       if (verified && pageRequest !== undefined) {
@@ -6638,6 +6653,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       throw new CodedStreamError(code, copy().closed)
     }
     recordFailure(endpoint, code, streamFailureInfo(error, { serverId, endpoint, windowId: windowOf(signal) }))
+    if (endpoint === 'session/followDraft' && error instanceof RelayError && code === 'server-restart') {
+      throw new CodedStreamError('remote-offline', copy().notConnected)
+    }
     if (code === 'too-many-streams') throw new CodedStreamError(code, copy().streamBusy)
     if (!(error instanceof RelayError) || !LINK_DOWN_CODES.has(code)) {
       throw new CodedStreamError(code, messageOf(error))

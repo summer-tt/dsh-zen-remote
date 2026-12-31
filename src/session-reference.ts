@@ -146,8 +146,12 @@ export function mapSessionIdentityRecords(frame: unknown, virtualize: (id: strin
 }
 
 /** Only structured Session mentions carry routing identities. Plain text is user data.
- * Offsets and lengths are UTF-16 code units, just like String.slice. */
-export function mapDraftReferences(document: string, map: (id: string) => string | undefined): string {
+ * Offsets and lengths are UTF-16 code units, just like String.slice. The map
+ * callback receives the 1-based ordinal of the Session row, allocated when the
+ * row's first canonical URI is decoded and reused across its fields; rows in
+ * offset order count once and non-Session or plain cross-Host target rows do
+ * not count. */
+export function mapDraftReferences(document: string, map: (id: string, ordinal: number) => string | undefined): string {
   if (!document.includes('dsh-session:') && !document.includes('dsh-session-id:') && !document.includes('\\')) return document
   let value: unknown
   try { value = JSON.parse(document) } catch { return document }
@@ -160,6 +164,7 @@ export function mapDraftReferences(document: string, map: (id: string) => string
   let output = ''
   let cursor = 0
   let changed = false
+  let ordinal = 0
   for (const row of rows) {
     const offset = row.offset
     const length = row.length
@@ -172,13 +177,15 @@ export function mapDraftReferences(document: string, map: (id: string) => string
     const original = text.slice(offset, offset + length)
     let next = original
     if (row.appearance === 'session') {
+      let index: number | undefined
+      const mapRow = (id: string) => map(id, index ??= ++ordinal)
       for (const key of ['ref', 'clipboardText']) {
         const before = row[key]
         if (typeof before !== 'string') continue
-        row[key] = mapSessionReferenceIds(before, map)
+        row[key] = mapSessionReferenceIds(before, mapRow)
         if (row[key] !== before) changed = true
       }
-      next = mapSessionReferenceIds(original, map)
+      next = mapSessionReferenceIds(original, mapRow)
       if (next !== original) changed = true
       row.length = next.length
     }

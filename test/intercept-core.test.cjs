@@ -1853,7 +1853,7 @@ test('prompt references restore virtual ids in text; a LOCAL reference refuses t
   const local = await gateway.rpcBridge('session/prompt', {
     args: { request: { requestId: 'r2', sessionId: VIRTUAL_ID, mode: 'queue', content: [{ type: 'text', text: `本地结论 ${enc('session-local-uuid')}` }] } },
   }, undefined, undefined)
-  assert.deepEqual(local, { ok: false, error: { code: 'remote-unsupported', message: '引用的会话不在服务端上，无法转发', details: {} } })
+  assert.deepEqual(local, { ok: false, error: { code: 'remote-unsupported', message: '第 1 个会话引用缺少远端主机标识，请删除后用 @ 重新选择', details: {} } })
   assert.equal(relay.invokes.length, 1, 'the refused prompt never traveled')
 
   const junk = `畸形 dsh-session:!!! 与伪地址 dsh-session:${Buffer.from('session-x', 'utf8').toString('base64url')}`
@@ -1961,6 +1961,124 @@ test('identity references keep their scheme through prompt, queue, command and c
   const queue = rewriteResult('session/updateQueueAdvanced', { editContent: [{ type: 'text', text: mixed(LOCAL_ID) }] }, SERVER_ID)
   assert.equal(queue.editContent[0].text, text)
   assert.equal(decodeSessionReferenceUri('dsh-session-id:AAAA'), undefined)
+})
+
+const DRAFT_TARGET = 'session-9c1d2e3f-4a5b-4c6d-8e7f-0123456789ab'
+const DRAFT_LABEL = 'REF'
+
+function draftMention(id, scheme = 'dsh-session-id:') {
+  return `@[${DRAFT_LABEL}](${scheme}${encodeSessionReferenceUri(id).slice('dsh-session:'.length)})`
+}
+
+function draftDoc(parts) {
+  let text = ''
+  const references = parts.flatMap(part => {
+    if (typeof part === 'string') { text += part; return [] }
+    const offset = text.length
+    const row = { offset, length: part.mention.length, source: 'reference', appearance: part.appearance ?? 'session',
+      label: DRAFT_LABEL, ref: part.ref ?? part.mention, clipboardText: part.clipboardText ?? part.mention }
+    text += part.mention
+    return [row]
+  })
+  return { draft: { text, references }, attachments: [] }
+}
+
+const draftFrame = () => ({ sessionId: LOCAL_ID, document: JSON.stringify({ draft: { text: '', references: [] }, attachments: [] }) })
+
+function pair({ drafts = false, lang, frame, streamError, invokeError } = {}) {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  if (drafts) relay.handshakeInfo.sharedDraftsVersion = 1
+  if (streamError !== undefined) relay.openStream = (namespace, method, args, signal, options) => {
+    relay.streams.push({ namespace, method, args, signal, ...(options !== undefined ? { options } : {}) })
+    return (async function* () { if (frame !== undefined) yield frame; throw streamError })()
+  }
+  if (invokeError !== undefined) relay.invokeThrow = invokeError
+  const { handle } = install(gateway, relay, lang === undefined ? {} : { lang })
+  return { gateway, relay, handle }
+}
+
+const REFUSAL_CASES = [
+  ['zh', 'native', '第 2 个会话引用缺少远端主机标识，请删除后用 @ 重新选择'],
+  ['en', 'native', 'Session reference 2 is missing its remote host identifier. Delete it and pick it again with @.'],
+  ['zh', 'other-host', '第 2 个会话引用属于其他主机，请删除后用 @ 重新选择'],
+  ['en', 'other-host', 'Session reference 2 belongs to another host. Delete it and pick it again with @.'],
+]
+
+for (const [lang, kind, message] of REFUSAL_CASES) test(`reference refusal (${lang}, ${kind}) names the second reference for draft and prompt`, async () => {
+  const good = draftMention(toVirtual(SERVER_ID, DRAFT_TARGET))
+  const other = draftMention(toVirtual('ffffffff', DRAFT_TARGET), 'dsh-session:')
+  const [bad, third] = kind === 'native' ? [draftMention(DRAFT_TARGET), other] : [other, draftMention(DRAFT_TARGET)]
+  const crossHost = '@REF [DSH session target: zr~ffffffff~session-other]'
+  const document = draftDoc([
+    '📝 ', { mention: '@src/index.ts', appearance: 'file', ref: 'src/index.ts' }, ' ', { mention: crossHost, ref: crossHost, clipboardText: crossHost },
+    ' ', { mention: good }, '、', { mention: bad }, '、', { mention: third },
+  ])
+  document.draft.references.reverse()
+  const { gateway, relay, handle } = pair({ drafts: true, lang })
+  const expected = { ok: false, error: { code: 'remote-unsupported', message, details: {} } }
+  const draftReply = await gateway.rpcBridge('session/writeDraft', { args: { request: {
+    sessionId: VIRTUAL_ID, draftGeneration: 'gen-a', version: 0, document: JSON.stringify(document), summary: '编辑', attachmentCount: 0,
+  } } }, undefined, undefined)
+  const promptReply = await gateway.rpcBridge('session/prompt', { args: { request: {
+    requestId: 'r1', sessionId: VIRTUAL_ID, mode: 'queue', content: [{ type: 'text', text: document.draft.text }],
+  } } }, undefined, undefined)
+  assert.deepEqual(draftReply, expected)
+  assert.deepEqual(promptReply, expected)
+  assert.equal(relay.invokes.length, 0, 'refused draft and prompt never reach the relay')
+  handle.uninstall()
+})
+
+test('followDraft server-restart maps to remote-offline; diagnostics, revocation and other streams stay distinct', async () => {
+  const frame = draftFrame()
+  const follow = { request: { sessionId: VIRTUAL_ID } }
+  const cases = [
+    ['session/followDraft', follow, frame, true, new RelayError('server-restart'), 'remote-offline', '尚未连接到服务端', 'server-restart'],
+    ['session/followDraft', follow, frame, true, new RelayError('unshared', 'shared session session-a was unshared (manual)'), 'unshared', '远程已关闭', 'unshared'],
+    ['session/followDraft', follow, frame, true, new RelayError('not-shared', 'shared session session-a was unshared (manual)'), 'not-shared', '远程已关闭', 'not-shared'],
+    ['workspaceFiles/changes', { workspaceFileScopeId: VIRTUAL_ID, path: '.' }, { kind: 'ready' }, false, new RelayError('server-restart', 'restarting'), 'server-restart', 'restarting', 'server-restart'],
+  ]
+  for (const [endpoint, args, firstFrame, drafts, streamError, code, message, diagnostic] of cases) {
+    const { gateway, relay, handle } = pair({ drafts, frame: firstFrame, streamError })
+    await assert.rejects(drained(gateway.wireTap(endpoint, { args }, undefined, undefined, undefined, { signal: undefined })), (failure) => {
+      assert.equal(failure.code, code)
+      assert.equal(failure.message, message)
+      assert.equal(failure.isDSHRemoteError, true)
+      return true
+    })
+    const recent = handle.diagnostics().recentFailures.at(-1)
+    assert.equal(recent.endpoint, endpoint)
+    assert.equal(recent.code, diagnostic, 'the relay error code is recorded before mapping')
+    assert.equal(relay.streams.length, 1, 'the stream is not resent')
+    if (code === 'unshared' || code === 'not-shared') {
+      assert.deepEqual(handle.diagnostics().closedSessions, [{ sessionId: VIRTUAL_ID, reason: 'manual' }])
+    }
+    handle.uninstall()
+  }
+})
+
+test('server-restart leaves followDraft cancellation and readDraft/writeDraft/prompt RPC behavior unchanged', async () => {
+  const abort = new AbortController()
+  const { gateway, handle } = pair({ drafts: true, frame: draftFrame(), streamError: new RelayError('server-restart') })
+  const frames = []
+  const stream = await gateway.wireTap('session/followDraft', { args: { request: { sessionId: VIRTUAL_ID } } }, undefined, undefined, undefined, { signal: abort.signal })
+  for await (const frame of stream) { frames.push(frame); abort.abort() }
+  assert.equal(frames.length, 1)
+  handle.uninstall()
+  const cases = [
+    ['session/readDraft', { request: { sessionId: VIRTUAL_ID } }],
+    ['session/writeDraft', { request: { sessionId: VIRTUAL_ID, draftGeneration: 'gen-a', version: 1, summary: '', attachmentCount: 0, document: '{}' } }],
+    ['session/prompt', { request: { requestId: 'r1', sessionId: VIRTUAL_ID, mode: 'queue', content: [{ type: 'text', text: 'hi' }] } }],
+  ]
+  for (const [endpoint, args] of cases) {
+    const { gateway, relay, handle } = pair({ drafts: true, invokeError: new RelayError('server-restart', 'restarting') })
+    const reply = await gateway.rpcBridge(endpoint, { args }, undefined, undefined)
+    assert.equal(reply.ok, false)
+    assert.equal(reply.error.code, 'server-restart')
+    assert.equal(reply.error.message, 'restarting')
+    assert.equal(relay.invokes.length, 1, 'RPC is not resent')
+    handle.uninstall()
+  }
 })
 
 test('only direct user identity tags are virtualized in live events, snapshots and pages', () => {

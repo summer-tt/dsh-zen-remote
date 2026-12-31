@@ -4,6 +4,11 @@
 [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases)（tag 驱动自动生成）。
 界面半边的细节叙事另见 [`docs/interface.md`](docs/interface.md) 的「更新日志」一节。
 
+## 3.1.2+17.2（2026-12-31）
+
+- 远端主机重启导致草稿订阅收到 `server-restart` 时，客户端会尝试重新连接，保留原始诊断信息，不会重新发送消息。
+- 保存草稿或发送消息时，如果会话引用缺少远端主机标识或属于其他主机，提示会指出出错的引用序号。删除该引用后，可用 `@` 重新选择。
+
 ## 3.1.2+7.5（2026-12-21）
 
 - 修复 virtual peer 的历史记录 admission retry 在 `nodeId` 与 relay handshake `serverId` 不同的场景下被错误取消的问题。

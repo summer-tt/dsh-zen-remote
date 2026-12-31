@@ -51,8 +51,12 @@ export declare function mapReferenceBlock(block: unknown, mapId: (id: string) =>
 /** Project native identity tags for the browser without mutating cached events. */
 export declare function mapSessionIdentityRecords(frame: unknown, virtualize: (id: string) => string): unknown;
 /** Only structured Session mentions carry routing identities. Plain text is user data.
- * Offsets and lengths are UTF-16 code units, just like String.slice. */
-export declare function mapDraftReferences(document: string, map: (id: string) => string | undefined): string;
+ * Offsets and lengths are UTF-16 code units, just like String.slice. The map
+ * callback receives the 1-based ordinal of the Session row, allocated when the
+ * row's first canonical URI is decoded and reused across its fields; rows in
+ * offset order count once and non-Session or plain cross-Host target rows do
+ * not count. */
+export declare function mapDraftReferences(document: string, map: (id: string, ordinal: number) => string | undefined): string;
 type TextVisitor = (text: string, block?: Record<string, unknown>) => string;
 /**
  * Apply `visit` to EVERY text of one call the host would inject through —
