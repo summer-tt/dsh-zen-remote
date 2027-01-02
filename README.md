@@ -150,7 +150,7 @@ Add the dependency to the profile's `package.json` (`~/.dsh/profiles/desktop` fo
 // ~/.dsh/profiles/desktop/package.json
 {
   "dependencies": {
-    "dsh-zen-remote": "^3.1.2+17.2"        // for local development: "link:/path/to/dsh-zen-remote"
+    "dsh-zen-remote": "^3.1.2+17.3"        // for local development: "link:/path/to/dsh-zen-remote"
   },
   "dsh": {
     "profile": {
@@ -322,6 +322,8 @@ Every remote RPC/stream/HTTP route is guarded by a strict **per-method allowlist
 | **Goals, Commands, Presets &amp; Interactive Tools** | `goals/get\|create\|edit\|complete\|pause\|resume\|clear`; `commands/list\|execute`; `agentPresets/list\|read\|select\|composed`; `sessionReferenceResolver/candidates`; `userQuestions/answer\|attachWait`; `actionCards/act`; `toolResults/watch`; `agentTeams/setEnabled`; `pluginRecommendations/describe`; `job/list\|follow\|kill`; `skills/list`; `messageFeedback/*`; `schedule/list`; `execHostOption/*` (formerly `environmentOption/*`) *(remote execution environments, DSH `0.2.3-alpha.4+`, gated by `allowRemoteEnvironments`)* | When at least one session is shared, `agentPresets` exposes the serving machine's preset roster/YAML; when zero sessions are shared, `agentPresets/list` returns empty and `read` refuses. `allowRemoteEnvironments` defaults to OFF and is toggled in **Advanced Options** so paired desktops can view/switch the host's configured SSH/remote execution environments |
 
 DSH `0.3.0-rc.1` removed experimental message rewind. Only older hosts with the `rewind` service can perform a rewind. Existing rewound sessions remain accessible.
+
+Authenticated virtual peers with verified history can use staged `session/prompt` sends — conditional steering with `expectedTurn`, attachments and shared-draft versions — when the Host reports `supportsExpectedPromptTurn`. The relay rechecks the active history leg, mux, device, service and share before forwarding; queue edit and reorder stay limited to paired desktop devices, and peers are never offered `queueActionsVersion`.
 
 ### `dsh-better-sidebar` Compatibility
 

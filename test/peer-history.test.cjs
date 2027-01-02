@@ -22,11 +22,18 @@ const relayId = '0123abcd'
 const version = 'host-version'
 
 // Exchange real encrypted gateway frames. Only the gateway transport and the Core service are test doubles.
-async function peerHistory(t, { legacy = false, browserVersion = false, v4 = true, cold = false, gatewayPage, attestedPage, listing, clock, diagnostic, controller } = {}) {
+async function peerHistory(t, {
+  legacy = false, browserVersion = false, v4 = true, cold = false, gatewayPage, attestedPage, listing, clock, diagnostic, controller,
+  supportsExpectedPromptTurn = true, supportsQueueActions = true, supportsSharedDrafts = false, promptInvoke,
+} = {}) {
   const root = mkdtempSync(join(tmpdir(), 'zr-peer-history-'))
   const store = createShareStore({ file: join(root, 'shares.json'), idleHours: 48 })
   store.share(id)
   const reads = []
+  const promptCalls = []
+  const expectedPromptTurn = typeof supportsExpectedPromptTurn === 'function'
+    ? supportsExpectedPromptTurn
+    : () => supportsExpectedPromptTurn
   const service = {
     ...(browserVersion ? { supportsBrowserHistoryVersion: true } : {}),
     async readRelayHistoryPage(request, _signal, authorized) {
@@ -48,11 +55,19 @@ async function peerHistory(t, { legacy = false, browserVersion = false, v4 = tru
     getHistoryWindowService: () => legacy || (controller && controller.state !== 'ready') ? undefined : service,
     isSessionControllerMissing: () => controller?.state === 'missing',
     clock, diagnostic,
-    supportsQueueActions: () => true, supportsExpectedPromptTurn: () => true,
+    supportsQueueActions: () => supportsQueueActions,
+    supportsExpectedPromptTurn: expectedPromptTurn,
+    ...(supportsSharedDrafts ? { supportsSharedDrafts: () => true } : {}),
     gateway: {
       wireStream: { open: async (_endpoint, _payload, _uplink, _peer, signal) => makeEventsGate(signal).iterable },
-      invoke: async call => call.method === 'page' ? gatewayPage?.(call.args.request) ?? { records: [], legacy: true }
-        : listing ? listing(call) : { items: [] },
+      invoke: async call => {
+        if (call.namespace === 'session' && call.method === 'prompt') {
+          promptCalls.push(call)
+          return promptInvoke !== undefined ? promptInvoke(call) : { accepted: true }
+        }
+        if (call.method === 'page') return gatewayPage?.(call.args.request) ?? { records: [], legacy: true }
+        return listing ? listing(call) : { items: [] }
+      },
       async *stream({ method, args }) {
         assert.equal(method, 'follow')
         reads.push({ method, request: args.request })
@@ -117,6 +132,10 @@ async function peerHistory(t, { legacy = false, browserVersion = false, v4 = tru
       address, beforeSeq: 3, throughSeq: 8, ...fields,
     } } }, signal, peer)
     const follow = fields => gateway.wireStream.open('session/follow', { args: { request: { address, ...fields } } }, undefined, peer, signal)
+    const prompt = fields => gateway.rpcBridge('session/prompt', { args: { request: {
+      requestId: 'peer-staged-id', sessionId: address.sessionId, mode: 'queue',
+      content: [{ type: 'text', text: 'synthetic peer prompt' }], ...fields,
+    } } }, signal, peer)
     const next = async (old, serverId = b.nodeId) => {
       const find = () => frames.find(f => f.event === 'api-session/history-route' && f.args[0].serverId === serverId &&
         f.args[0].available && f.args[0].routeEpoch !== old)?.args[0]
@@ -124,9 +143,9 @@ async function peerHistory(t, { legacy = false, browserVersion = false, v4 = tru
       return find()
     }
     const list = _request => gateway.rpcBridge('session/list', { args: { _request } }, signal, peer)
-    return { frames, address, page, follow, handle, next, list, gate, ended: () => ended }
+    return { frames, address, page, follow, prompt, handle, next, list, gate, ended: () => ended }
   }
-  return { handler, device: `peer:${a.nodeId}`, nodeId: b.nodeId, store, client, pool, info, signal, reads, mount, openBrowser, replaceMuxSession }
+  return { handler, device: `peer:${a.nodeId}`, nodeId: b.nodeId, store, client, pool, info, signal, reads, promptCalls, mount, openBrowser, replaceMuxSession }
 }
 
 // The same relay handler also receives ordinary authenticated gateway HTTP. A device string alone is not a mux identity.
@@ -201,12 +220,12 @@ test('history handshake distinguishes paired desktop, HTTP peer header and authe
     }
     assert.equal(JSON.parse(line.split('\n')[0]).frame.type, 'ready')
   } finally { await reader.cancel() }
-  assert.equal(env.info.supportsExpectedPromptTurn, undefined)
+  assert.equal(env.info.supportsExpectedPromptTurn, true)
   assert.equal(env.info.queueActionsVersion, undefined)
   assert.equal(env.info.supportsVerifiedHistoryWindow, true)
 })
 
-test('mux history leg authorizes shared v4 reads only, never HTTP replay, staged prompt or advanced queue', async t => {
+test('mux history leg authorizes shared v4 reads and staged prompts, never HTTP replay or queue edits', async t => {
   const env = await peerHistory(t)
   const [ready] = await collectFrames(historyEvents(env), 1)
   assert.equal(ready.type, 'history-ready')
@@ -224,15 +243,153 @@ test('mux history leg authorizes shared v4 reads only, never HTTP replay, staged
     assert.equal((await reply.json()).error.code, 'history-route-changed')
   }
   const invoke = (method, request) => env.client.invoke('session', method, { request }, env.signal, ready.leg)
-  const prompt = { sessionId: id, requestId: 'test-id', mode: 'queue', content: [{ type: 'text', text: 'test' }] }
-  await assert.rejects(invoke('prompt', prompt), { code: 'prompt-route-mismatch' })
+  const prompt = { sessionId: id, requestId: 'test-id', mode: 'steer', expectedTurn: { startSeq: 3 },
+    content: [{ type: 'text', text: 'test' }] }
+  assert.deepEqual(await invoke('prompt', prompt), { accepted: true })
+  assert.deepEqual(env.promptCalls.map(call => call.args), [{ request: prompt }])
+  const replay = await post(env.device, 'invoke', { namespace: 'session', args: { request: prompt }, method: 'prompt', historyEventLeg: ready.leg })
+  assert.equal(replay.status, 403)
+  assert.equal((await replay.json()).error.code, 'prompt-route-mismatch')
+  await assert.rejects(env.client.invoke('session', 'prompt', { request: { ...prompt, queueEditDelivery: 'send' } }, env.signal, ready.leg),
+    { code: 'bad-request' })
   await assert.rejects(invoke('promptQueueEdit', { ...prompt, queueEditDelivery: 'check' }), { code: 'queue-route-mismatch' })
   await assert.rejects(invoke('updateQueueCompatible', { sessionId: id, itemId: 'a',
     action: { kind: 'move', anchorItemId: 'b', position: 'after', expectedQueueRevision: 0 } }), { code: 'queue-route-mismatch' })
   env.store.unshare(id, 'manual')
   env.store.share(id)
   await assert.rejects(read(), { code: 'history-route-changed' })
+  await assert.rejects(invoke('prompt', { ...prompt, requestId: 'rotated-id' }), { code: 'prompt-route-mismatch' })
+  assert.equal(env.promptCalls.length, 1)
   assert.equal(env.reads.length, 1)
+})
+
+test('authenticated peer publishes staged prompt capability and relays versioned steer receipts with dedupe and turn checks', async t => {
+  const currentTurn = { startSeq: 7 }
+  const delivered = new Map()
+  const env = await peerHistory(t, {
+    supportsSharedDrafts: true,
+    promptInvoke: async call => {
+      const request = call.args.request
+      const prior = delivered.get(request.requestId)
+      if (prior !== undefined) return prior
+      if (request.expectedTurn !== undefined && request.expectedTurn.startSeq !== currentTurn.startSeq) {
+        throw Object.assign(new Error('Original turn is no longer available for steering.'), {
+          code: 'session/prompt-turn-unavailable',
+          details: { sessionId: request.sessionId, startSeq: request.expectedTurn.startSeq },
+        })
+      }
+      const receipt = { accepted: true, requestId: request.requestId }
+      delivered.set(request.requestId, receipt)
+      return receipt
+    },
+  })
+  assert.equal(env.info.supportsVerifiedHistoryWindow, true)
+  assert.equal(env.info.supportsExpectedPromptTurn, true)
+  assert.equal(env.info.sharedDraftsVersion, 1)
+  assert.equal(env.info.queueActionsVersion, undefined)
+  const browser = await env.openBrowser()
+  const route = await browser.next()
+  assert.equal(route.supportsExpectedPromptTurn, true)
+  assert.equal(route.historyPageVersion, 4)
+  assert.equal(route.queueActionsVersion, undefined)
+  const content = [
+    { type: 'text', text: 'synthetic peer steer' },
+    { type: 'image', mediaType: 'image/png', data: 'AA==' },
+  ]
+  const fields = {
+    requestId: 'peer-steer-1', mode: 'steer', expectedTurn: { startSeq: 7 },
+    draftVersion: 3, draftGeneration: 'gen-a', clientTimeZone: 'Asia/Shanghai', content,
+    expectedRouteEpoch: route.routeEpoch,
+  }
+  const receipt = { accepted: true, requestId: 'peer-steer-1' }
+  assert.deepEqual(await browser.prompt(fields), { ok: true, value: receipt })
+  assert.equal(env.promptCalls.length, 1)
+  assert.deepEqual(env.promptCalls[0].args, { request: {
+    requestId: 'peer-steer-1', sessionId: id, mode: 'steer', expectedTurn: { startSeq: 7 },
+    draftVersion: 3, draftGeneration: 'gen-a', clientTimeZone: 'Asia/Shanghai', content,
+  } })
+  assert.deepEqual(await browser.prompt(fields), { ok: true, value: receipt })
+  assert.equal(env.promptCalls.length, 2)
+  assert.deepEqual(env.promptCalls[1].args, env.promptCalls[0].args)
+  currentTurn.startSeq = 8
+  assert.deepEqual(await browser.prompt(fields), { ok: true, value: receipt })
+  assert.equal(env.promptCalls.length, 3)
+  const stale = await browser.prompt({ ...fields, requestId: 'peer-steer-stale' })
+  assert.equal(stale.ok, false)
+  assert.equal(stale.error.code, 'session/prompt-turn-unavailable')
+  assert.equal(env.promptCalls.length, 4)
+  assert.deepEqual(env.promptCalls[3].args.request.expectedTurn, { startSeq: 7 })
+  assert.deepEqual(await browser.prompt({ requestId: 'peer-queue-1', mode: 'queue',
+    content: [{ type: 'text', text: 'queued over the peer leg' }], expectedRouteEpoch: route.routeEpoch }), {
+    ok: true, value: { accepted: true, requestId: 'peer-queue-1' },
+  })
+  assert.equal(env.promptCalls.length, 5)
+  assert.deepEqual(env.promptCalls[4].args.request, {
+    requestId: 'peer-queue-1', sessionId: id, mode: 'queue', content: [{ type: 'text', text: 'queued over the peer leg' }],
+  })
+  const queueEdit = await browser.prompt({ ...fields, requestId: 'peer-queue-edit', queueEditDelivery: 'send' })
+  assert.equal(queueEdit.error.code, 'queue-actions-unsupported')
+  assert.equal(env.promptCalls.length, 5)
+})
+
+test('authenticated peer staged prompts require verified history and live Host capability', async t => {
+  const noCap = await peerHistory(t, { supportsExpectedPromptTurn: false })
+  assert.equal(noCap.info.supportsVerifiedHistoryWindow, true)
+  assert.equal(noCap.info.supportsExpectedPromptTurn, undefined)
+  assert.equal(noCap.info.queueActionsVersion, undefined)
+  const [ready] = await collectFrames(historyEvents(noCap), 1)
+  assert.equal(ready.type, 'history-ready')
+  await assert.rejects(noCap.client.invoke('session', 'prompt', { request: {
+    sessionId: id, requestId: 'no-cap', mode: 'steer', expectedTurn: { startSeq: 1 }, content: [{ type: 'text', text: 'test' }],
+  } }, noCap.signal, ready.leg), { code: 'expected-turn-unsupported' })
+  const browser = await noCap.openBrowser()
+  const route = await browser.next()
+  assert.equal(route.supportsExpectedPromptTurn, undefined)
+  const refused = await browser.prompt({ expectedRouteEpoch: route.routeEpoch, mode: 'steer', expectedTurn: { startSeq: 1 } })
+  assert.equal(refused.error.code, 'expected-turn-unsupported')
+  assert.equal(noCap.promptCalls.length, 0)
+
+  let capable = true
+  const live = await peerHistory(t, { supportsExpectedPromptTurn: () => capable })
+  assert.equal(live.info.supportsExpectedPromptTurn, true)
+  const [liveReady] = await collectFrames(historyEvents(live), 1)
+  capable = false
+  await assert.rejects(live.client.invoke('session', 'prompt', { request: {
+    sessionId: id, requestId: 'live-cap', mode: 'steer', expectedTurn: { startSeq: 1 }, content: [{ type: 'text', text: 'test' }],
+  } }, live.signal, liveReady.leg), { code: 'expected-turn-unsupported' })
+  assert.equal(live.promptCalls.length, 0)
+})
+
+test('authenticated peer staged prompts stay fenced to the active mux, event leg and share', async t => {
+  const env = await peerHistory(t)
+  const request = requestId => ({ request: {
+    sessionId: id, requestId, mode: 'steer', expectedTurn: { startSeq: 2 },
+    content: [{ type: 'text', text: 'leg fenced' }],
+  } })
+  const prompt = (client, leg, requestId) => client.invoke('session', 'prompt', request(requestId), env.signal, leg)
+  await assert.rejects(env.client.invoke('session', 'prompt', request('no-leg'), env.signal), { code: 'prompt-route-mismatch' })
+  await assert.rejects(prompt(env.client, 'f'.repeat(32), 'stale-leg'), { code: 'prompt-route-mismatch' })
+  const [ready] = await collectFrames(historyEvents(env), 1)
+  assert.equal(ready.type, 'history-ready')
+  assert.deepEqual(await prompt(env.client, ready.leg, 'active-leg'), { accepted: true })
+  env.store.unshare(id, 'manual')
+  await assert.rejects(prompt(env.client, ready.leg, 'unshared-old'), { code: 'not-shared' })
+  const [unsharedLeg] = await collectFrames(historyEvents(env), 1)
+  assert.equal(unsharedLeg.type, 'history-ready')
+  await assert.rejects(prompt(env.client, unsharedLeg.leg, 'unshared'), { code: 'not-shared' })
+  env.store.share(id)
+  await assert.rejects(prompt(env.client, ready.leg, 'rotated-leg'), { code: 'prompt-route-mismatch' })
+  assert.deepEqual(await prompt(env.client, unsharedLeg.leg, 'reshared'), { accepted: true })
+  env.pool.unmountVirtual(env.nodeId)
+  env.replaceMuxSession()
+  const client = env.mount()
+  await client.connect()
+  await assert.rejects(prompt(client, unsharedLeg.leg, 'reconnected-old'), { code: 'prompt-route-mismatch' })
+  const [fresh] = await collectFrames(historyEvents({ client, signal: env.signal }), 1)
+  assert.equal(fresh.type, 'history-ready')
+  assert.notEqual(fresh.leg, unsharedLeg.leg)
+  assert.deepEqual(await prompt(client, fresh.leg, 'reconnected-new'), { accepted: true })
+  assert.deepEqual(env.promptCalls.map(call => call.args.request.requestId), ['active-leg', 'reshared', 'reconnected-new'])
 })
 
 test('virtual peer publishes an owner-bound v4 route, verifies follow/page and rejects the old mount after removal', async t => {
@@ -245,7 +402,7 @@ test('virtual peer publishes an owner-bound v4 route, verifies follow/page and r
   assert.ok(ownerIndex >= 0 && ownerIndex < frames.findIndex(f => f.event === 'api-session/history-route'))
   assert.equal(route.serverId, env.nodeId)
   assert.equal(route.historyPageVersion, 4)
-  assert.equal(route.supportsExpectedPromptTurn, undefined)
+  assert.equal(route.supportsExpectedPromptTurn, true)
   assert.equal(route.queueActionsVersion, undefined)
   assert.ok(route.cacheEpoch && Number.isSafeInteger(route.cacheRevision) && route.continuityEpoch)
   const scope = { serverId: route.serverId, cacheEpoch: route.cacheEpoch, cacheRevision: route.cacheRevision }
@@ -272,6 +429,7 @@ test('virtual peer publishes an owner-bound v4 route, verifies follow/page and r
   assert.notEqual(env.pool.getByServerId(env.nodeId).historyPairing, pairing)
   assert.notEqual(fresh.cacheEpoch, route.cacheEpoch)
   assert.notEqual(fresh.continuityEpoch, route.continuityEpoch)
+  assert.equal(fresh.supportsExpectedPromptTurn, true)
   assert.equal((await page(request)).error.code, 'history-route-changed')
   assert.equal(await desktopRead(), undefined)
   assert.equal(env.reads.length, 4)
@@ -568,7 +726,9 @@ test('only authenticated mux handshakes wait, bounded per controller outage, and
   for (const device of ['desktop-1', env.device]) {
     const response = await post(device, 'handshake', {})
     assert.equal(response.status, 200)
-    assert.equal((await response.json()).supportsVerifiedHistoryWindow, undefined)
+    const body = await response.json()
+    assert.equal(body.supportsVerifiedHistoryWindow, undefined)
+    assert.equal(body.supportsExpectedPromptTurn, device === 'desktop-1' ? true : undefined)
   }
   const pending = () => assert.rejects(env.client.connect(), { code: 'offline', status: 503 })
   await pending()
@@ -581,12 +741,17 @@ test('only authenticated mux handshakes wait, bounded per controller outage, and
   clock.advance(5000)
   await waitFor(() => env.client.state === 'online')
   assert.equal(env.client.handshakeInfo.supportsVerifiedHistoryWindow, undefined)
+  assert.equal(env.client.handshakeInfo.supportsExpectedPromptTurn, undefined)
   controller.state = 'ready'
-  assert.equal((await env.client.connect()).supportsVerifiedHistoryWindow, true)
+  const ready = await env.client.connect()
+  assert.equal(ready.supportsVerifiedHistoryWindow, true)
+  assert.equal(ready.supportsExpectedPromptTurn, true)
   controller.state = 'missing'
   await pending()
   controller.state = 'legacy'
-  assert.equal((await env.client.connect()).supportsVerifiedHistoryWindow, undefined)
+  const legacy = await env.client.connect()
+  assert.equal(legacy.supportsVerifiedHistoryWindow, undefined)
+  assert.equal(legacy.supportsExpectedPromptTurn, undefined)
 })
 
 test('a confirmed downgrade after a peer restart revokes the cache and ends the verified generation', async t => {
@@ -647,6 +812,15 @@ test('a new authenticated mux session with the same node id cannot reuse the pre
 test('virtual peer without the Host history service retains ordinary pages but cannot claim a verified route', async t => {
   const env = await peerHistory(t, { legacy: true })
   assert.equal(env.info.supportsVerifiedHistoryWindow, undefined)
+  assert.equal(env.info.supportsExpectedPromptTurn, undefined)
+  assert.equal(env.info.queueActionsVersion, undefined)
+  const post = await httpRelay(t, env.handler)
+  const paired = await (await post('desktop-1', 'handshake', {})).json()
+  assert.equal(paired.supportsVerifiedHistoryWindow, undefined)
+  assert.equal(paired.supportsExpectedPromptTurn, true)
+  assert.equal(paired.queueActionsVersion, undefined)
+  const forged = await (await post(env.device, 'handshake', {})).json()
+  assert.equal(forged.supportsExpectedPromptTurn, undefined)
   const [first] = await collectFrames(historyEvents(env), 1)
   assert.equal(first.type, 'ready')
   const { page, frames } = await env.openBrowser()

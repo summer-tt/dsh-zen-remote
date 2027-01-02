@@ -390,6 +390,8 @@ sudo cloudflared service install      # 通了再装成常驻服务
 
 服务端的连接日志用 `relay.history_handshake` 记录能力状态变化，原因码为 `history-service-pending`、`history-service-ready` 或 `history-unsupported`。窗口所在 Host 用 `relay.events_ended` 区分已确认的降级（`history-downgrade`）、本机事件流结束（`local-events-ended`）和本机事件流异常（`local-events-error`）。
 
+已认证的虚拟节点在持有已验证历史授权时，握手会按 Host 的 `supportsExpectedPromptTurn` 能力声明条件插话；普通配对设备的握手保持原行为。分阶段 `session/prompt` 提交复用当前活跃历史 leg，复核同一 mux、设备、事件订阅、历史服务实例与共享权限，并原样转发 Host 目标轮次、草稿版本、请求标识与回执。`promptQueueEdit`、`updateQueueCompatible` 等队列编辑与排序能力仍仅对普通配对设备开放，虚拟节点握手不公布 `queueActionsVersion`。
+
 **热重载时恢复远程工作区**
 
 同一网关上的 Zen Remote 热重载时，已连接的窗口在插件卸载期间继续接收本机更新。新实例接管后，旧的 `workspace/follow` 和 `session/control` 订阅在发出首个快照后结束，DSH 自动重新订阅。旧版本创建的订阅缺少这套恢复机制，首次升级后若工作区仍然缺失，请重新打开窗口。

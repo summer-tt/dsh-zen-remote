@@ -150,7 +150,7 @@ dsh-zen-remote telemetry <on|off|status|preview>               # 开关遥测、
 // ~/.dsh/profiles/desktop/package.json
 {
   "dependencies": {
-    "dsh-zen-remote": "^3.1.2+17.2"        // 本地开发换成 "link:/path/to/dsh-zen-remote"
+    "dsh-zen-remote": "^3.1.2+17.3"        // 本地开发换成 "link:/path/to/dsh-zen-remote"
   },
   "dsh": {
     "profile": {
@@ -322,6 +322,8 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 | **目标、命令、预设与交互工具** | `goals/get\|create\|edit\|complete\|pause\|resume\|clear`；`commands/list\|execute`；`agentPresets/list\|read\|select\|composed`；`sessionReferenceResolver/candidates`；`userQuestions/answer\|attachWait`；`actionCards/act`；`toolResults/watch`；`agentTeams/setEnabled`；`pluginRecommendations/describe`；`job/list\|follow\|kill`；`skills/list`；`messageFeedback/*`；`schedule/list`；`execHostOption/*`（旧版为 `environmentOption/*`） *（远程执行环境，DSH `0.2.3-alpha.4+`，受 `allowRemoteEnvironments` 控制）* | 服务端没有任何共享会话时，`agentPresets/list` 返回空、`read` 拒绝；共享任意会话后可读取全机预设名册与 YAML（不含按会话的细分过滤）。`allowRemoteEnvironments` 默认关闭并在「高级选项」中按需开启，开启后已配对桌面端可查看并切换主机的 SSH 等远程执行环境 |
 
 DSH `0.3.0-rc.1` 移除了实验性消息回溯。只有仍提供 `rewind` 服务的旧宿主才能执行回溯，已有的回溯会话仍可打开。
+
+具备已验证历史的已认证虚拟节点在 Host 报告 `supportsExpectedPromptTurn` 时，可以使用带 `expectedTurn`、附件和共享草稿版本的分阶段 `session/prompt` 提交进行条件插话。中继在转发前复核活跃历史 leg、mux、设备、服务与共享权限；队列编辑和排序仍仅对已配对桌面端开放，虚拟节点不会获得 `queueActionsVersion`。
 
 ### `dsh-better-sidebar` 兼容说明
 
